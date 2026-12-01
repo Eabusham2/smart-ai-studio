@@ -161,6 +161,7 @@ class UpdatePackagingTests(unittest.TestCase):
              patch.object(build_app, 'create_linux_bundle', side_effect=create_bundle), \
              patch.object(builder.subprocess, 'check_output', side_effect=check_output), \
              patch.object(builder.subprocess, 'run', side_effect=run), \
+             patch.object(builder, 'archive_macos_app', side_effect=lambda app, output, **_kw: builder.archive_tree(app, output)), \
              patch.object(builder, 'smoke_app', side_effect=smoke), \
              patch.object(builder, 'smoke_bonsai_runtime') as native_smoke, \
              patch.object(builder, 'smoke_bonsai_image_runtime') as image_smoke, \
@@ -191,6 +192,8 @@ class UpdatePackagingTests(unittest.TestCase):
                         self.assertEqual(record['target'], target)
                         self.assertEqual(record['commit'], COMMIT)
                         self.assertEqual(record['tag'], 'v2.3.0')
+                        if target.startswith('macOS'):
+                            self.assertEqual(archive.read('SmartAI.app/Contents/Resources/app/.smartai-full-install-commit').decode(), COMMIT + '\n')
                         self.assertIn('requirements.lock.txt', record['managed_paths'])
                         media = next(name for name in archive.namelist()
                                      if name.endswith('/runtime/gguf-media/sd-cli'))
@@ -207,6 +210,8 @@ class UpdatePackagingTests(unittest.TestCase):
                                  'passed' if target.startswith('macOS') else 'not_applicable')
                 self.assertEqual(receipt['relaunch_smoke'], 'passed')
                 self.assertEqual(receipt['macos_app_identity'],
+                                 'passed' if target.startswith('macOS') else 'not_applicable')
+                self.assertEqual(receipt['macos_archive_signature'],
                                  'passed' if target.startswith('macOS') else 'not_applicable')
                 self.assertEqual(receipt['bundled_native_verified'],
                                  'not_applicable' if target.startswith('Windows') else 'passed')

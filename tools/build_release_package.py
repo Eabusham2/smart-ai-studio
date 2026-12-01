@@ -168,6 +168,35 @@ def archive_tree(source, destination, kind='zip'):
             t.add(source,arcname=source.name,recursive=True)
 
 
+def relocate_macos_app(source, destination):
+    """Materialize internal aliases before signing, retaining updater-compatible ZIPs."""
+    source, destination = Path(source), Path(destination)
+    for path in source.rglob('*'):
+        if path.is_symlink() and not path.resolve(strict=True).is_relative_to(source.resolve()):
+            raise RuntimeError('Mac bundle link escapes the packaged app: ' + str(path))
+    shutil.copytree(source, destination, symlinks=False)
+    shutil.rmtree(source)
+
+
+def archive_macos_app(app, destination, *, setup_home=None):
+    """Seal the finished app and prove its ZIP survives extraction and launch."""
+    app, destination = Path(app), Path(destination)
+    # Ad-hoc signing seals the bundle; it does not claim Developer ID notarization.
+    subprocess.run(['/usr/bin/xattr', '-cr', str(app)], check=True)
+    subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none',
+                    str(app)], check=True)
+    archive_tree(app, destination)
+    with tempfile.TemporaryDirectory(prefix='verify Mac archive ', dir=destination.parent) as folder:
+        subprocess.run(['/usr/bin/ditto', '-x', '-k', str(destination), folder], check=True)
+        extracted = Path(folder) / app.name
+        verify = ['/usr/bin/codesign', '--verify', '--deep', '--strict', '--verbose=2', str(extracted)]
+        subprocess.run(verify, check=True)
+        smoke_app(extracted / 'Contents/Resources/app', setup_home=setup_home,
+                  smoke_data_dir=Path(folder) / 'launch preferences')
+        # Imports and startup must not modify the signed application resources.
+        subprocess.run(verify, check=True)
+
+
 def split_large(path, limit=1_850_000_000):
     path=Path(path)
     if path.stat().st_size<=limit:return [path]
@@ -376,8 +405,15 @@ def package(target, output, *, prepare_only=False):
     (code/'runtime/python/.smartai-deps-ready').write_text(fingerprint(code)+'\n',encoding='utf-8')
     # Prove the installed interpreter survives relocation and an empty user home.
     relocated=build/'relocated with spaces'/app.name
-    relocated.parent.mkdir();shutil.move(str(app),str(relocated));app=relocated
+    relocated.parent.mkdir()
+    if target.startswith('macOS'):
+        relocate_macos_app(app, relocated)
+    else:
+        shutil.move(str(app),str(relocated))
+    app=relocated
     code=app/'Contents/Resources/app' if target.startswith('macOS') else app/'SmartAI.AppDir/usr/bin' if target.startswith('Linux') else app
+    if target.startswith('macOS'):
+        (code / '.smartai-full-install-commit').write_text(identity['commit'] + '\n', encoding='utf-8')
     write_build_record(code, app, target, 'portable', identity)
     portable_smoke_data = build / 'portable launch preferences'
     smoke_app(code, smoke_data_dir=portable_smoke_data)
@@ -389,7 +425,10 @@ def package(target, output, *, prepare_only=False):
                                  apple_silicon=target.startswith('macOS'))
     if prepare_only:return app
     portable=output/f'SmartAI-{target}-portable.zip'
-    archive_tree(app,portable)
+    if target.startswith('macOS'):
+        archive_macos_app(app, portable)
+    else:
+        archive_tree(app,portable)
     files=split_large(portable)
     if target.startswith('Linux') and not portable.exists():
         files.append(write_linux_downloader(
@@ -415,15 +454,20 @@ def package(target, output, *, prepare_only=False):
         smoke_app(code, setup_home=setup_home, smoke_data_dir=setup_smoke_data, launch=2)
         if markers[0].stat().st_mtime_ns != first_marker:
             raise RuntimeError('Second Setup launch unexpectedly reinstalled dependencies')
+        setup=output/f'SmartAI-{target}-Setup.zip'
+        if target.startswith('macOS'):
+            archive_macos_app(app, setup, setup_home=setup_home)
+        else:
+            archive_tree(app,setup)
     finally:
         if setup_home.exists():
             shutil.rmtree(setup_home)
-    setup=output/f'SmartAI-{target}-Setup.zip'
-    archive_tree(app,setup);files+=split_large(setup)
+    files+=split_large(setup)
     receipt={'schema':1,'target':target,'commit':identity['commit'],
              'model_inference_run':False,'gui_smoke':'passed','setup_smoke':'passed',
              'relaunch_smoke':'passed',
              'macos_app_identity':'passed' if target.startswith('macOS') else 'not_applicable',
+             'macos_archive_signature':'passed' if target.startswith('macOS') else 'not_applicable',
              'bonsai_native_smoke':'passed',
              'bonsai_image_runtime_smoke':'passed' if target.startswith('macOS') else 'not_applicable',
              'gguf_media_runtime_smoke':'passed',

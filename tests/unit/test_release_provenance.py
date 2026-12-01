@@ -77,6 +77,7 @@ def package_fixture(root, *, split_linux=True):
         (root / f'SmartAI-{target}.receipt.json').write_text(json.dumps({
             'schema': 1, 'target': target, 'commit': SHA, 'gui_smoke': 'passed',
             'setup_smoke': 'passed', 'bonsai_native_smoke': 'passed',
+            'macos_archive_signature': 'passed',
             'bundled_native_verified': 'not_applicable' if target.startswith('Windows') else 'passed',
             'files': files,
         }))

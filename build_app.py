@@ -39,6 +39,7 @@ def _write_macos_runtime_scripts(app_code_dir: str):
     """Provide explicit dependency setup and one shared package launch path."""
     launch = r'''#!/usr/bin/env bash
 set -e
+export PYTHONDONTWRITEBYTECODE=1
 SMARTAI_CODE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SMARTAI_CODE_DIR"
 if [ -x "$SMARTAI_CODE_DIR/runtime/python/bin/python3" ]; then
@@ -80,6 +81,7 @@ exec "$SMARTAI_VENV/bin/python" "$SMARTAI_CODE_DIR/app_gui.py" "$@"
 '''
     install = r'''#!/usr/bin/env bash
 set -e
+export PYTHONDONTWRITEBYTECODE=1
 SMARTAI_CODE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SMARTAI_CODE_DIR"
 if [ -x "$SMARTAI_CODE_DIR/runtime/python/bin/python3" ]; then

@@ -4,6 +4,12 @@ The release builder validates this same entry point. No model weights are loaded
 or downloaded during dependency installation or the --smoke-test command.
 """
 from __future__ import annotations
+import sys
+
+if sys.platform == 'darwin':
+    # Also protect direct bootstrap launches before importing bundled modules.
+    sys.dont_write_bytecode = True
+
 import contextlib
 import hashlib
 import json
@@ -13,7 +19,6 @@ import platform
 import plistlib
 import shutil
 import subprocess
-import sys
 
 
 def requirements_file(root):
@@ -154,6 +159,8 @@ def macos_native_launcher(root):
 
 
 def main(argv=None):
+    if sys.platform == 'darwin':
+        os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
     root = Path(__file__).resolve().parent
     args = list(sys.argv[1:] if argv is None else argv)
     runtime = ensure_runtime(root)

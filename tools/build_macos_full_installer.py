@@ -169,7 +169,9 @@ echo "Extracting the verified app and embedded runtime..."
 /usr/bin/ditto -x -k "$ARCHIVE_PATH" "$WORK/staging"
 SOURCE="$WORK/staging/SmartAI.app"
 check_app "$SOURCE" || fail "The assembled app is missing its launcher or required bundle files."
-printf '%s\n' "$COMMIT" > "$SOURCE/$STAMP"
+# The release builder stamps the app before signing. Do not modify its seal.
+[ -f "$SOURCE/$STAMP" ] && [ "$(/bin/cat "$SOURCE/$STAMP")" = "$COMMIT" ] ||
+  fail "The assembled app does not match the pinned release."
 
 # All downloads and verification finish before requesting permission to write
 # /Applications. No dependency installation or global security changes occur.

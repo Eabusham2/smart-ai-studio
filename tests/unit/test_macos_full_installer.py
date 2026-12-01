@@ -21,7 +21,7 @@ from tools.build_macos_full_installer import ARCHIVE, INSTALLER, INSTALLER_ZIP, 
 COMMIT = '2' * 40
 
 
-def _installer(tmp_path):
+def _installer(tmp_path, *, stamp=COMMIT):
     app = tmp_path / 'source/SmartAI.app'
     files = {
         'Contents/Info.plist': '<plist version="1.0"><dict/></plist>',
@@ -31,13 +31,16 @@ def _installer(tmp_path):
         'Contents/Resources/app/runtime/python/bin/python3': '#!/bin/sh\nexit 0\n',
         'Contents/Resources/app/runtime/python/.smartai-deps-ready': 'fixture\n',
     }
+    stamp_path = 'Contents/Resources/app/.smartai-full-install-commit'
+    if stamp is not None:
+        files[stamp_path] = stamp + '\n'
     archive = tmp_path / ARCHIVE
     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as packaged:
         for name, content in files.items():
             path = app / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
-            path.chmod(0o755 if content.startswith('#!/bin/sh') else 0o644)
+            path.chmod(0o444 if name == stamp_path else 0o755 if content.startswith('#!/bin/sh') else 0o644)
             packaged.write(path, 'SmartAI.app/' + name)
     data = {'schema': 1, 'target': 'macOS-arm64', 'commit': COMMIT,
             'gui_smoke': 'passed', 'setup_smoke': 'passed', 'files': [
@@ -150,6 +153,7 @@ def test_native_full_install_cleans_owned_downloads_preserves_data_and_reopens_o
     assert result.returncode == 0, (result.stdout, result.stderr)
     code = target / 'Contents/Resources/app'
     assert (code / '.smartai-full-install-commit').read_text().strip() == COMMIT
+    assert stat.S_IMODE((code / '.smartai-full-install-commit').stat().st_mode) == 0o444
     assert (code / 'runtime/python/bin/python3').is_file()
     assert not (code / 'preloaded_models').exists()
     assert not downloads.exists()
@@ -288,14 +292,18 @@ def test_native_multiple_copies_require_a_valid_explicit_selection(tmp_path, sel
         assert not list(Path(env['SMARTAI_FULL_CACHE']).glob('work.*'))
 
 
-@pytest.mark.skipif(not NATIVE_MAC, reason='Checks native installer fail-closed behavior before extraction')
-def test_native_full_installer_bad_archive_preserves_existing_install_and_unrelated_cache(tmp_path):
-    script, data = _installer(tmp_path)
+@pytest.mark.skipif(not NATIVE_MAC, reason='Checks native installer refusal before changing an existing installation')
+@pytest.mark.parametrize('failure', ['corrupt-archive', 'missing-stamp', 'wrong-stamp'])
+def test_native_full_installer_bad_archive_preserves_existing_install_and_unrelated_cache(tmp_path, failure):
+    stamp = None if failure == 'missing-stamp' else 'a' * 40 if failure == 'wrong-stamp' else COMMIT
+    script, data = _installer(tmp_path, stamp=stamp)
     env, target, downloads = _offline_env(tmp_path, data)
-    (downloads / ARCHIVE).write_bytes(b'corrupted-download')
+    if failure == 'corrupt-archive':
+        (downloads / ARCHIVE).write_bytes(b'corrupted-download')
     result = subprocess.run(['/bin/bash', str(script)], env=env, capture_output=True,
                             text=True, timeout=30)
-    assert result.returncode != 0 and 'missing or corrupt' in result.stderr
+    expected = 'missing or corrupt' if failure == 'corrupt-archive' else 'does not match the pinned release'
+    assert result.returncode != 0 and expected in result.stderr
     assert (target / 'previous-version.txt').read_text() == 'previous app'
     assert (Path(env['SMARTAI_FULL_CACHE']) / 'unrelated-user-file').is_file()
     assert not list(Path(env['SMARTAI_FULL_CACHE']).glob('work.*'))

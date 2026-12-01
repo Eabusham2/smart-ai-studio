@@ -28,6 +28,7 @@ class InstallerTests(unittest.TestCase):
         self.addCleanup(self.clean_env.stop)
         os.environ.pop("SMARTAI_BOOTSTRAP_PID", None)
         os.environ.pop("SMARTAI_DATA_DIR", None)
+        os.environ.pop(installer.PENDING_ENV, None)
 
     def package(self, root, *, commit="a", fail=False, relative="."):
         code = root / relative
@@ -206,6 +207,31 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((old_code / "data/memory.db").read_bytes(), b"personal memory")
         self.assertEqual((self.install / "user-notes.txt").read_text(), "keep notes")
 
+    @unittest.skipIf(os.name == "nt", "POSIX Mac-layout helper integration")
+    def test_real_mac_handoff_keeps_packaged_files_unchanged(self):
+        relative = "Contents/Resources/app"
+        old_code = self.package(self.install, relative=relative)
+        new_code = self.package(self.stage, commit="b", relative=relative)
+        (old_code / ".smartai-full-install-commit").write_text("a" * 40)
+        (new_code / ".smartai-full-install-commit").write_text("b" * 40)
+        # Unlike the ordinary fixture, this launcher does not write a marker
+        # into the app; startup may only acknowledge its external transaction.
+        (new_code / "bootstrap_runtime.py").write_text(
+            "from pathlib import Path\nimport sys\n"
+            "root=Path(__file__).resolve().parent\nsys.path.insert(0,str(root))\n"
+            "from core.update_installer import acknowledge_startup\n"
+            "raise SystemExit(0 if acknowledge_startup(root) else 1)\n", encoding="utf-8")
+        expected = {path.relative_to(self.stage): path.read_bytes()
+                    for path in self.stage.rglob("*") if path.is_file()}
+        process = installer.schedule_install(self.install, self.stage, relative, gui_pid=0)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        self.assertEqual(process.wait(timeout=10), 0, (process.smartai_update_directory / "launch.log").read_text())
+        actual = {path.relative_to(self.install): path.read_bytes()
+                  for path in self.install.rglob("*") if path.is_file()}
+        self.assertEqual(actual, expected)
+        self.assertFalse((process.smartai_update_directory / installer.PENDING_RECORD).exists())
+        self.assertEqual(len(list(process.smartai_update_directory.glob("ready-*"))), 1)
+
     def test_helper_start_failure_is_reported_before_app_shutdown(self):
         self.package(self.install)
         self.package(self.stage, commit="b")
@@ -228,6 +254,14 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("Contents/Resources/app/preloaded_models", paths)
         self.assertIn("personal-notes.txt", paths)
         self.assertNotIn("Contents", paths)
+        signature = self.stage / "Contents/_CodeSignature/CodeResources"
+        signature.parent.mkdir(); signature.write_text("fixture signed app")
+        with self.assertRaisesRegex(RuntimeError, "Move user files outside the signed Mac app"):
+            installer.schedule_install(self.install, self.stage, relative, gui_pid=0)
+        self.assertEqual((old_code / "data/memory.db").read_bytes(), b"personal memory")
+        self.assertEqual((self.install / "personal-notes.txt").read_text(), "keep")
+        self.assertTrue(self.stage.is_dir())
+        self.assertFalse(list(self.root.glob(".smartai-update-*")))
 
     def test_explicit_data_inside_managed_directory_is_preserved(self):
         self.package(self.install)
@@ -274,26 +308,37 @@ class InstallerTests(unittest.TestCase):
             installer.schedule_install(self.install, self.install, ".", gui_pid=0)
 
     def test_acknowledgement_rejects_unrelated_path_and_wrong_build(self):
-        self.package(self.install)
-        token = "1" * 32
-        wrong = self.root / "unrelated" / ("ready-" + token)
-        wrong.parent.mkdir()
-        pending = self.install / installer.PENDING_RECORD
-        record = {"ack_path": str(wrong), "token": token, "commit": "a" * 40}
-        pending.write_text(json.dumps(record))
-        self.assertFalse(installer.acknowledge_startup(self.install))
-        self.assertFalse(wrong.exists())
-        transaction = self.root / ".smartai-update-fixture"
-        transaction.mkdir()
-        right = transaction / ("ready-" + token)
-        record.update(ack_path=str(right), commit="b" * 40)
-        pending.write_text(json.dumps(record))
-        self.assertFalse(installer.acknowledge_startup(self.install))
-        self.assertFalse(right.exists())
-        record["commit"] = "a" * 40
-        pending.write_text(json.dumps(record))
-        self.assertTrue(installer.acknowledge_startup(self.install))
-        self.assertEqual(right.read_text().strip(), token)
+        for index, (relative, external) in enumerate([
+                (".", False), ("Contents/Resources/app", False), ("Contents/Resources/app", True)]):
+            with self.subTest(relative=relative, external=external):
+                package = self.install / str(index)
+                code = self.package(package, relative=relative)
+                token = "1" * 32
+                transaction = package.parent / (".smartai-update-fixture-" + str(index))
+                transaction.mkdir()
+                right = transaction / ("ready-" + token)
+                wrong = self.root / "unrelated" / ("ready-" + token)
+                wrong.parent.mkdir(exist_ok=True)
+                pending = (transaction if external else code) / installer.PENDING_RECORD
+                if external:
+                    os.environ[installer.PENDING_ENV] = str(pending)
+                record = {"ack_path": str(right), "token": token, "commit": "a" * 40}
+                for invalid in ({"ack_path": str(wrong)}, {"commit": "b" * 40}, {"token": "bad-token"}):
+                    pending.write_text(json.dumps(dict(record, **invalid)))
+                    self.assertFalse(installer.acknowledge_startup(code))
+                    self.assertFalse(right.exists())
+                    self.assertFalse(wrong.exists())
+                pending.write_text(json.dumps(record))
+                if external:
+                    unrelated = wrong.parent / installer.PENDING_RECORD
+                    unrelated.write_text(json.dumps(record))
+                    os.environ[installer.PENDING_ENV] = str(unrelated)
+                    self.assertFalse(installer.acknowledge_startup(code))
+                    self.assertTrue(unrelated.exists())
+                    os.environ[installer.PENDING_ENV] = str(pending)
+                self.assertTrue(installer.acknowledge_startup(code))
+                self.assertEqual(right.read_text().strip(), token)
+                self.assertFalse(pending.exists())
 
     def test_windows_helper_loads_data_as_json_and_uses_os_process(self):
         # This is structural coverage, not a claim of native Windows execution.

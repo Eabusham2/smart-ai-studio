@@ -5,6 +5,7 @@ from pathlib import Path
 import plistlib
 import shutil
 import subprocess
+import sys
 from types import SimpleNamespace
 import zipfile
 
@@ -85,7 +86,7 @@ def test_mac_launcher_uses_installed_environment_and_preserves_paths_and_argumen
     home = tmp_path / "user with spaces"
     python = home / "Library/Application Support/SmartAI/python/bin/python"
     python.parent.mkdir(parents=True)
-    python.write_text('#!/usr/bin/env bash\nif [ "$1" = -c ]; then exit 0; fi\nprintf "%s\\n" "$PWD" "$@"\n')
+    python.write_text('#!/usr/bin/env bash\nif [ "$1" = -c ]; then exit 0; fi\nprintf "%s\\n" "$PYTHONDONTWRITEBYTECODE" "$PWD" "$@"\n')
     python.chmod(0o755)
     (python.parent.parent / ".smartai-deps-ready").touch()  # Already-installed environment
     bash = shutil.which("bash")
@@ -93,8 +94,8 @@ def test_mac_launcher_uses_installed_environment_and_preserves_paths_and_argumen
     for name in ("launch_studio.sh", "Install_Dependencies.command"):
         subprocess.run([bash, "-n", str(code / name)], check=True, capture_output=True, text=True)
     result = subprocess.run([bash, str(code / "launch_studio.sh"), "an argument with spaces", "literal;$text"],
-                            env={**os.environ, "HOME": str(home)}, check=True, capture_output=True, text=True)
-    assert result.stdout.splitlines() == [str(code), str(code / "app_gui.py"), "an argument with spaces", "literal;$text"]
+                            env={**os.environ, "HOME": str(home), "PYTHONDONTWRITEBYTECODE": "0"}, check=True, capture_output=True, text=True)
+    assert result.stdout.splitlines() == ["1", str(code), str(code / "app_gui.py"), "an argument with spaces", "literal;$text"]
 
 
 def test_embedded_mac_bundle_builds_native_launcher_with_the_pinned_runtime_headers(tmp_path, monkeypatch):
@@ -155,6 +156,7 @@ def test_mac_bootstrap_keeps_native_identity_on_first_second_and_update_launch(t
     monkeypatch.setattr(bootstrap_runtime, "ensure_runtime", lambda root: selected)
     monkeypatch.setenv("PYTHONHOME", "/wrong python")
     monkeypatch.setenv("PYTHONPATH", "/wrong packages")
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "0")
     monkeypatch.setenv("SMARTAI_BOOTSTRAP_PID", "stale-parent")
     calls = []
     monkeypatch.setattr(bootstrap_runtime.os, "execve", lambda executable, arguments, env: calls.append((executable, arguments, env)))
@@ -167,6 +169,7 @@ def test_mac_bootstrap_keeps_native_identity_on_first_second_and_update_launch(t
         assert executable == str(launcher)
         assert arguments == [str(launcher), "--smartai-run-python", str(selected.resolve()), str(code / "app_gui.py"), *args]
         assert env["SMARTAI_BOOTSTRAP_PID"] == str(os.getpid())
+        assert env["PYTHONDONTWRITEBYTECODE"] == "1"
         assert "PYTHONHOME" not in env and "PYTHONPATH" not in env
     assert bootstrap_runtime.main(["--smoke-test"]) == 0
     assert calls[-1][1][-1] == str(code / "package_smoke.py")
@@ -178,3 +181,20 @@ def test_mac_source_bundle_fallback_does_not_reenter_an_applescript_applet(tmp_p
     (code.parent.parent / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "applet"}))
     monkeypatch.setattr(bootstrap_runtime.sys, "platform", "darwin")
     assert bootstrap_runtime.macos_native_launcher(code) is None
+
+
+@pytest.mark.parametrize("platform_name", ["darwin", "linux"])
+def test_direct_mac_bootstrap_keeps_imports_from_mutating_the_bundle(tmp_path, platform_name):
+    shutil.copy2(ROOT / "bootstrap_runtime.py", tmp_path / "bootstrap_runtime.py")
+    (tmp_path / "bytecode_probe.py").write_text("value = 42\n")
+    script = '''
+import os, runpy, sys
+sys.path.insert(0, sys.argv[1])
+sys.platform = sys.argv[2]
+sys.dont_write_bytecode = False
+runpy.run_path(os.path.join(sys.argv[1], 'bootstrap_runtime.py'), run_name='bootstrap_probe')
+import bytecode_probe
+assert bytecode_probe.value == 42
+'''
+    subprocess.run([sys.executable, '-E', '-c', script, str(tmp_path), platform_name], check=True)
+    assert bool(list(tmp_path.rglob('bytecode_probe*.pyc'))) == (platform_name != 'darwin')

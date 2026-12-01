@@ -19,6 +19,7 @@ import uuid
 
 BUILD_RECORD = ".smartai-build.json"
 PENDING_RECORD = ".smartai-update-pending.json"
+PENDING_ENV = "SMARTAI_UPDATE_PENDING"
 REPOSITORY = "Eabusham2/smart-ai-studio"
 _LAYOUTS = {".", "Contents/Resources/app", "SmartAI.AppDir/usr/bin"}
 _USER_NAMES = {
@@ -26,7 +27,7 @@ _USER_NAMES = {
     ".venv", "venv", "logs", "outputs", "exports", "artifacts", "workspaces",
     "custom_models.json", "memory.db",
 }
-_IGNORED_NAMES = {".git", "__pycache__", PENDING_RECORD}
+_IGNORED_NAMES = {".git", "__pycache__", PENDING_RECORD, ".smartai-full-install-commit"}
 
 
 def _record(code: Path) -> dict:
@@ -348,6 +349,10 @@ def schedule_install(install_root: Path, staged_root: Path, code_relative: str, 
     """
     install, staged = _layout(install_root, staged_root, code_relative)
     preserve = preservation_paths(install, staged, code_relative)
+    mac_bundle = code_relative == "Contents/Resources/app"
+    if mac_bundle and (staged / "Contents/_CodeSignature/CodeResources").is_file() and preserve:
+        raise RuntimeError("Move user files outside the signed Mac app before updating: "
+                           + ", ".join(preserve) + ". No files were changed.")
     for relative in preserve:
         for root in (install, staged):
             if not (root / relative).parent.resolve().is_relative_to(root):
@@ -373,7 +378,7 @@ def schedule_install(install_root: Path, staged_root: Path, code_relative: str, 
     }
     pending = {"ack_path": plan["ack"], "token": token,
                "commit": _record(staged / code_relative)["commit"]}
-    pending_path = staged / code_relative / PENDING_RECORD
+    pending_path = (transaction if mac_bundle else staged / code_relative) / PENDING_RECORD
     pending_path.write_text(json.dumps(pending) + "\n", encoding="utf-8")
     manifest = transaction / "plan.json"
     manifest.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
@@ -394,6 +399,10 @@ def schedule_install(install_root: Path, staged_root: Path, code_relative: str, 
             options = {"start_new_session": True}
         with log.open("ab") as output:
             env = dict(os.environ)
+            if mac_bundle:
+                # Keep the signed app unchanged through bootstrap and startup.
+                env[PENDING_ENV] = str(pending_path)
+                env["PYTHONDONTWRITEBYTECODE"] = "1"
             if env.get("SMARTAI_DATA_DIR"):
                 env["SMARTAI_DATA_DIR"] = str(Path(env["SMARTAI_DATA_DIR"]).expanduser().resolve())
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
@@ -432,13 +441,19 @@ def schedule_install(install_root: Path, staged_root: Path, code_relative: str, 
 def acknowledge_startup(app_root: Path | None = None) -> bool:
     """Called once the new GUI is ready, allowing the helper to retain its backup."""
     code = Path(app_root or Path(__file__).resolve().parents[1]).resolve()
-    pending = code / PENDING_RECORD
-    if not pending.is_file():
-        return False
+    mac_bundle = code.name == "app" and code.parent.name == "Resources" and code.parent.parent.name == "Contents"
+    external = os.environ.get(PENDING_ENV, "") if mac_bundle else ""
+    # Older installed updaters still put the handshake inside the staged app.
+    pending = Path(external) if external else code / PENDING_RECORD
     try:
-        if pending.stat().st_size > 4096:
+        if (pending.is_symlink() or not pending.is_file() or pending.stat().st_size > 4096
+                or (external and (not pending.is_absolute() or pending.name != PENDING_RECORD
+                    or pending.parent.parent != code.parents[2].parent
+                    or pending.parent.is_symlink()))):
             return False
         value = json.loads(pending.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            return False
         token = value.get("token", "")
         if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
             return False
@@ -447,6 +462,7 @@ def acknowledge_startup(app_root: Path | None = None) -> bool:
         ack = Path(value.get("ack_path", ""))
         if (not ack.is_absolute() or ack.name != "ready-" + token
                 or not ack.parent.name.startswith(".smartai-update-")
+                or (external and ack.parent != pending.parent)
                 or ack.is_symlink() or ack.parent.is_symlink() or not ack.parent.is_dir()):
             return False
         # The transaction must be beside this installed package, never an

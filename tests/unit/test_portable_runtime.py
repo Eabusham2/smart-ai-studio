@@ -5,7 +5,9 @@ import importlib.util
 import io
 import json
 import os
+import plistlib
 import subprocess
+import sys
 import tarfile
 from types import SimpleNamespace
 import pytest
@@ -88,6 +90,7 @@ def test_receipts_reject_wrong_commit_missing_file_and_corruption(tmp_path):
         (tmp_path/f'SmartAI-{target}.receipt.json').write_text(json.dumps({
             'schema':1,'target':target,'commit':'a'*40,'gui_smoke':'passed','setup_smoke':'passed',
             'bonsai_native_smoke':'passed',
+            'macos_archive_signature':'passed',
             'bundled_native_verified':'not_applicable' if target.startswith('Windows') else 'passed',
             'files':files}))
     verifier.verify(tmp_path,'a'*40)
@@ -213,7 +216,7 @@ def test_mac_smoke_checks_native_entry_and_direct_bootstrap_relaunch(tmp_path, m
     assert calls[0][1]['env']['SMARTAI_SMOKE_DATA_DIR'] == calls[1][1]['env']['SMARTAI_SMOKE_DATA_DIR']
 
 
-@pytest.mark.parametrize('missing', ['setup_smoke', 'bundled_native_verified'])
+@pytest.mark.parametrize('missing', ['setup_smoke', 'bundled_native_verified', 'macos_archive_signature'])
 def test_release_refuses_package_without_format_specific_launch_proof(tmp_path, missing):
     for target in ('Linux-x86_64','Windows-x86_64','macOS-arm64'):
         rows = []
@@ -223,6 +226,7 @@ def test_release_refuses_package_without_format_specific_launch_proof(tmp_path, 
             rows.append({'name':path.name,'size':7,'sha256':hashlib.sha256(b'package').hexdigest()})
         receipt={'schema':1,'target':target,'commit':'a'*40,'gui_smoke':'passed',
                  'setup_smoke':'passed','bonsai_native_smoke':'passed',
+                 'macos_archive_signature':'passed',
                  'bundled_native_verified':'not_applicable' if target.startswith('Windows') else 'passed','files':rows}
         if target == 'macOS-arm64':
             receipt.pop(missing)
@@ -259,3 +263,60 @@ def test_native_package_gate_checks_actual_private_installation():
     assert "setup_home.glob('runtimes/*/.smartai-deps-ready')" in source
     assert "Setup did not initialize its isolated private runtime" in source
     assert "Second Setup launch unexpectedly reinstalled dependencies" in source
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Mac bundle aliases require POSIX symlink support')
+def test_mac_aliases_are_materialized_before_signing_and_remain_updater_compatible(tmp_path):
+    from core.app_updates import extract_update
+    app = tmp_path / 'build/SmartAI.app'
+    data = app / 'Contents/Resources/data'
+    data.mkdir(parents=True)
+    (data / 'payload').write_bytes(b'runtime')
+    (data.parent / 'directory-alias').symlink_to('data', target_is_directory=True)
+    (data.parent / 'file-alias').symlink_to('data/payload')
+    escaped = data.parent / 'external-alias'
+    escaped.symlink_to(tmp_path)
+    final = tmp_path / 'final/SmartAI.app'
+    with pytest.raises(RuntimeError, match='link escapes'):
+        builder.relocate_macos_app(app, final)
+    assert not final.exists()
+    escaped.unlink()
+    builder.relocate_macos_app(app, final)
+    assert not any(path.is_symlink() for path in final.rglob('*'))
+    archive = tmp_path / 'portable.zip'
+    builder.archive_tree(final, archive)
+    extracted = extract_update(archive, tmp_path / 'unpacked', 'macOS-arm64')
+    for name in ('data/payload', 'directory-alias/payload', 'file-alias'):
+        assert (extracted / 'Contents/Resources' / name).read_bytes() == b'runtime'
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Exercises real Apple signing and ZIP extraction')
+@pytest.mark.parametrize('mutate_on_launch', [False, True])
+def test_mac_archive_preserves_signature_and_refuses_startup_resource_changes(tmp_path, monkeypatch, mutate_on_launch):
+    app = tmp_path / 'SmartAI.app'
+    executable = app / 'Contents/MacOS/applet'
+    executable.parent.mkdir(parents=True)
+    code = app / 'Contents/Resources/app'
+    code.mkdir(parents=True)
+    (code / 'fixture.txt').write_text('signed resource\n')
+    (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+        'CFBundleIdentifier': 'com.smartai.packaging-test',
+        'CFBundleExecutable': 'applet', 'CFBundlePackageType': 'APPL',
+    }))
+    source = tmp_path / 'launcher.c'
+    source.write_text('int main(void) { return 0; }\n')
+    subprocess.run(['xcrun', 'clang', str(source), '-o', str(executable)], check=True)
+    launched = []
+    def launch(extracted_code, **_kwargs):
+        assert extracted_code != code
+        subprocess.run([str(extracted_code.parents[1] / 'MacOS/applet')], check=True)
+        launched.append(extracted_code)
+        if mutate_on_launch:
+            (extracted_code / 'fixture.txt').write_text('changed after signing\n')
+    monkeypatch.setattr(builder, 'smoke_app', launch)
+    if mutate_on_launch:
+        with pytest.raises(subprocess.CalledProcessError):
+            builder.archive_macos_app(app, tmp_path / 'portable.zip')
+    else:
+        builder.archive_macos_app(app, tmp_path / 'portable.zip')
+    assert len(launched) == 1

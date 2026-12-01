@@ -101,7 +101,8 @@ int main(int argc, char **argv) {
     if (setenv("SMARTAI_MACOS_NATIVE_LAUNCH", "1", 1)
         || setenv("SMARTAI_MACOS_APP_BUNDLE", bundle_path, 1)
         || setenv("SMARTAI_MACOS_APP_NAME", name, 1)
-        || setenv("SMARTAI_MACOS_APP_IDENTIFIER", identifier, 1)) {
+        || setenv("SMARTAI_MACOS_APP_IDENTIFIER", identifier, 1)
+        || setenv("PYTHONDONTWRITEBYTECODE", "1", 1)) {
         return fail("Could not initialize the application environment.");
     }
     unsetenv("PYTHONHOME");
@@ -120,6 +121,7 @@ int main(int argc, char **argv) {
     PyConfig config;
     init_config(&config);
     config.use_environment = 0;
+    config.write_bytecode = 0; /* Imports must not modify the signed app bundle. */
     config.user_site_directory = 0;
     config.parse_argv = 1;
     config.safe_path = 0; /* The selected application script owns its import directory. */

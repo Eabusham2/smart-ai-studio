@@ -859,6 +859,8 @@ jobs:
 
           Mac launches and relaunches keep the Smart AI Studio application identity. The installer ZIP preserves its executable permission, and the built-in Bonsai 2.5 MLX presets, including CRACK, retain their exact downloads and MTP settings.
 
+          **Mac portable packaging fix:** completed app bundles are now signed and verified after ZIP extraction and first launch. Runtime links are materialized before signing, and startup and installation preserve the bundle signature. Use a fresh Mac portable download or the full installer for this update so an older updater cannot copy its old installer stamp into the signed app.
+
           ### Start here
 
           | Your computer | Download | Next step |
@@ -870,6 +872,7 @@ jobs:
           ### Other installation choices
 
           - [Mac portable ZIP]({base}SmartAI-macOS-arm64-portable.zip): extract SmartAI.app and open it, or move it to your own Applications folder.
+          - Mac first open: these builds are ad-hoc signed, not Apple-notarized. If macOS blocks a trusted browser-downloaded copy, use the Mac installer above, or move SmartAI.app to `~/Applications` and run `xattr -dr com.apple.quarantine "$HOME/Applications/SmartAI.app"` once before reopening it. This applies only to that app.
           - Smaller Setup downloads: [Mac]({base}SmartAI-macOS-arm64-Setup.zip), [Windows]({base}SmartAI-Windows-x86_64-Setup.zip), [Linux]({base}SmartAI-Linux-x86_64-Setup.zip). These install private dependencies on first launch.
           - The Mac installer verifies the app archive, preserves chat/learning data and backs up an existing app. Quit SmartAI before upgrading. `SMARTAI_FULL_TARGET` can select a different installation location.
           - Release receipts and any Linux parts are used automatically. You do not need separate native ZIPs, checksum files, reassembly scripts or a Mac portable kit.
