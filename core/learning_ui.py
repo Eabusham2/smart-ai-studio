@@ -12,6 +12,7 @@ TASKS = {
     "Study relevant evidence": {"method": "ingest", "source": "", "strategy": "evidence", "question": "", "max_chunks": 8},
     "Practice examples": {"method": "few_shot", "demonstrations": [{"prompt": "", "completion": ""}, {"prompt": "", "completion": ""}], "query": "", "votes": 3},
     "Adapt to a question": {"method": "query_adapt", "context": "", "query": ""},
+    "TTT fast weights (Hybrid)": {"method": "fast_weights", "context": "", "query": "", "steps": 1},
     "Learn from a checked answer": {"method": "reinforce", "prompt": "", "mode": "verifier", "verifier": {"kind": "exact", "expected": ""}, "rollouts": 4, "rounds": 1},
     "Learn from agreement": {"method": "reinforce", "prompt": "", "mode": "consensus", "rollouts": 4, "rounds": 1},
     "Discover a better solution": {"method": "discover", "prompt": "Write a Python function sum_squares(values) that returns the sum of squares.",
@@ -56,7 +57,7 @@ def show_online_learning(app):
     ttk.Combobox(implementation_bar, textvariable=implementation_var, values=("legacy", "managed", "hybrid"),
                  width=12, state="readonly").pack(side="left", padx=5)
     ttk.Label(frame, text="legacy: original learning. managed: persistent context learning.\n"
-              "hybrid: original updates with persistent memory and validation.\n"
+              "hybrid: original updates, persistent memory and temporary TTT fast weights.\n"
               "Changing implementation reloads a resident model. Each implementation keeps its own saved weights and chat.",
               wraplength=810, justify="left").pack(anchor="w", pady=(0, 8))
 
@@ -92,10 +93,10 @@ def show_online_learning(app):
         request_editor.delete("1.0", "end")
         request_editor.insert("1.0", json.dumps(TASKS[task_var.get()], ensure_ascii=False, indent=2))
         method = TASKS[task_var.get()]["method"]
-        can_practice = not method.startswith("bank_") and method != "capabilities"
+        can_practice = not method.startswith("bank_") and method not in {"capabilities", "fast_weights"}
         temporary_button.configure(state="normal" if can_practice else "disabled")
         if not can_practice:
-            temporary_var.set(False)
+            temporary_var.set(method == "fast_weights")
 
     chooser.bind("<<ComboboxSelected>>", choose)
 

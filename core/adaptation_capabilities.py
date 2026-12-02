@@ -86,4 +86,8 @@ def adaptation_capabilities(backend):
     for key in ("causal_lm", "reward_policy", "query_only"):
         if not result[key]:
             reasons[key] = reason
+    result["fast_weights"] = result["causal_lm"] and getattr(backend, "learning_implementation", None) == "hybrid"
+    if not result["fast_weights"]:
+        reasons["fast_weights"] = (reasons.get("causal_lm") or
+                                   "TTT fast weights require the hybrid learning implementation.")
     return result

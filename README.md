@@ -234,7 +234,7 @@ ai • llm • local-ai • mlx • apple-silicon • 1-58bit • bitlinear • 
 
 ## Persistent chat memory
 
-At 80% of Context, eligible text backends start learning from old, complete exchanges. Sleep offers the original verified-episode/EWC queue and a separate current-chat update on the loaded model. Parameter validation and generated recall checks gate retirement from model input; the complete transcript stays in a paged archive. Memory Explorer shows checkpoints, scoped memory, and online learning controls. [Backend support, storage and recall evaluation](docs/parametric-memory.md)
+At 80% of Context, eligible text backends start learning from old, complete exchanges. Sleep offers the original verified-episode/EWC queue and a separate current-chat update on the loaded model. Validated, saved parameter updates permit retirement from model input without automatic recall quizzes; the complete transcript stays in a paged archive. Memory Explorer shows checkpoints, scoped memory, and online learning controls. [Backend support, storage and recall evaluation](docs/parametric-memory.md)
 
 **Online learning** adds resumable document ingestion, evidence selection, few-shot practice, fixed-KV query adaptation on supported models, verifier/consensus reward updates, entropic discovery with PUCT candidate reuse, and a searchable bank of document adapters. Learning persists in the selected model, session or project scope by default. Select **Temporary practice** to use a request copy and restore the prior learned state afterwards. Hardware and runtime capabilities are checked before updates. [Workflows and CLI](docs/test-time-learning.md) · [Research coverage and exclusions](docs/ttt-research-coverage.md)
 
@@ -273,8 +273,8 @@ Older adapter formats have explicit restore/import paths, and evaluation runs ke
 their learned checkpoints separate from desktop memory. [Compatibility and storage](docs/PROJECT_DOCUMENTATION.md#23-persistent-learning-and-sequential-best-work-pr-17)
 
 **Memory beyond the working window:** accepted learning updates can remain in saved
-parameters after verified source text leaves the active prompt. The transcript stays
-archived. A rejected recall check, protected or unfinished content, an oversized
+parameters after learned source text leaves the active prompt. The transcript stays
+archived. A rejected parameter update, protected or unfinished content, an oversized
 request, or unavailable training can still reach the model's finite context limit.
 Strata remains inference-only; native GGUF/Prism/BitNet learning needs a compatible
 parent and deployment toolchain. [Backend and recall conditions](docs/parametric-memory.md)

@@ -24,8 +24,9 @@ def exchange(i):
             {"role": "assistant", "content": f"I recorded sample {i} as cedar{i}."}]
 
 
-def test_hybrid_commits_one_checkpoint_and_retires_only_after_full_recall(tmp_path):
+def test_hybrid_commits_validated_updates_without_generated_recall_checks(tmp_path):
     backend = RecordingBackend(tmp_path)
+    backend.stream_generate_tokens = Mock(side_effect=AssertionError("Unexpected recall generation"))
     service = make_online_consolidator(backend, implementation="hybrid", session_id="same-chat")
     assert type(service) is HybridAwakeOnlineConsolidator
     history = exchange(1)
@@ -41,10 +42,10 @@ def test_hybrid_commits_one_checkpoint_and_retires_only_after_full_recall(tmp_pa
     assert backend.train_calls == 2 and service.consolidation_count == 1
 
     backend.regress = False
-    backend.stream_generate_tokens = lambda *args, **kwargs: iter(["unknown"])
-    assert not service.consolidate_chunk_sync(exchange(2))
-    assert service.active_history(exchange(2))
+    assert service.consolidate_chunk_sync(exchange(2))
+    assert not service.active_history(exchange(2))
     assert backend.train_calls == 3
+    backend.stream_generate_tokens.assert_not_called()
 
 
 def test_hybrid_canonicalizes_evidence_and_binds_it_to_one_lesson(tmp_path):

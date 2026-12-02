@@ -6914,7 +6914,7 @@ assert glyph_res["invariants_passed"] == True
         txt_cons_log.pack(fill="both", expand=True, pady=(0, 10))
         txt_cons_log.insert("1.0", "Verified episodes replays this model and learning implementation's queue of verified solutions into its selected memory scope. "
                             "Earlier shared records remain separate in the read-only history; accepted updates acknowledge only this model's trained rows. "
-                            "Current chat exchanges separately consolidates completed dialogue, retiring text only after recall validation. "
+                            "Current chat exchanges consolidates completed dialogue after a validated parameter update, without automatic recall quizzes. "
                             "The transcript remains available in chat.\n")
 
         def _refresh_pending(_event=None):
@@ -6997,7 +6997,7 @@ assert glyph_res["invariants_passed"] == True
                                    f"no additional training ran.\nCheckpoint: {res['adapter_saved_to']}")
                     elif res["status"] == "retained":
                         message = (f"Weights updated; the exchanges remain in active context. "
-                                   f"{res.get('retirement_reason', 'Recall is not yet verified.')}\n"
+                                   f"{res.get('retirement_reason', 'The update has not retired these exchanges.')}\n"
                                    f"Checkpoint: {res['adapter_saved_to']}")
                     else:
                         unit = "episode(s)" if verified_episodes else "exchange(s)"

@@ -101,7 +101,7 @@ def optimize_rows(backend, rows, optimizer, penalty, steps, max_tokens, supervis
                 cancel_if_requested(cancel_event)
                 if not weight:
                     continue
-                if not supervise_prompt or row.get("messages") is not None:
+                if not supervise_prompt or row.get("messages") is not None or "causal_text" in row:
                     ids, labels = tokenize_training_row(backend.tokenizer, row, supervise_prompt=supervise_prompt)
                 else:
                     if not str(row.get("prompt") or "").strip() or not str(row.get("completion") or "").strip():

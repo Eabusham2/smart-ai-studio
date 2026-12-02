@@ -525,6 +525,10 @@ def install_memory_runtime(cls):
         temporary = options.pop("temporary", False)
         if type(temporary) is not bool:
             raise ValueError("temporary must be a boolean")
+        if method == "fast_weights":
+            if requested_scope is not None:
+                raise ValueError("TTT fast weights copy the current memory; select its scope before starting")
+            temporary = True
         if temporary and requested_scope is not None:
             raise ValueError("Choose temporary practice or a persistent scope, not both")
         if temporary and (method.startswith("bank_") or method == "capabilities"):
@@ -534,6 +538,9 @@ def install_memory_runtime(cls):
             raise ValueError("Select the saved-memory owner with set_learning_scope before managing its bank")
         started = time.perf_counter()
         with self._model_lock, _PeakRSS() as measured:
+            if (method == "fast_weights" and
+                    getattr(self.awake_consolidator, "learning_implementation", None) != "hybrid"):
+                raise ValueError("TTT fast weights require the hybrid learning implementation")
             if (method != "capabilities" and
                     getattr(getattr(self, "awake_consolidator", None), "learning_implementation", None) == "legacy"):
                 raise RuntimeError("Select managed persistent learning in Learning & saved memory before running this task")

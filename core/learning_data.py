@@ -87,6 +87,12 @@ def format_training_row(tokenizer, item: Mapping) -> tuple[str, str]:
 
 
 def tokenize_training_row(tokenizer, item: Mapping, *, supervise_prompt: bool = True) -> tuple[list[int], list[int]]:
+    if "causal_text" in item:
+        text = item["causal_text"]
+        if not isinstance(text, str) or not text.strip() or not supervise_prompt:
+            raise ValueError("Raw causal context requires nonempty text and full next-token supervision")
+        tokens = encode_text(tokenizer, text)
+        return tokens, [IGNORE_INDEX, *tokens[1:]] if tokens else []
     full, prefix = format_training_row(tokenizer, item)
     tokens = encode_text(tokenizer, full)
     labels = list(tokens)

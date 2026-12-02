@@ -133,7 +133,7 @@ class OnlineLearning:
         """
         if not isinstance(request, dict):
             raise ValueError("An online learning request must be a JSON object")
-        handlers = {"ingest": self.ingest, "few_shot": self.few_shot,
+        handlers = {"ingest": self.ingest, "few_shot": self.few_shot, "fast_weights": self.fast_weights,
                     "query_adapt": self.query_adapt, "reinforce": self.reinforce, "discover": self.discover,
                     "consolidate_candidates": self.consolidate_candidates}
         options = dict(request)
@@ -416,6 +416,31 @@ class OnlineLearning:
         return {**result, "answer": counts[0][0] if counts else None, "votes": dict(counts),
                 "training_rows": len(rows), "invalid_votes": invalid, "arc_views": len(views) if is_grid else 0,
                 "tied": len(counts) > 1 and counts[0][1] == counts[1][1]}
+
+    def fast_weights(self, context, query, *, max_tokens=64, max_window_tokens=128,
+                     steps=1, learning_rate=1e-4, cancel_event=None):
+        """Answer with context-adapted Hybrid factors in a caller-owned temporary scope."""
+        if self.service.learning_implementation != "hybrid":
+            raise ValueError("TTT fast weights require the hybrid learning implementation")
+        scope = getattr(getattr(self.backend, "learning_state", None), "scope", None)
+        if getattr(scope, "kind", None) != "request":
+            raise ValueError("Run TTT fast weights through run_online_learning() to isolate and restore learned state")
+        self._require("fast_weights")
+        _text(context, "context")
+        _text(query, "query")
+        _integer(max_tokens, 1, "max_tokens")
+        _integer(max_window_tokens, 2, "max_window_tokens")
+        _integer(steps, 1, "steps")
+        _number(learning_rate, "learning_rate")
+        question = f"Use the passage to answer the question.\nPassage:\n{context}\nQuestion: {query}"
+        if self.generate is None:
+            generation_room(self.backend, generation_prefix(self.backend, question), max_tokens)
+        row = {"prompt": "Continue the passage.", "completion": context, "causal_text": context}
+        result = self.service.train_pairs([row], evidence=[context], mode="ttt_fast_weights",
+            steps=steps, learning_rate=learning_rate, cancel_event=cancel_event,
+            training_options={"supervise_prompt": True, "max_window_tokens": max_window_tokens})
+        return {**result, "answer": self._answer(question, max_tokens, 0, cancel_event),
+                "fast_weight_objective": "context_next_token", "generation_includes_context": True}
 
     def query_adapt(self, context, query, *, max_tokens=64, max_context_tokens=None, max_window_tokens=64,
                     steps=2, learning_rate=1e-4, cancel_event=None):

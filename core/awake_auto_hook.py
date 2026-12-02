@@ -365,7 +365,7 @@ def prepare_awake_request(engine, prompt, history, cancel_event=None):
     return prompt, history
 
 
-def _oldest_completed_chunk(history: List[Dict[str, str]], ratio: float) -> tuple[list, list]:
+def _legacy_oldest_completed_chunk(history: List[Dict[str, str]], ratio: float) -> tuple[list, list]:
     """Take an oldest prefix ending on assistant, while always retaining recent turns."""
     if len(history) <= 2:
         return [], history
@@ -471,7 +471,7 @@ def _apply_legacy_awake_learning(self, history, prompt: Optional[str] = None):
     consolidated_turns = 0
     original_tokens = current_tokens
     while current_tokens > target_tokens:
-        chunk, candidate_retained = _oldest_completed_chunk(
+        chunk, candidate_retained = _legacy_oldest_completed_chunk(
             retained,
             getattr(consolidator, "evict_ratio", 0.40),
         )

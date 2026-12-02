@@ -1,10 +1,9 @@
-"""Bounded explicit adaptation, restart semantics, and answer-blind retirement gates."""
+"""Bounded explicit adaptation, restart semantics, and temporary fast weights."""
 import json
 import threading
 
 import pytest
 
-from core.context_memory import ChatArchive
 from core.online_consolidator import ManagedAwakeOnlineConsolidator
 from core.test_time_learning import OnlineLearning
 from tests.unit.context_backend_fixture import TransactionalBackend
@@ -16,6 +15,93 @@ def workflow(tmp_path, monkeypatch):
     monkeypatch.setattr("core.online_consolidator.release_training_memory",
                         lambda backend: {"after_mb": 0, "released_mb": 0})
     return OnlineLearning(ManagedAwakeOnlineConsolidator(TransactionalBackend(tmp_path / "state")))
+
+
+def test_fast_weights_preserve_exact_context_targets_and_require_temporary_hybrid(workflow):
+    from types import SimpleNamespace
+    from core.learning_data import IGNORE_INDEX, iter_training_windows
+
+    text = "First context.\nSecond context."
+    tokenizer = SimpleNamespace(encode=lambda value, **kwargs: list(value.encode()))
+    windows = list(iter_training_windows(tokenizer, [{"causal_text": text}], max_tokens=8))
+    targets = [value for window in windows for value in window.labels if value != IGNORE_INDEX]
+    assert targets == list(text.encode())[1:]
+    with pytest.raises(ValueError, match="full next-token supervision"):
+        list(iter_training_windows(tokenizer, [{"causal_text": text}], supervise_prompt=False))
+    with pytest.raises(ValueError, match="hybrid"):
+        workflow.fast_weights(text, "Question")
+    workflow.service.learning_implementation = "hybrid"
+    with pytest.raises(ValueError, match="isolate and restore"):
+        workflow.fast_weights(text, "Question")
+
+
+@pytest.mark.parametrize("tiny_controller", [(96, "cpu")], indirect=True)
+@pytest.mark.parametrize("cancel", [False, True])
+def test_fast_weights_change_live_inference_then_restore_hybrid_parent(tiny_controller, monkeypatch, cancel):
+    import torch
+    from core.memory_runtime import install_memory_runtime
+    from core.online_consolidator import HybridAwakeOnlineConsolidator
+
+    backend = tiny_controller
+
+    class Engine:
+        def __init__(self):
+            self.awake_consolidator = None
+
+        @property
+        def is_model_loaded(self):
+            return backend.model is not None
+
+        def load_model(self, model_name, model_path=None, backend=None, model_info=None):
+            tiny_controller.unload_model()
+            tiny_controller.learning_implementation = "hybrid"
+            tiny_controller.learning_scope = self.learning_scope
+            assert tiny_controller.load_model()
+            self.awake_consolidator = HybridAwakeOnlineConsolidator(tiny_controller, lambda_ewc=0)
+            return {"status": "loaded"}
+
+        def solve(self, prompt):
+            return prompt, {}
+
+    install_memory_runtime(Engine)
+    engine = Engine()
+    engine.load_model("tiny")
+    backend.train_mini_batch({}, [{"prompt": "vault color", "completion": "red"}],
+                             steps=1, validation_callback=lambda candidate: True)
+    parent = backend.learning_state
+    pointer = (parent.directory / "current.json").read_bytes()
+    original = {name: value.detach().clone() for name, value in backend.model.named_parameters()}
+    before = backend.score_learning_probe("vault color", "slate")
+    context = "the vault color is slate"
+    ids = torch.tensor([backend.tokenizer.encode(context)], device=next(backend.model.parameters()).device)
+    with torch.no_grad():
+        raw_loss = float(backend.model(input_ids=ids, labels=ids).loss)
+    observed = []
+
+    def answer(work, prompt, tokens, temperature, event):
+        assert work.backend.learning_state.scope.kind == "request"
+        score = work.backend.score_learning_probe("vault color", "slate")
+        assert score != before
+        with torch.no_grad():
+            assert float(work.backend.model(input_ids=ids, labels=ids).loss) < raw_loss
+        observed.append(score)
+        if cancel:
+            raise InterruptedError("cancelled fast-weight answer")
+        return "adapted answer"
+
+    monkeypatch.setattr(OnlineLearning, "_answer", answer)
+    request = {"method": "fast_weights", "context": context, "query": "What color?"}
+    if cancel:
+        with pytest.raises(InterruptedError, match="fast-weight answer"):
+            engine.run_online_learning(request)
+    else:
+        result = engine.run_online_learning(request)
+        assert result["answer"] == "adapted answer" and not result["state_persisted"]
+        assert result["parameter_drift_l2"] > 0 and result["fast_weight_objective"] == "context_next_token"
+    assert observed and not engine._owned_request_stores
+    assert backend.learning_state.scope == parent.scope
+    assert (parent.directory / "current.json").read_bytes() == pointer
+    assert all(torch.equal(value, original[name]) for name, value in backend.model.named_parameters())
 
 
 def test_stream_resume_seeks_exact_utf8_boundaries_and_all_files(workflow, tmp_path):
@@ -115,32 +201,6 @@ def test_consensus_and_task_verifier_never_enter_generation_prompt(workflow, mon
     rows = workflow.backend.received_batches[-1]
     assert [r["reward"] for r in rows] == [1.0, 0.0, 0.0, 0.0]
     assert prompts == ["solve"] * 8 and all(row["prompt"] == "solve" for row in rows)
-
-
-def test_full_reconstruction_guards_each_exchange_and_earlier_receipts(workflow, tmp_path):
-    archive = ChatArchive(str(tmp_path / "chat.sqlite3"), "a")
-    def append(index):
-        archive.append({"role": "user", "content": f"The archive label for sample {index} is cedar{index}."})
-        archive.append({"role": "assistant", "content": f"I recorded sample {index} as cedar{index}."})
-    append(0)
-    service = workflow.service
-    assert service.sleep(archive)["turns_retired"] == 2
-    original_generate = workflow.backend.stream_generate_tokens
-    def forget_new_turn(prompt, **kwargs):
-        if "Quote the entire original assistant" in prompt and "sample 1" in prompt:
-            yield "I recorded something."
-        else:
-            yield from original_generate(prompt, **kwargs)
-    workflow.backend.stream_generate_tokens = forget_new_turn
-    append(1)
-    result = service.sleep(archive)
-    assert result["status"] == "retained" and result["parameter_drift_l2"] > 0
-    assert service.active_history(archive) == archive[2:]
-    pointer = (workflow.backend.learning_state.directory / "current.json").read_bytes()
-    workflow.backend.stream_generate_tokens = lambda *args, **kwargs: iter(["unknown"])
-    with pytest.raises(RuntimeError, match="previously retired"):
-        service.sleep(archive)
-    assert (workflow.backend.learning_state.directory / "current.json").read_bytes() == pointer
 
 
 def test_candidate_distillation_preserves_distinct_consensus_traces(workflow):

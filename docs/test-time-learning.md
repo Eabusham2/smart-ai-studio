@@ -18,7 +18,7 @@ This implementation adds mechanisms from several research directions. It is not 
 | Consolidate candidate solutions | Select verified or majority-supported traces, including supplied agent trajectories; learn individual and peer-conditioned completions; generate a fresh answer after an accepted update. |
 | Retrieve a parameter memory | Train independent document adapters, index the complete source incrementally, pin validated generations, and ask each selected model whether its memory is useful. The ordinary solver synthesizes the accepted recalled answers. Original documents are not inserted into the answer prompt. |
 
-Online updates use the existing model's native chat formatting, finite-drift checks, candidate validation, checkpoint integrity checks, and rollback. EWC and bounded replay guard earlier behavior. A fixed amount of adaptive state does not guarantee indefinite retention of every fact.
+Online updates use the existing model's native chat formatting, finite-drift checks, candidate validation, checkpoint integrity checks, and rollback. Hybrid's [TTT fast weights](hybrid-learning.md#ttt-fast-weights) task instead supervises raw context tokens in a temporary copy of the current checkpoint, answers with the adapted weights, and restores the original state. EWC and bounded replay guard earlier behavior. A fixed amount of adaptive state does not guarantee indefinite retention of every fact.
 
 ## Select the memory lifetime
 

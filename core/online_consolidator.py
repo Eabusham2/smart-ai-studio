@@ -14,8 +14,8 @@ from uuid import uuid4
 
 from core.context_memory import (ChatArchive, ContextOverflow, RetirementLedger, TranscriptTurn, completed_groups,
                                  iter_completed_exchanges, oldest_completed_chunk, working_history)
-from core.learning_recall import (PromptTooLong, RecallBank, ReplayBank, SegmentedRecall, StreamCursorBank, check_cancel,
-                                  generation_room, needs_segmented_recall, passes_recall, retirement_probes)
+from core.learning_recall import (PromptTooLong, ReplayBank, SegmentedRecall, StreamCursorBank, check_cancel,
+                                  generation_room, needs_segmented_recall)
 from core.legacy_online_consolidator import LegacyAwakeOnlineConsolidator
 from core.learning_implementation import get_learning_implementation, learning_mode_kwargs
 from core.training_memory import backend_label, process_rss_mb
@@ -178,6 +178,13 @@ class ManagedAwakeOnlineConsolidator:
     def _memory(manifest):
         return (manifest or {}).get("metadata", {}).get("memory", {})
 
+    @staticmethod
+    def _retirement_head(memory):
+        # Keep existing receipts usable without claiming new updates passed recall quizzes.
+        if memory.get("retirement_policy") == "validated_update" or memory.get("recall_version") == 1:
+            return memory.get("retirement_head")
+        return None
+
     def _loaded_head(self, store):
         manifest = store.current_manifest(verify=False)
         # Another process may have committed a newer adapter since this model
@@ -193,9 +200,7 @@ class ManagedAwakeOnlineConsolidator:
             if not matches:
                 raise RuntimeError("Reload the latest learned checkpoint before retiring context")
         memory = self._memory(manifest)
-        # Older receipts relied on continuation likelihood alone. Restore
-        # their source turns until a new generation proves complete recall.
-        return memory.get("retirement_head") if memory.get("recall_version") == 1 else None
+        return self._retirement_head(memory)
 
     def active_history(self, history):
         """Project archived turns against the checkpoint bound to this active backend."""
@@ -282,12 +287,11 @@ class ManagedAwakeOnlineConsolidator:
                 upcoming = next(passages, None)
                 serial += 1
                 rows = [r for r, _, _ in batch]
-                # Start a fresh pass if a completed attempt cannot reconstruct
-                # all earlier segments; an interruption resumes the current pass.
+                # A rejected final update can restart the source; an interruption
+                # resumes at the most recently committed passage.
                 next_state = {"next": serial, "position": batch[-1][2] if upcoming else [0, 0]}
                 result = self.train_pairs(rows, turns=() if upcoming else turns, mode=mode,
                                           stream_cursor=(job, next_state), cancel_event=event,
-                                          recall_plan=None if upcoming else plan,
                                           evidence=[r["completion"] for r in rows],
                                           training_options={"supervise_prompt": False})
                 if not upcoming:
@@ -295,7 +299,7 @@ class ManagedAwakeOnlineConsolidator:
             raise ValueError("No contiguous source passages to learn")
 
     def learn_current_document(self, source, cancel_event=None):
-        """Verify explicit source material before substituting its address on the current request."""
+        """Learn explicit source material before substituting its durable address."""
         digest = hashlib.sha256()
         for offset in range(0, len(source), 8192):
             check_cancel(cancel_event)
@@ -304,14 +308,9 @@ class ManagedAwakeOnlineConsolidator:
         turn = TranscriptTurn({"role": "document", "content": source}, key)
         if self.active_history([turn]):
             result = self._train_segments([turn], "current_document", cancel_event)
-            verified = bool(result["turns_retired"])
-        else:
-            # A subsequent checkpoint may have sampled a different historical
-            # receipt. Recheck this particular source before omitting it again.
-            plan = SegmentedRecall(self.engine, [turn], cancel_event)
-            verified = passes_recall(self.engine, plan.checks(), cancel_event)
-        if not verified:
-            raise RuntimeError("The complete document could not be recalled. Its source was retained.")
+            if not result["turns_retired"]:
+                raise RuntimeError("The document update was not committed. Its source was retained.")
+        check_cancel(cancel_event)
         return key
 
     def _current_receipt(self):
@@ -534,7 +533,7 @@ class ManagedAwakeOnlineConsolidator:
 
     def train_pairs(self, pairs, *, turns=(), evidence=(), mode="learn", cancel_event=None,
                     learning_rate=1e-4, steps=3, training_options=None, stream_cursor=None,
-                    validation_rows=None, policy_parent=..., recall_plan=None):
+                    validation_rows=None, policy_parent=...):
         """Serialize real updates. A committed manifest carries the exact retirement receipt."""
         with self._update_lock:
             with self.lock:
@@ -545,7 +544,7 @@ class ManagedAwakeOnlineConsolidator:
                 if not self._real_training_ready():
                     raise RuntimeError(self.last_error or "The active backend lacks a verified persistent trainer or probe scorer")
                 result = self._train(backend, pairs, turns, evidence, mode, cancel_event, learning_rate,
-                                     steps, dict(training_options or {}), stream_cursor, validation_rows, policy_parent, recall_plan)
+                                     steps, dict(training_options or {}), stream_cursor, validation_rows, policy_parent)
                 self.consolidation_count += 1
                 self.total_param_shift += result["parameter_drift_l2"]
                 self.last_result = result
@@ -563,7 +562,7 @@ class ManagedAwakeOnlineConsolidator:
                         self.is_consolidating = False
 
     def _train(self, backend, pairs, turns, evidence, mode, cancel_event, learning_rate,
-               steps, options, stream_cursor, validation_rows, policy_parent, recall_plan):
+               steps, options, stream_cursor, validation_rows, policy_parent):
         def check_cancel():
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("Learning cancelled before checkpoint commit")
@@ -576,11 +575,14 @@ class ManagedAwakeOnlineConsolidator:
         if policy_parent is not ... and (manifest or {}).get("generation") != policy_parent:
             raise RuntimeError("The active policy changed while sampling the rollout group")
         memory = self._memory(manifest)
-        parent_head = memory.get("retirement_head") if memory.get("recall_version") == 1 else None
+        parent_head = self._retirement_head(memory)
         old_replay = memory.get("replay", [])
         update_id = uuid4().hex
         ledger = None
         if turns:
+            document = len(turns) == 1 and turns[0].get("role") == "document"
+            if not document and sum(map(len, completed_groups(turns))) != len(turns):
+                raise ValueError("Only complete ordinary exchanges or explicit document sources can be retired")
             if len(self.active_history(turns)) != len(turns):
                 raise RuntimeError("This update contains previously retired turns")
             ledger = self._retirement_ledger(store)
@@ -617,12 +619,11 @@ class ManagedAwakeOnlineConsolidator:
         if len(older) > 1:
             rehearsal.append(older[0])
         guard = [anchors[2], *_sample([r for r in historical + old_replay if r not in rehearsal], 3)]
-        bank = RecallBank(store.directory)
-        old_checks = bank.sample(parent_head, (manifest or {}).get("generation"))
         baseline, probe_sources = _scores(backend, probes)
         baseline_guard, _ = _scores(backend, guard)
         metrics = {}
-        new_memory = {**memory, "retirement_head": parent_head, "recall_version": 1,
+        new_memory = {**memory, "retirement_head": parent_head, "recall_version": 0,
+                      "retirement_policy": "validated_update",
                       "replay": _rehearsal(old_replay, [] if objective == "reward_policy" else probes)}
         if stream_cursor:
             key, cursor = stream_cursor
@@ -669,26 +670,12 @@ class ManagedAwakeOnlineConsolidator:
             if objective == "causal_lm" and mode != "rsi":
                 replay_bank.stage(update_id, replay_head, _sample(probes, 4))
                 new_memory["replay_head"] = update_id
-            if old_checks and not passes_recall(candidate, old_checks, cancel_event):
-                raise LearningValidationError("The candidate regressed on previously retired source-free recall")
-            metrics.update(retention_recall_checks=len(old_checks), retirement_checks=0,
+            metrics.update(retention_recall_checks=0, retirement_checks=0,
                            turns_retired=0, retirement_reason="")
             if turns:
-                try:
-                    metrics["retirement_checks"] = len(new_checks)
-                    passed = bool(new_checks) and passes_recall(candidate, new_checks, cancel_event)
-                except (OSError, sqlite3.Error, MemoryError):
-                    raise
-                except Exception as exc:
-                    logger.info("Could not verify full exchange recall: %s", exc)
-                    passed = False
-                if passed:
-                    ledger.stage(update_id, parent_head, [turn.turn_id for turn in turns])
-                    new_memory["retirement_head"] = update_id
-                    metrics["turns_retired"] = len(turns)
-                else:
-                    bank.discard(update_id)
-                    metrics["retirement_reason"] = "Parameters updated; complete source-free recall was unproven."
+                ledger.stage(update_id, parent_head, [turn.turn_id for turn in turns])
+                new_memory["retirement_head"] = update_id
+                metrics["turns_retired"] = len(turns)
             check_cancel()
             return {"accepted": True, **metrics}
 
@@ -720,15 +707,6 @@ class ManagedAwakeOnlineConsolidator:
         ram = process_rss_mb()
         try:
             check_cancel()
-            new_checks = []
-            if turns:
-                try:
-                    checks = recall_plan.checks() if recall_plan else retirement_probes(backend, turns, cancel_event)
-                    new_checks = bank.stage(update_id, parent_head, checks)
-                except (OSError, sqlite3.Error, MemoryError):
-                    raise
-                except Exception as exc:
-                    logger.info("Could not construct full exchange recall probes: %s", exc)
             updated, drift = backend.train_mini_batch(
                 adapters=getattr(backend, "adapters", {}) or {}, data=data,
                 lambda_ewc=strength, anchor_texts=fisher_anchors,
@@ -749,7 +727,6 @@ class ManagedAwakeOnlineConsolidator:
                 replay_bank.discard(update_id)
                 if ledger:
                     ledger.discard(update_id)
-                    bank.discard(update_id)
             raise
 
         backend_metrics = (committed.get("metadata", {}).get("metrics")

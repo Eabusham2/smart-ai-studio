@@ -4,7 +4,7 @@ import threading
 
 import pytest
 
-from core.best_work import stream_best_work
+from core.best_work import BEST_WORK_GUIDE, stream_best_work
 from core.best_work_selection import SelectionError
 from core.context_memory import ChatArchive
 from core.online_consolidator import ManagedAwakeOnlineConsolidator
@@ -55,11 +55,12 @@ def test_best_work_capacity_retirement_keeps_archive_receipt_ids(tmp_path, monke
     with pytest.raises(DecoderReached):
         list(stream_best_work(ctrl, "Continue", archive, passes=2))
 
-    # The Best Work guide crosses capacity. Actual verified consolidation
-    # frees two exchanges, and its receipts must match durable archive IDs.
+    # The Best Work guide stays in context while validated consolidation
+    # frees three exchanges with receipts matching durable archive IDs.
     assert backend.train_calls > 0
+    assert {"role": "system", "content": BEST_WORK_GUIDE} in prepared
     retained = [turn for turn in prepared if turn.get("role") != "system"]
-    assert len(retained) == 5
+    assert len(retained) == 3
     assert {turn.turn_id for turn in retained} <= original_ids
     assert list(service.active_history(archive)) == retained
     assert list(archive) == visible

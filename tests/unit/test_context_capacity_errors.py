@@ -118,7 +118,7 @@ def test_strata_distinguishes_chat_preflight_from_service_and_stream_failures(st
 
 
 @pytest.mark.parametrize("use_archive", [False, True])
-def test_unrecallable_oldest_keeps_its_source_while_later_verified_pair_makes_room(tmp_path, monkeypatch, use_archive):
+def test_rejected_oldest_keeps_its_source_while_later_validated_pair_makes_room(tmp_path, monkeypatch, use_archive):
     from core.context_memory import ChatArchive
     from core.online_consolidator import ManagedAwakeOnlineConsolidator
     from tests.unit.context_backend_fixture import TransactionalBackend
@@ -145,12 +145,15 @@ def test_unrecallable_oldest_keeps_its_source_while_later_verified_pair_makes_ro
     install_awake_auto_learning(Engine)
     engine = Engine()
     backend = engine.controller_backend = TransactionalBackend(tmp_path)
+    score = backend.score_learning_probe
+    backend.score_learning_probe = lambda prompt, completion: (
+        backend.weight if "Rejected" in prompt + completion else score(prompt, completion))
     service = engine.awake_consolidator = ManagedAwakeOnlineConsolidator(backend, evict_ratio=0.05, session_id="one")
     rows = [{"role": "system", "content": "Always answer precisely."},
-            {"role": "user", "content": "Unrecallable first message."},
+            {"role": "user", "content": "Rejected first message."},
             {"role": "assistant", "content": "Acknowledged."},
             {"role": "tool", "content": "Protected operation."}]
-    # A system boundary closes the unrecallable pair before the protected tool.
+    # A system boundary closes the rejected pair before the protected tool.
     rows.insert(3, {"role": "system", "content": "Preserve all operations."})
     for index in range(10):
         add_pair(rows, index)
@@ -208,6 +211,9 @@ def test_operational_failure_stops_alternate_retirement_without_hiding_source(tm
     monkeypatch.setattr("core.online_consolidator.release_training_memory",
                         lambda _: {"after_mb": 0, "released_mb": 0})
     backend = TransactionalBackend(tmp_path)
+    score = backend.score_learning_probe
+    backend.score_learning_probe = lambda prompt, completion: (
+        backend.weight if "Unknown" in prompt + completion else score(prompt, completion))
     service = ManagedAwakeOnlineConsolidator(backend, evict_ratio=0.05)
     archive = ChatArchive(tmp_path / "archive.sqlite", "one")
     archive.append({"role": "user", "content": "Unknown earliest source"})

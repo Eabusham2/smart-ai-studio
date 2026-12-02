@@ -76,7 +76,7 @@ def new_archive(tmp):
     return a, text
 
 
-def test_cancel_resume_segment_addresses_full_recall_and_rollback(tmp_path):
+def test_cancel_resume_segment_training_and_rollback_without_recall_generation(tmp_path):
     archive, original = new_archive(tmp_path)
     backend = PassageBackend(tmp_path)
     event = Event()
@@ -92,31 +92,17 @@ def test_cancel_resume_segment_addresses_full_recall_and_rollback(tmp_path):
     resumed.cancel_after = lambda: intermediate.append(pointer.read_bytes())
     service = ManagedAwakeOnlineConsolidator(resumed)
     result = service.sleep(archive)
-    assert result["turns_retired"] == 2 and result["retirement_checks"] > 5
+    assert result["turns_retired"] == 2 and result["retirement_checks"] == 0
     assert service.active_history(archive) == [] and archive[0]["content"] == original
     assert not set(backend.learned).intersection(resumed.learned)
     user_parts = [json.loads(text) for key, text in resumed.memory.items() if key.startswith("Recall user")]
     assert "".join(user_parts) == original
-    source_free = [prompt for prompt in resumed.served if not prompt.startswith("Form one short")]
-    assert all("cedar" not in p and "private clue" not in p and "π" not in p for p in source_free)
-    assert any("character 0." in p for p in source_free)
+    assert not backend.served and not resumed.served
     assert len(intermediate) >= 2
     pointer.write_bytes(intermediate[-2])
     rollback = ManagedAwakeOnlineConsolidator(PassageBackend(tmp_path))
     assert rollback.active_history(archive) == list(archive)
     assert rollback.sleep(archive)["turns_retired"] == 2
-
-
-def test_missing_final_whitespace_keeps_complete_source_then_can_retry(tmp_path):
-    archive, _ = new_archive(tmp_path)
-    backend = PassageBackend(tmp_path)
-    backend.fault = lambda cue, value: json.dumps(json.loads(value).rstrip()) if "Recall assistant" in cue else value
-    service = ManagedAwakeOnlineConsolidator(backend)
-    result = service.sleep(archive)
-    assert result["status"] == "retained" and result["turns_retired"] == 0
-    assert service.active_history(archive) == list(archive)
-    backend.fault = None
-    assert service.sleep(archive)["turns_retired"] == 2
 
 
 def test_large_active_projection_is_lazy_after_restart(tmp_path, monkeypatch):
@@ -190,7 +176,7 @@ def test_delimited_current_document_preserves_query_and_source_free_pro_routing(
     assert engine.controller_backend.train_calls == calls
 
 
-def test_overlong_raw_instruction_and_failed_verified_document_never_generate(tmp_path):
+def test_overlong_raw_instruction_and_rejected_document_never_generate(tmp_path):
     engine = ChatEngine(tmp_path, 1)
     archive = ChatArchive(tmp_path / "gui.sqlite3", "gui")
     raw = "Keep the whole instruction verbatim. " * 50
@@ -203,23 +189,20 @@ def test_overlong_raw_instruction_and_failed_verified_document_never_generate(tm
     source = "cedar is the label. " * 200
     prompt = "Read this <context>" + source + "</context> Which label?"
     archive.append({"role": "user", "content": prompt})
-    engine.controller_backend.fault = lambda *_: '"wrong"'
-    with pytest.raises(RuntimeError, match="source was retained"):
+    engine.controller_backend.score_learning_probe = lambda *_: engine.controller_backend.weight
+    with pytest.raises(RuntimeError, match="failed to improve"):
         list(engine.stream_solve(prompt, history=archive))
     assert not engine.seen and archive[-1]["content"] == prompt
 
 
-def test_previously_learned_document_is_rechecked_before_reuse(tmp_path):
+def test_previously_learned_document_reuses_loaded_receipt_without_recall_generation(tmp_path):
     engine = ChatEngine(tmp_path, 1)
     source = "cedar is the label. " * 200
     prompt = "Use <document>" + source + "</document> Which label?"
     assert "".join(engine.stream_solve(prompt)) == "answer"
     calls = engine.controller_backend.train_calls
-    received = engine.seen.copy()
-    engine.controller_backend.fault = lambda *_: '"forgotten"'
-    with pytest.raises(RuntimeError, match="source was retained"):
-        list(engine.stream_solve(prompt))
-    assert engine.seen == received and engine.controller_backend.train_calls == calls
+    assert "".join(engine.stream_solve(prompt)) == "answer"
+    assert engine.controller_backend.train_calls == calls and not engine.controller_backend.served
 
 
 def test_folder_inspection_and_legacy_extraction_include_final_file_and_row(tmp_path):

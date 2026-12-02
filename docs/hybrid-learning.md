@@ -4,7 +4,7 @@
 
 ## What Hybrid combines
 
-Hybrid uses the original per-row update behavior for compatible ordinary lessons inside the persistent learning transaction. The transaction measures the candidate, checks retention, saves an immutable model-bound checkpoint and records which context may be retired. The model performs one update procedure for each submitted batch.
+Hybrid uses the original per-row update behavior for compatible ordinary lessons inside the persistent learning transaction. The transaction measures the candidate, checks retention, saves an immutable model-bound checkpoint and records which context may be retired. The model performs one update procedure for each submitted batch. Chat updates no longer generate recall quizzes or require exact reproduction of the original messages; loss checks, checkpoint verification and rollback remain.
 
 The precise numerical path depends on the backend and request. MLX ordinary examples use the original ChatML objective and fresh AdamW updates, with bounded accumulation when a source row must be split. Native and Transformers completion-only lessons can use the original completion-masked per-row optimizer. Explicit masks, weights, prompt-wide supervision and long rows retain the handling required to learn the intended targets. Query-only adaptation and reward-based objectives use their specialized update paths. Checkpoint metadata identifies the selected algorithm.
 
@@ -29,6 +29,16 @@ Hybrid supports **model**, **session**, **project** and temporary learning scope
 The setting is `learning_implementation="hybrid"`, or `LEARNING_IMPLEMENTATION=hybrid` in an environment configuration. Explicit legacy or managed settings still select those implementations. Existing Eval run configurations without an implementation field retain their managed checkpoint layout so they can resume; newly launched desktop Eval runs record the selected implementation.
 
 The online-learning CLI and the full Bonsai/CRACK persistent-memory evaluator accept `--learning-implementation hybrid`. Their existing command-line default remains `managed`, and saved evaluator jobs without the field keep that original selection. This allows either persistent implementation to be measured explicitly without changing an existing evaluation run.
+
+## TTT fast weights
+
+In **Memory DB → Learning & saved memory…**, select **TTT fast weights (Hybrid)**, supply `context` and `query`, and run the task. The same request works through `run_online_learning()` and the online-learning CLI:
+
+```json
+{"method":"fast_weights","context":"The project's release channel is stable.","query":"Which release channel does the project use?","steps":1}
+```
+
+The task copies the current Hybrid checkpoint into a temporary request scope and performs real next-token gradient updates on the raw context. The base model remains frozen. It answers with the adapted weights and supplied context, then restores the original Hybrid checkpoint, including on cancellation or failure. The result reports `state_persisted: false`; temporary weights do not replace saved learning. `steps`, `learning_rate`, `max_window_tokens` and `max_tokens` are configurable. This explicit task adds request-local adapter fast weights; it does not run before every chat reply, replace model layers with TTT-Linear/TTT-MLP, or promise faster inference.
 
 ## Pro branches
 
