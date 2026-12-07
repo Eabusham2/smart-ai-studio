@@ -11,6 +11,7 @@ from copy import deepcopy
 
 
 REALVIS_REPO = "SG161222/RealVisXL_V5.0"
+QWEN_OMNI_REPO = "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized"
 
 _REALVIS_FILES = (
     "model_index.json", "scheduler/scheduler_config.json",
@@ -110,6 +111,27 @@ def _manifest(revision, files, byte_count, **options):
 
 
 _DOWNLOADS = {
+    QWEN_OMNI_REPO: _manifest(
+        "79d823a994650dd1d9ba3222f2950a4cc088570a",
+        ("qwen-image-2.1-step90000-Q4_K_M.gguf",), 4_474_346_272,
+        model_type="image", image_backend="gguf", gguf_architecture="qwen_image_2_1",
+        supports_image_edit=True, inference_steps=8, guidance_scale=1.0,
+        width=1024, height=1024,
+        download_components=[
+            {"role": "llm", "repo_id": "Qwen/Qwen3-VL-8B-Instruct-GGUF",
+             "revision": "f982a07559d4a2f6c8744d840bf6fccab30eea96",
+             "required_files": ["Qwen3VL-8B-Instruct-Q4_K_M.gguf"], "size_bytes": 5_027_784_800},
+            {"role": "llm_vision", "repo_id": "Qwen/Qwen3-VL-8B-Instruct-GGUF",
+             "revision": "f982a07559d4a2f6c8744d840bf6fccab30eea96",
+             "required_files": ["mmproj-Qwen3VL-8B-Instruct-F16.gguf"], "size_bytes": 1_159_029_824},
+            {"role": "vae", "repo_id": "Comfy-Org/Qwen-Image-2.1",
+             "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+             "required_files": ["vae/qwen_image_2.1_vae_bf16.safetensors"], "size_bytes": 675_509_688},
+            {"role": "turbo_lora", "repo_id": "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1",
+             "revision": "63a5339deed64c829baef5600c8c199c64d18a58",
+             "required_files": ["chatrlabs-omni-turbo-8step-fp32.safetensors"], "size_bytes": 671_148_320},
+        ],
+    ),
     REALVIS_REPO: _manifest(
         "ac93e0dda1f6d448cae19bbfab8c5e720a5e48bc", _REALVIS_FILES, 6_941_384_878,
         model_type="image", image_backend="diffusers",
@@ -173,6 +195,15 @@ for _entry in RESTORED_MEDIA_MODELS:
     )
 
 _DISPLAY = {
+    QWEN_OMNI_REPO: {
+        "name": "Qwen Image 2.1 Uncensored Omni (Q4_K_M + 8-step Turbo)",
+        "short_name": "Qwen 2.1 Omni · 8-step Turbo",
+        "tag": "🎨 Qwen 2.1 Omni Turbo",
+        "precision": "Q4_K_M transformer and text encoder + FP32 Turbo LoRA",
+        "raw_params": 7_000_000_000, "base_params": "7B image transformer",
+        "preset_note": "ChatR Labs Omni Q4_K_M with its 8-step Turbo LoRA at strength 1.0. Supports image generation and editing.",
+        "memory_note": "The transformer is 4.47 GB; the complete preset downloads 12.01 GB including its encoder, vision projector, VAE and Turbo LoRA. Working memory depends on resolution and hardware.",
+    },
     REALVIS_REPO: {
         "name": "RealVisXL V5.0 (SDXL FP16)", "short_name": "RealVisXL V5.0 (FP16)",
         "tag": "📸 RealVisXL V5.0 (FP16)", "precision": "FP16 SafeTensors",

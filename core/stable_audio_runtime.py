@@ -1,4 +1,4 @@
-"""Run the original Stable Audio 3 checkpoints in their own Python environment.
+"""Run the native and MLX Stable Audio 3 presets in private Python environments.
 
 The publisher requires newer Transformers than Studio's chat runtime. Only this
 private environment receives those dependencies; model files stay in the shared,
@@ -13,6 +13,8 @@ import inspect
 import json
 import math
 import os
+import platform
+import secrets
 from pathlib import Path
 import queue
 import shutil
@@ -31,6 +33,8 @@ PUBLISHER_URL = f"https://codeload.github.com/Stability-AI/stable-audio-3/zip/{P
 PUBLISHER_SHA256 = "e49f190ab2cfc06e77bc395b8b793a2e9285046fab688ecb3d16b9fed696d54c"
 TORCH_VERSION = "2.7.1"
 TRANSFORMERS_VERSION = "5.8.0"
+MLX_AUDIO_VERSION = "0.6.10"
+MLX_MODEL_REPOS = frozenset({"mlx-community/stable-audio-3-small-music", "mlx-community/stable-audio-3-small-sfx"})
 MODEL_REPOS = frozenset({"stabilityai/stable-audio-3-small-music", "stabilityai/stable-audio-3-small-sfx"})
 _EVENT_PREFIX = "SMARTAI_STABLE_AUDIO_PROGRESS "
 _PROCESSES = {}
@@ -108,7 +112,10 @@ def _torch_index():
     return "cu128" if version >= (12, 8) else "cu126" if not version or version >= (12, 6) else "cu118"
 
 
-def _runtime_contract(cpu_probe=False):
+def _runtime_contract(cpu_probe=False, *, mlx_audio=False):
+    if mlx_audio:
+        return {"schema": 1, "purpose": "mlx-audio-generation", "mlx_audio": MLX_AUDIO_VERSION,
+                "base_python": os.path.realpath(sys.executable), "python_version": list(sys.version_info[:3])}
     contract = {"schema": 1, "publisher_commit": PUBLISHER_COMMIT,
             "publisher_url": PUBLISHER_URL, "publisher_sha256": PUBLISHER_SHA256,
             "torch": TORCH_VERSION, "transformers": TRANSFORMERS_VERSION,
@@ -120,9 +127,9 @@ def _runtime_contract(cpu_probe=False):
     return contract
 
 
-def _runtime_directory(cpu_probe=False):
+def _runtime_directory(cpu_probe=False, *, mlx_audio=False):
     from config.paths import get_portable_data_dir
-    digest = hashlib.sha256(json.dumps(_runtime_contract(cpu_probe), sort_keys=True).encode()).hexdigest()[:20]
+    digest = hashlib.sha256(json.dumps(_runtime_contract(cpu_probe, mlx_audio=mlx_audio), sort_keys=True).encode()).hexdigest()[:20]
     return Path(get_portable_data_dir()) / "runtimes" / "stable-audio-3" / digest
 
 
@@ -257,13 +264,19 @@ def _write_json(path, value):
     temporary.replace(path)
 
 
-def ensure_stable_audio_runtime(*, cancel_event=None, progress_callback=None, force_probe=False, cpu_probe=False):
+def ensure_stable_audio_runtime(*, cancel_event=None, progress_callback=None, force_probe=False, cpu_probe=False,
+                                mlx_audio=False):
     """Install publisher code/wheels only. CPU CI probes use a separate identity."""
     if sys.version_info < (3, 10):
         raise RuntimeError("Stable Audio 3 requires Python 3.10 or newer.")
     from core.hf_transfer import hf_subprocess_command
-    directory = _runtime_directory(cpu_probe)
-    contract = _runtime_contract(cpu_probe)
+    if mlx_audio:
+        mac_version = platform.mac_ver()[0].split(".")[0]
+        if (sys.platform != "darwin" or platform.machine().lower() not in {"arm64", "aarch64"}
+                or not mac_version.isdecimal() or int(mac_version) < 14 or sys.version_info < (3, 11) or cpu_probe):
+            raise RuntimeError("The MLX Stable Audio presets require Apple Silicon, macOS 14 or newer and Python 3.11 or newer.")
+    directory = _runtime_directory(cpu_probe, mlx_audio=mlx_audio)
+    contract = _runtime_contract(cpu_probe, mlx_audio=mlx_audio)
     python = _python_path(directory)
     owner, receipt = directory / "smartai-runtime-owner.json", directory / "smartai-runtime-ready.json"
     with _setup_lock(directory.with_suffix(".lock"), cancel_event):
@@ -283,20 +296,27 @@ def ensure_stable_audio_runtime(*, cancel_event=None, progress_callback=None, fo
                          label="Private audio Python setup", cancel_event=cancel_event)
             pip = [str(python), "-I", "-m", "pip", "--isolated", "install", "--disable-pip-version-check",
                    "--no-input", "--retries", "2", "--timeout", "45", "--only-binary=:all:"]
-            torch_index = "cpu" if cpu_probe else contract["torch_index"]
-            if torch_index != "pypi":
-                _notify(progress_callback, 0.05, f"Installing the private PyTorch {torch_index} audio runtime")
-                _run_command([*pip, "--index-url", f"https://download.pytorch.org/whl/{torch_index}",
-                              f"torch=={TORCH_VERSION}", f"torchaudio=={TORCH_VERSION}"],
-                             env=_child_env(), label="Private audio tensor dependencies", cancel_event=cancel_event)
-            _notify(progress_callback, 0.08, "Installing the publisher's isolated Stable Audio dependencies")
-            _run_command([*pip, "--no-binary=stable-audio-3", f"transformers=={TRANSFORMERS_VERSION}",
-                          f"stable-audio-3 @ {PUBLISHER_URL}#sha256={PUBLISHER_SHA256}"],
-                         env=_child_env(), label="Publisher audio runtime installation", cancel_event=cancel_event)
+            if mlx_audio:
+                _notify(progress_callback, 0.08, "Installing the private MLX Stable Audio music runtime")
+                _run_command([*pip, f"mlx-audio=={MLX_AUDIO_VERSION}"], env=_child_env(),
+                             label="MLX audio runtime installation", cancel_event=cancel_event)
+            else:
+                torch_index = "cpu" if cpu_probe else contract["torch_index"]
+                if torch_index != "pypi":
+                    _notify(progress_callback, 0.05, f"Installing the private PyTorch {torch_index} audio runtime")
+                    _run_command([*pip, "--index-url", f"https://download.pytorch.org/whl/{torch_index}",
+                                  f"torch=={TORCH_VERSION}", f"torchaudio=={TORCH_VERSION}"],
+                                 env=_child_env(), label="Private audio tensor dependencies", cancel_event=cancel_event)
+                _notify(progress_callback, 0.08, "Installing the publisher's isolated Stable Audio dependencies")
+                _run_command([*pip, "--no-binary=stable-audio-3", f"transformers=={TRANSFORMERS_VERSION}",
+                              f"stable-audio-3 @ {PUBLISHER_URL}#sha256={PUBLISHER_SHA256}"],
+                             env=_child_env(), label="Publisher audio runtime installation", cancel_event=cancel_event)
         if not ready or force_probe:
             _notify(progress_callback, 0.12, "Checking the publisher's audio runtime and native tensor operations")
             command = [str(python), "-I", str(Path(__file__).resolve()), "--native-probe"]
-            if cpu_probe:
+            if mlx_audio:
+                command.append("--mlx-audio")
+            elif cpu_probe:
                 command.append("--cpu-probe")
             else:
                 command.extend(["--torch-index", contract["torch_index"]])
@@ -373,14 +393,49 @@ def _event(value, message):
     print(_EVENT_PREFIX + json.dumps({"value": value, "message": message}), flush=True)
 
 
+def _probe_mlx_audio():
+    from importlib import metadata
+    import mlx.core as mx
+    from mlx_audio.music import load
+    from mlx_audio.music.models.stable_audio_3 import Model
+    from mlx_audio.music.models.stable_audio_3.stable_audio_3 import sampling_schedule
+    if metadata.version("mlx-audio") != MLX_AUDIO_VERSION or not mx.metal.is_available():
+        raise RuntimeError("The private MLX audio runtime requires the selected music package and Metal.")
+    required = {"text", "duration", "cfg_scale", "seed", "steps"}
+    if not callable(load) or not required <= set(inspect.signature(Model.generate).parameters):
+        raise RuntimeError("The MLX music package does not expose the required Stable Audio API.")
+    if sampling_schedule(2).tolist()[::2] != [1.0, 0.0]:
+        raise RuntimeError("The MLX Stable Audio sampling probe failed.")
+
+
+def _mlx_audio_worker(request, root):
+    import numpy as np
+    from mlx_audio.music import load
+    _event(0.2, "Loading the selected MLX Stable Audio model and its text conditioner")
+    model = load(root)
+    seed = request["seed"] if request["seed"] >= 0 else secrets.randbits(32)
+    _event(0.35, "Generating the waveform with MLX Stable Audio")
+    with wave.open(request["output_path"], "wb") as writer:
+        writer.setparams((2, 2, model.sample_rate, 0, "NONE", "not compressed"))
+        for result in model.generate(text=request["prompt"], duration=request["duration"],
+                                     steps=request["steps"], cfg_scale=request["cfg_scale"], seed=seed):
+            samples = np.asarray(result.audio)
+            if (samples.ndim != 2 or samples.shape[1] != 2 or not len(samples)
+                    or result.sample_rate != model.sample_rate or not np.isfinite(samples).all()):
+                raise RuntimeError("MLX Stable Audio returned an invalid stereo waveform.")
+            writer.writeframes((np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
+
+
 def _native_worker(request):
     if not all(os.getenv(name) == "1" for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")):
         raise RuntimeError("Audio generation must use the already downloaded local snapshot offline.")
-    torch, StableAudioModel, load_diffusion_cond = _native_components(torch_index=request.get("torch_index"))
     root = Path(request["model_path"]).resolve()
     for name in request["required_files"]:
         if not (root / name).is_file() or (root / name).stat().st_size == 0:
             raise RuntimeError(f"The selected audio artifact is missing: {name}")
+    if request.get("repo_id") in MLX_MODEL_REPOS:
+        return _mlx_audio_worker(request, root)
+    torch, StableAudioModel, load_diffusion_cond = _native_components(torch_index=request.get("torch_index"))
     config = _local_audio_config(root)
     device = _device(torch, request["device"], request.get("torch_index"))
     half = device == "cuda"
@@ -417,13 +472,17 @@ def prepare_stable_audio_model(model_info, *, lora_files=(), cancel_event=None, 
     _check_cancelled(cancel_event)
     repo = str(model_info.get("repo_id") or "")
     manifest = media_download_metadata(repo)
-    if repo not in MODEL_REPOS or model_info.get("repo_revision") != manifest.get("repo_revision"):
+    mlx_audio = repo in MLX_MODEL_REPOS
+    if (not mlx_audio and repo not in MODEL_REPOS) or model_info.get("repo_revision") != manifest.get("repo_revision"):
         raise RuntimeError("The native audio adapter requires the exact selected publisher repository and revision.")
     required = manifest["download_required_files"]
     loras = [str(Path(path).resolve()) for path in lora_files]
     if any(not Path(path).is_file() or Path(path).stat().st_size == 0 for path in loras):
         raise RuntimeError("A selected learned audio adapter is missing or empty.")
-    python = ensure_stable_audio_runtime(cancel_event=cancel_event, progress_callback=progress_callback)
+    if mlx_audio and loras:
+        raise ValueError("Saved Stable Audio training adapters require the publisher's native checkpoint.")
+    python = ensure_stable_audio_runtime(cancel_event=cancel_event, progress_callback=progress_callback,
+                                         mlx_audio=mlx_audio)
     root = None
     try:
         cached = Path(snapshot_download(repo_id=repo, revision=manifest["repo_revision"],
@@ -445,7 +504,7 @@ def prepare_stable_audio_model(model_info, *, lora_files=(), cancel_event=None, 
     _check_cancelled(cancel_event)
     return {"python": str(python), "model_path": str(root.resolve()), "required_files": required,
             "repo_id": repo, "revision": manifest["repo_revision"], "lora_files": loras,
-            "seed": int(model_info.get("seed", -1)), "torch_index": _torch_index()}
+            "seed": int(model_info.get("seed", -1)), "torch_index": None if mlx_audio else _torch_index()}
 
 
 def inspect_waveform(path):
@@ -470,8 +529,9 @@ def inspect_waveform(path):
             "duration_seconds": frames / rate, "label": "Completed audio waveform"}
 
 
-def generate_stable_audio(prepared, prompt, output_path, *, duration=10.0, steps=50, cfg_scale=5.0,
+def generate_stable_audio(prepared, prompt, output_path, *, duration=10.0, steps=8, cfg_scale=1.0,
                           progress_callback=None, preview_callback=None, cancel_event=None):
+    backend = "mlx_audio_isolated" if prepared.get("repo_id") in MLX_MODEL_REPOS else "stable_audio_3_isolated"
     try:
         from core.hf_transfer import hf_subprocess_command
         _check_cancelled(cancel_event)
@@ -506,10 +566,10 @@ def generate_stable_audio(prepared, prompt, output_path, *, duration=10.0, steps
             _check_cancelled(cancel_event)
             os.replace(temporary, destination)
         _notify(progress_callback, 1.0, "Audio complete")
-        return {"status": "success", "path": str(destination), "backend": "stable_audio_3_isolated"}
+        return {"status": "success", "path": str(destination), "backend": backend}
     except Exception as error:
         cancelled = isinstance(error, StableAudioCancelled) or (cancel_event is not None and cancel_event.is_set())
-        return {"status": "cancelled" if cancelled else "error", "error": str(error), "backend": "stable_audio_3_isolated"}
+        return {"status": "cancelled" if cancelled else "error", "error": str(error), "backend": backend}
 
 
 def main():
@@ -518,18 +578,21 @@ def main():
     parser.add_argument("--prepare", action="store_true", help="Install the private publisher runtime without model weights")
     parser.add_argument("--probe", action="store_true", help="Repeat the native dependency/API check")
     parser.add_argument("--cpu-probe", action="store_true", help="Use a separate CPU-only verification environment")
+    parser.add_argument("--mlx-audio", action="store_true", help="Use the private Apple Silicon Stable Audio runtime")
     parser.add_argument("--native-probe", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--torch-index", choices=("cpu", "cu118", "cu126", "cu128", "pypi"), help=argparse.SUPPRESS)
     parser.add_argument("--worker", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.native_probe:
+    if args.native_probe and args.mlx_audio:
+        _probe_mlx_audio()
+    elif args.native_probe:
         _native_probe(args.cpu_probe, args.torch_index)
     elif args.worker:
         if args.cpu_probe:
             parser.error("The CPU verification environment is not a generation runtime.")
         _native_worker(json.loads(Path(args.worker).read_text(encoding="utf-8")))
     elif args.prepare:
-        print(ensure_stable_audio_runtime(force_probe=args.probe, cpu_probe=args.cpu_probe,
+        print(ensure_stable_audio_runtime(force_probe=args.probe, cpu_probe=args.cpu_probe, mlx_audio=args.mlx_audio,
                                          progress_callback=lambda value, message: print(message, flush=True)), flush=True)
     else:
         parser.error("Use --prepare --probe to verify the publisher runtime without loading model weights.")

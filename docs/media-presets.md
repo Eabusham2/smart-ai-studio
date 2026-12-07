@@ -1,6 +1,7 @@
 # Local media presets
 
-All 15 original built-in model slots remain in the catalog. Install downloads
+All 15 original built-in model slots remain in the catalog, alongside the new
+Qwen Image 2.1 Omni Turbo preset. Install downloads
 the selected model and its required companions; Load prepares its compatible
 runtime. Image/video weights are allocated for generation and released after
 the request. Install, Cancel, Load and Unload share the same primary button.
@@ -14,6 +15,7 @@ Runtime dependencies and temporary generation files need additional disk space.
 | --- | --- | ---: |
 | Z-Image Turbo NSFW v2 | Original Q8 GGUF transformer, Qwen3-4B Q4 encoder and Z-Image VAE; bundled native GGUF runtime | 10.1 GB |
 | Qwen Image Edit Rapid v9 | Q4 GGUF transformer, publisher's Q4 abliterated Qwen2.5-VL encoder, Q8 vision projector and Qwen VAE; bundled native GGUF runtime | 19.1 GB |
+| Qwen Image 2.1 Omni Turbo | ChatR Q4_K_M transformer, Qwen3-VL-8B Q4_K_M encoder, FP16 vision projector, Qwen 2.1 BF16 VAE and exact FP32 8-step Turbo LoRA; bundled native GGUF runtime | 12.01 GB |
 | Ideogram Instant | The original preset's **RealVisXL V5.0** local SDXL FP16 pipeline | 6.9 GB |
 | Wan 2.2 Remix v2 | Original T2V Q4 high/low-noise expert pair, Q4 UMT5 encoder and Wan VAE; bundled native GGUF runtime | 23.2 GB |
 | LTX-Video 2.5 | Publisher's Q4 MLX distilled pipeline, text encoder, connector, audio/video VAEs, vocoder and upscaler | 28.8 GB |
@@ -33,9 +35,38 @@ decoders; they are not measurements of a full pretrained generation in CI.
 The runtime checks available memory before allocating these models. LTX's
 publisher repository also requires Hugging Face access approval.
 
+## Qwen Image 2.1 Omni: 8-step Turbo
+
+The selected [ChatR Labs checkpoint](https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized)
+is `qwen-image-2.1-step90000-Q4_K_M.gguf` (4.47 GB). The publisher does not
+provide a ternary build. Install also selects the
+[8-step Turbo LoRA](https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1/blob/main/chatrlabs-omni-turbo-8step-fp32.safetensors)
+at strength 1.0 and all three required companion models. The complete 12.01 GB
+download is not a peak-memory estimate.
+
+Generation defaults to eight Euler steps, CFG 1.0 and 1024 × 1024 pixels. The
+adapter is applied at runtime, keeping the GGUF weights unchanged. Studio
+computes the publisher's resolution-dependent flow schedule with
+`shift_terminal=None`; the upstream Qwen Turbo schedule belongs to a different
+checkpoint. Dimensions must be divisible by 32. The native runtime's Qwen 2.1
+prefix cache remains enabled, and VAE tiling remains off.
+
+This preset supports attached-image editing and transparent images. PNG and
+WebP exports preserve alpha; JPEG uses RGB. The Qwen Research License applies;
+see the publisher's model card for its terms.
+
+## Stable Audio 3 on Mac
+
+Music and SFX use MLX Audio 0.6.10 in a private environment on Apple Silicon,
+with macOS 14+ and Python 3.11+. The app's chat dependencies stay unchanged.
+The older bundled MLX Audio version does not implement these models. First
+Load installs and probes the music runtime; subsequent loads reuse it. The
+Small models default to eight steps and CFG 1.0. Existing trained adapters
+continue to use the publisher's native audio checkpoint and runtime.
+
 ## Image editing, progress and saved output
 
-Select **Qwen Image Edit**, install/load it, attach a local image and send an
+Select **Qwen Image Edit** or **Qwen 2.1 Omni · 8-step Turbo**, install/load it, attach a local image and send an
 editing instruction. The reference image is passed to the native pipeline as
 an image; its binary bytes are never flattened into the text prompt. The
 `edit_image_rapid` tool accepts `prompt` and a local `image_path`.

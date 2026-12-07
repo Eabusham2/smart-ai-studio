@@ -100,7 +100,7 @@ def test_every_builtin_media_choice_has_an_exact_download_or_runtime_reason():
         original_repos = {key: value["repo_id"] for key, value in models.items()}
         apply_builtin_media_catalog(models)
         assert original_repos == {key: value["repo_id"] for key, value in models.items()}
-        assert set(models) == {f"model_{index}" for index in range(1, 16)}
+        assert set(models) == {f"model_{index}" for index in range(1, 17)}
         for field in ("precision", "raw_params", "base_params", "vram", "est_speed"):
             assert models["model_3"][field] == models["model_6"][field]
         assert "Ideogram Instant" in models["model_6"]["name"]

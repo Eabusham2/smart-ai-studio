@@ -289,3 +289,66 @@ def test_audio_engine_selects_private_runtime_without_importing_incompatible_dep
     assert calls[0][1]["lora_files"] == ["/saved/adapter.safetensors"]
     result = engine.generate("a sound", cancel_event=event)
     assert result["source"] is prepared and result["cancel"] is event
+
+
+def test_mlx_music_runtime_installs_separately_and_requires_its_music_probe(tmp_path, monkeypatch):
+    monkeypatch.setenv("SMARTAI_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(runtime.sys, "platform", "darwin")
+    monkeypatch.setattr(runtime.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(runtime.platform, "mac_ver", lambda: ("14.0", (), "arm64"))
+    calls = []
+
+    def run(command, **options):
+        calls.append((command, options))
+        if "venv" in command:
+            python = runtime._python_path(Path(command[-1]))
+            python.parent.mkdir(parents=True)
+            python.touch()
+
+    monkeypatch.setattr(runtime, "_run_command", run)
+    python = runtime.ensure_stable_audio_runtime(mlx_audio=True)
+    assert python != runtime._python_path(runtime._runtime_directory())
+    assert f"mlx-audio=={runtime.MLX_AUDIO_VERSION}" in calls[1][0]
+    assert "--native-probe" in calls[2][0] and "--mlx-audio" in calls[2][0]
+    assert calls[2][1]["env"]["HF_HUB_OFFLINE"] == "1"
+    calls.clear()
+    assert runtime.ensure_stable_audio_runtime(mlx_audio=True) == python and not calls
+
+
+@pytest.mark.parametrize("repo", sorted(runtime.MLX_MODEL_REPOS))
+def test_mlx_preset_worker_uses_selected_snapshot_and_writes_stereo(repo, tmp_path, monkeypatch):
+    from core.audio_engine import AudioGenerationEngine
+    info = {"repo_id": repo, **media_download_metadata(repo)}
+    output = tmp_path / "generated.wav"
+    calls = []
+
+    def prepare(selected, **options):
+        assert selected["repo_id"] == repo and selected["repo_revision"] == info["repo_revision"]
+        return {"repo_id": repo, "python": "private-python", "model_path": str(tmp_path), "required_files": [], "seed": 42}
+
+    def generate(**options):
+        calls.append(options)
+        yield SimpleNamespace(sample_rate=8000, audio=np.full((8000, 2), 0.25))
+
+    def load(path):
+        assert path == tmp_path
+        return SimpleNamespace(sample_rate=8000, generate=generate)
+
+    def run(command, **options):
+        assert "--worker" in command
+        request = json.loads(Path(command[-1]).read_text())
+        runtime._native_worker(request)
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    monkeypatch.setattr(runtime, "_run_command", run)
+    monkeypatch.setattr(runtime, "prepare_stable_audio_model", prepare)
+    monkeypatch.setitem(sys.modules, "mlx_audio.music", SimpleNamespace(load=load))
+    engine = AudioGenerationEngine()
+    monkeypatch.setattr(engine, "_saved_lora_files", lambda _: [])
+    assert engine.load_model(info)["backend"] == "mlx_audio_isolated"
+    result = engine.generate("rain", str(output), duration_seconds=1)
+    assert result["status"] == "success" and result["backend"] == "mlx_audio_isolated"
+    assert calls == [dict(text="rain", duration=1.0, steps=8, cfg_scale=1.0, seed=42)]
+    with wave.open(str(output), "rb") as audio:
+        assert (audio.getnchannels(), audio.getnframes(), audio.getframerate()) == (2, 8000, 8000)

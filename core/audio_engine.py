@@ -105,8 +105,13 @@ class AudioGenerationEngine:
 
         saved_loras = self._saved_lora_files(repo_id)
 
+        from core.stable_audio_runtime import (
+            MLX_MODEL_REPOS, MODEL_REPOS, prepare_stable_audio_model, StableAudioCancelled,
+        )
+        isolated_mlx = repo_id in MLX_MODEL_REPOS and backend_hint in ("mlx_audio", "mlx-audio") and not saved_loras
         if (
             self._is_apple_silicon()
+            and not isolated_mlx
             and backend_hint in ("mlx_audio", "mlx-audio", "moss_mlx")
             and not saved_loras
         ):
@@ -131,7 +136,7 @@ class AudioGenerationEngine:
                     ),
                 }
 
-        if backend_hint in ("stable_audio_3", "stable-audio-3") or (
+        if isolated_mlx or backend_hint in ("stable_audio_3", "stable-audio-3") or (
             saved_loras and str(info.get("audio_variant") or "") in ("small-music", "small-sfx")
         ):
             native_selection = info
@@ -141,12 +146,11 @@ class AudioGenerationEngine:
                 from config.media_models import media_download_metadata
                 native_repo = "stabilityai/stable-audio-3-" + str(info["audio_variant"])
                 native_selection = {**media_download_metadata(native_repo), "repo_id": native_repo}
-            from core.stable_audio_runtime import MODEL_REPOS, prepare_stable_audio_model, StableAudioCancelled
-            if native_selection.get("repo_id") in MODEL_REPOS:
+            if isolated_mlx or native_selection.get("repo_id") in MODEL_REPOS:
                 try:
                     self.model = prepare_stable_audio_model(native_selection, lora_files=saved_loras,
                                                            cancel_event=cancel_event, progress_callback=progress_callback)
-                    self.backend = "stable_audio_3_isolated"
+                    self.backend = "mlx_audio_isolated" if isolated_mlx else "stable_audio_3_isolated"
                     return {"status": "loaded", "backend": self.backend, "repo_id": repo_id,
                             "learned_adapter_loaded": bool(saved_loras)}
                 except Exception as exc:
@@ -354,8 +358,8 @@ class AudioGenerationEngine:
         prompt: str,
         output_path: Optional[str] = None,
         duration_seconds: float = 10.0,
-        steps: int = 50,
-        cfg_scale: float = 5.0,
+        steps: Optional[int] = None,
+        cfg_scale: Optional[float] = None,
         progress_callback: Optional[Callable[[float, str], None]] = None,
         preview_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         cancel_event=None,
@@ -375,10 +379,16 @@ class AudioGenerationEngine:
         )
         os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
 
+        stable_audio_small = self.model_info.get("audio_variant") in {"small-music", "small-sfx"}
+        if steps is None:
+            steps = 8 if stable_audio_small else 50
+        if cfg_scale is None:
+            cfg_scale = 1.0 if stable_audio_small else 5.0
+
         try:
             if progress_callback:
                 progress_callback(0.05, "Preparing audio generation")
-            if self.backend == "stable_audio_3_isolated":
+            if self.backend in {"stable_audio_3_isolated", "mlx_audio_isolated"}:
                 from core.stable_audio_runtime import generate_stable_audio
                 return generate_stable_audio(self.model, prompt, output_path, duration=duration_seconds,
                                              steps=steps, cfg_scale=cfg_scale, progress_callback=progress_callback,

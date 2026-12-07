@@ -57,11 +57,22 @@ def _component_info(info, selection):
 
 
 def _resolved(info, selections, paths):
+    roots = {}
+    for selection in selections:
+        role = selection["role"]
+        root = Path(paths[role])
+        if root.is_file():
+            # The cache resolver also accepts an exact selected file. Native
+            # pipelines need its snapshot directory, including for nested files.
+            selected = max((PurePosixPath(name) for name in selection["required_files"]
+                            if root.match(name)), key=lambda name: len(name.parts))
+            root = root.parents[len(selected.parts) - 1]
+        roots[role] = str(root)
     result = dict(info)
-    result["path"] = result["model_path"] = paths["model"]
-    result["component_paths"] = {role: path for role, path in paths.items() if role != "model"}
+    result["path"] = result["model_path"] = roots["model"]
+    result["component_paths"] = {role: path for role, path in roots.items() if role != "model"}
     result["component_files"] = {
-        selection["role"]: [str(Path(paths[selection["role"]]) / name)
+        selection["role"]: [str(Path(roots[selection["role"]]) / name)
                             for name in selection["required_files"]]
         for selection in selections if selection["role"] != "model"
     }
@@ -123,7 +134,7 @@ def download_media_model_assets(info, *, progress_callback=None, cancel_event=No
     if cancel_event is not None and cancel_event.is_set():
         return {"status": "cancelled"}
     resolved = _resolved(info, selections, paths)
-    return {"status": "success", "local_dir": paths["model"], "model_info": resolved,
+    return {"status": "success", "local_dir": resolved["path"], "model_info": resolved,
             "component_paths": resolved["component_paths"], "component_files": resolved["component_files"]}
 
 

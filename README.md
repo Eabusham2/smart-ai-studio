@@ -51,6 +51,13 @@ its original **RealVisXL V5.0** backend. See the
 [media preset guide](docs/media-presets.md) for complete download sizes,
 hardware requirements, image attachments, previews and cache repair.
 
+**Qwen Image 2.1 Uncensored Omni Turbo** adds the publisher's 4.47 GB Q4_K_M
+transformer with its exact 8-step Turbo LoRA. It supports text-to-image and
+attached-image editing, uses eight Euler steps at CFG 1.0, and preserves alpha
+in PNG/WebP output. Its complete model download is 12.01 GB with companions.
+The two Mac Stable Audio 3 presets now use a compatible private MLX music
+runtime while keeping the chat runtime unchanged.
+
 ### Bonsai 2.5 with MTP
 
 The main **Bonsai** and **CRACK** tabs now select Bonsai 2.5 27B. Apple Silicon

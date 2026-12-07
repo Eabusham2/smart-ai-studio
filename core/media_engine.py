@@ -286,7 +286,7 @@ class MediaGenerationEngine:
         from PIL import Image
         if kind == "image":
             with Image.open(path) as image:
-                preview = image.convert("RGB")
+                preview = image.convert("RGBA" if "A" in image.getbands() else "RGB")
         else:
             import imageio.v2 as imageio
             with imageio.get_reader(path, format="ffmpeg") as reader:
@@ -344,7 +344,7 @@ class MediaGenerationEngine:
                 progress_callback(0.03, "Preparing image pipeline")
             backend_hint = str(model_info.get("image_backend") or "diffusers").lower()
             if image_path and not model_info.get("supports_image_edit"):
-                raise ValueError("Select Qwen Image Edit Rapid to edit an attached image.")
+                raise ValueError("Select a Qwen image preset that supports editing to use an attached image.")
             if image_path:
                 from PIL import Image
                 with Image.open(image_path) as reference:

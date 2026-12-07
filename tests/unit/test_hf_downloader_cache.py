@@ -282,6 +282,33 @@ def test_generic_selected_file_cannot_skip_missing_companion(tmp_path, monkeypat
     assert result["status"] == "not_downloaded"
 
 
+def test_media_install_and_restart_resolve_explicit_files_to_component_roots(tmp_path):
+    from config.media_models import media_download_metadata
+    from core.media_assets import download_media_model_assets, resolve_media_model_assets
+
+    repo = "Phil2Sat/Qwen-Image-Edit-Rapid-AIO-GGUF"
+    info = {"repo_id": repo, **media_download_metadata(repo)}
+    primary = tmp_path / "model" / info["download_required_files"][0]
+    primary.parent.mkdir(parents=True)
+    primary.write_bytes(b"selected weights")
+    info["path"] = str(primary)
+    info["component_paths"] = {}
+    expected_files = {}
+    for part in info["download_components"]:
+        role = part["role"]
+        file = tmp_path / role / part["required_files"][0]
+        file.parent.mkdir(parents=True)
+        file.write_bytes(b"selected companion")
+        info["component_paths"][role] = str(file)
+        expected_files[role] = [str(file)]
+
+    result = download_media_model_assets(info)
+    assert result["local_dir"] == str(tmp_path / "model")
+    assert result["model_info"] == resolve_media_model_assets(info)
+    assert result["component_paths"] == {role: str(tmp_path / role) for role in expected_files}
+    assert result["component_files"] == expected_files
+
+
 def test_pinned_download_uses_commit_cache_and_fetches_chosen_companions(tmp_path, monkeypatch):
     from core import downloader, hf_transfer
     calls = []

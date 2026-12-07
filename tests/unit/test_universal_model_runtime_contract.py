@@ -74,4 +74,3 @@ def test_gui_passes_full_model_capabilities_into_pro_engine():
             info = bonsai_model_info(crack=crack, is_apple_silicon=apple_silicon)
             assert info["runtime_family"] == "bonsai2_hadamard"
             assert info["input_modalities"] == ["text", "image", "video"]
-    assert '"model_16"' not in app

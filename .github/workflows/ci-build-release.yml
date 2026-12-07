@@ -428,6 +428,15 @@ jobs:
           assert result.item() == 140
           print('Verified MLX device:', mx.default_device())
           PY
+      - name: Verify MLX Stable Audio music runtime without model weights
+        if: matrix.device == 'metal'
+        shell: bash
+        env:
+          SMARTAI_DATA_DIR: ${{ runner.temp }}/smartai-mlx-audio-runtime-probe
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+          RUN_REAL_WEIGHTS_EVAL: "0"
+        run: python -m core.stable_audio_runtime --prepare --probe --mlx-audio
       - name: Exercise packed Bonsai layouts and native learning
         shell: bash
         env:
@@ -844,6 +853,10 @@ jobs:
           base = 'https://github.com/' + os.environ['GITHUB_REPOSITORY'] + '/releases/download/' + os.environ['RELEASE_TAG'] + '/'
           linux = 'Download-SmartAI-Linux.sh' if Path('dist/Download-SmartAI-Linux.sh').is_file() else 'SmartAI-Linux-x86_64-portable.zip'
           notes = f'''## Smart AI Studio — simpler downloads
+
+          **New Qwen Image 2.1 Omni Turbo preset:** the exact ChatR Labs Q4_K_M transformer (4.47 GB) with its 8-step Turbo LoRA at strength 1.0. Install fetches the matching Qwen3-VL encoder, vision projector, Qwen 2.1 VAE and adapter together (12.01 GB total). Generation uses eight Euler steps, CFG 1.0 and the publisher's unstretched, resolution-dependent schedule. Both text-to-image and attached-image editing are supported; PNG/WebP preserve transparency.
+
+          **Preset fixes:** file-based component locations now resolve correctly for loading and cache reuse. The Mac Stable Audio 3 Music and SFX presets now prepare a compatible private MLX Audio 0.6.10 music runtime, preserving the app's chat dependencies; Small audio defaults to eight steps and CFG 1.0. Preset verification covers pinned files, install/load/cache paths, native runtime APIs, adapter compatibility and saved-output handling. Full pretrained generation across every preset and hardware configuration is not certified by these checks.
 
           The app, Python, dependencies and matching original Bonsai 2 native runtime are now packaged together. Bonsai 2.5 and the local API remain available. Models download only when selected inside the app.
 

@@ -61,13 +61,18 @@ p.add_argument('-W', type=int); p.add_argument('-H', type=int); p.add_argument('
 p.add_argument('-p'); p.add_argument('-n'); p.add_argument('--steps'); p.add_argument('--seed')
 p.add_argument('--cfg-scale'); p.add_argument('--sampling-method'); p.add_argument('--scheduler')
 p.add_argument('--flow-shift'); p.add_argument('--auto-fit')
+p.add_argument('--sigmas'); p.add_argument('--lora-model-dir'); p.add_argument('--lora-apply-mode')
 a = p.parse_args()
 assert os.environ['HF_HUB_OFFLINE'] == os.environ['TRANSFORMERS_OFFLINE'] == '1'
 for file in (a.diffusion_model, a.llm, a.vae):
     assert Path(file).is_file() and Path(file).stat().st_size
 for file in a.r:
     with Image.open(file) as img:
-        assert img.format == 'PNG' and img.mode == 'RGB'
+        assert img.format == 'PNG' and img.mode == ('RGBA' if a.sigmas else 'RGB')
+if a.sigmas:
+    assert a.lora_apply_mode == 'at_runtime'
+    assert (Path(a.lora_model_dir) / 'turbo.safetensors').read_bytes()
+    assert '<lora:turbo.safetensors:1>' in a.p
 print('  |################| 9/9 - 55.00MB/s', flush=True)
 print('  |====>           | 1/4 - 1.00it/s', flush=True)
 print('  |================| 4/4 - 1.00it/s', flush=True)
@@ -78,8 +83,8 @@ if behavior == 'corrupt':
     Path(a.o).write_bytes(b'not a decoded image')
 else:
     size = (a.W, a.H) if behavior == 'valid' else (32, 32)
-    image = Image.new('RGB', size, (220, 30, 10))
-    image.putpixel((0, 0), (20, 30, 200))
+    image = Image.new('RGBA' if a.sigmas else 'RGB', size, (220, 30, 10, 75) if a.sigmas else (220, 30, 10))
+    image.putpixel((0, 0), (20, 30, 200, 75) if a.sigmas else (20, 30, 200))
     image.save(a.o, format='PNG')
 ''', encoding="utf-8")
     real_run = runtime.run_gguf_media_command
@@ -145,6 +150,51 @@ def test_missing_companion_fails_before_runtime_execution(selected, monkeypatch,
     monkeypatch.setattr(runtime, "ensure_sd_cpp_runtime", lambda **_kwargs: pytest.fail("Incomplete model reached native runtime"))
     with pytest.raises(RuntimeError, match="missing or empty"):
         runtime.generate_gguf_image(selected, "boat", tmp_path / "output.png")
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_qwen_omni_turbo_uses_pinned_lora_unstretched_schedule_and_preserves_alpha(
+        selected, native_fixture, tmp_path, edit):
+    from config.media_models import media_download_metadata
+    repo = "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized"
+    catalog = media_download_metadata(repo)
+    assert catalog["inference_steps"] == 8 and catalog["guidance_scale"] == 1.0
+    assert catalog["download_required_files"] == ["qwen-image-2.1-step90000-Q4_K_M.gguf"]
+    assert catalog["download_bytes"] == 12_007_818_904
+    adapter = next(item for item in catalog["download_components"] if item["role"] == "turbo_lora")
+    assert adapter["repo_id"] == "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1"
+    assert adapter["required_files"] == ["chatrlabs-omni-turbo-8step-fp32.safetensors"]
+    selected.update(gguf_architecture="qwen_image_2_1", inference_steps=8)
+    lora = tmp_path / "turbo.safetensors"
+    lora.write_bytes(b"exact adapter fixture")
+    selected["download_components"].append({**adapter, "required_files": [lora.name]})
+    selected["component_paths"]["turbo_lora"] = str(tmp_path)
+    selected["component_files"]["turbo_lora"] = [str(lora)]
+    reference = tmp_path / "transparent.png"
+    Image.new("RGBA", (96, 64), (1, 2, 3, 40)).save(reference)
+    destination = tmp_path / "generated.png"
+    runtime.generate_gguf_image(selected, "a transparent paper boat", destination,
+                               reference_images=[reference] if edit else None)
+    command = native_fixture[0]
+    assert command[command.index("--steps") + 1] == "8"
+    assert command[command.index("--cfg-scale") + 1] == "1"
+    assert command[command.index("--sampling-method") + 1] == "euler"
+    assert "--flow-shift" not in command
+    sigmas = [float(value) for value in command[command.index("--sigmas") + 1].split(",")]
+    assert sigmas == pytest.approx([1, .933358293, .857191977, .769301982, .666755818,
+                                   .545554016, .400096293, .222291574, 0])
+    assert runtime._qwen_omni_turbo_sigmas(8, 768, 1152) != runtime._qwen_omni_turbo_sigmas(8, 1024, 1024)
+    with Image.open(destination) as image:
+        assert image.mode == "RGBA" and image.getpixel((0, 0)) == (20, 30, 200, 75)
+
+
+def test_qwen_21_rejects_misaligned_size_and_unselected_lora(selected, monkeypatch, tmp_path):
+    selected["gguf_architecture"] = "qwen_image_2_1"
+    monkeypatch.setattr(runtime, "ensure_sd_cpp_runtime", lambda **_: pytest.fail("Invalid request reached runtime"))
+    with pytest.raises(ValueError, match="multiples of 32"):
+        runtime.generate_gguf_image(selected, "boat", tmp_path / "out.png", width=80, height=64)
+    with pytest.raises(ValueError, match="preset"):
+        runtime.generate_gguf_image(selected, "boat <lora:unselected:1>", tmp_path / "out.png")
 
 
 def test_mismatched_component_mapping_cannot_select_another_file(selected, monkeypatch, tmp_path):

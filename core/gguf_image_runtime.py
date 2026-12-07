@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import deque
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import platform
@@ -218,7 +219,8 @@ def probe_sd_cpp_runtime(executable, *, cancel_event=None):
                                        label="Native media CLI probe", timeout=60)
     for flag in ("--diffusion-model", "--llm", "--llm_vision", "--vae", "--t5xxl",
                  "--high-noise-diffusion-model", "--auto-fit", "--list-devices",
-                 "--sampling-method", "--scheduler"):
+                 "--sampling-method", "--scheduler", "--sigmas",
+                 "--lora-model-dir", "--lora-apply-mode"):
         if flag not in help_text:
             raise RuntimeError(f"The native media executable is missing required support: {flag}")
     devices = run_gguf_media_command([executable, "--list-devices"], cancel_event=cancel_event,
@@ -265,7 +267,7 @@ def _image_components(info):
     components = {"diffusion": diffusion[0]}
     for component in info.get("download_components") or []:
         role = component.get("role")
-        if role not in {"llm", "llm_vision", "vae"} or role in components:
+        if role not in {"llm", "llm_vision", "vae", "turbo_lora"} or role in components:
             raise ValueError(f"Invalid or duplicated image component role: {role}")
         paths = _selected_files((info.get("component_paths") or {}).get(role), component.get("required_files"))
         if len(paths) != 1:
@@ -275,11 +277,28 @@ def _image_components(info):
             raise ValueError(f"Native image component {role} does not match its installed selection.")
         components[role] = paths[0]
     required = {"llm", "vae"}
-    if info.get("gguf_architecture") == "qwen_image":
+    if info.get("gguf_architecture") in {"qwen_image", "qwen_image_2_1"}:
         required.add("llm_vision")
+    if info.get("gguf_architecture") == "qwen_image_2_1":
+        required.add("turbo_lora")
     if not required.issubset(components):
-        raise ValueError("The native image model is missing its text encoder, VAE, or vision component selection.")
+        raise ValueError("The native image model is missing a required encoder, VAE, vision projector, or preset adapter.")
     return components
+
+
+def _qwen_omni_turbo_sigmas(steps, width, height):
+    """Match ChatR's FlowMatchEuler schedule with shift_terminal=None.
+
+    The pinned native Qwen 2.1 default stretches the last nonzero sigma to
+    0.02; the upstream Qwen Turbo sigma preset is also a different schedule.
+    ChatR's adapter uses the base Qwen dynamic shift without that stretch.
+    Its VAE compresses by 16 and this pipeline does not pack 2x2 latents.
+    """
+    tokens = (width // 16) * (height // 16)
+    mu = 0.5 + (tokens - 256) * (0.9 - 0.5) / (8192 - 256)
+    shift = math.exp(mu)
+    return [shift / (shift + (steps / (steps - index) - 1))
+            for index in range(steps)] + [0.0]
 
 
 def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=1024, height=1024,
@@ -290,18 +309,22 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
 
     _check_cancelled(cancel_event)
     architecture = model_info.get("gguf_architecture")
-    if architecture not in {"z_image", "qwen_image"}:
+    if architecture not in {"z_image", "qwen_image", "qwen_image_2_1"}:
         raise ValueError("This GGUF image architecture is not configured.")
     if not str(prompt).strip():
         raise ValueError("Enter a prompt for image generation.")
     width, height = int(width), int(height)
-    if any(value < 64 or value > 8192 or value % 16 for value in (width, height)):
-        raise ValueError("Image width and height must be multiples of 16 between 64 and 8192.")
-    steps = int(steps if steps is not None else model_info.get("inference_steps", 8 if architecture == "z_image" else 4))
+    qwen_21 = architecture == "qwen_image_2_1"
+    alignment = 32 if qwen_21 else 16
+    if any(value < 64 or value > 8192 or value % alignment for value in (width, height)):
+        raise ValueError(f"Image width and height must be multiples of {alignment} between 64 and 8192.")
+    if qwen_21 and "<lora:" in str(prompt):
+        raise ValueError("The Turbo LoRA is selected by this preset; enter an image description without LoRA tags.")
+    steps = int(steps if steps is not None else model_info.get("inference_steps", 8 if architecture != "qwen_image" else 4))
     if not 1 <= steps <= 1000:
         raise ValueError("Image generation requires between 1 and 1000 sampling steps.")
     references = list(reference_images or [])
-    if references and architecture != "qwen_image":
+    if references and architecture not in {"qwen_image", "qwen_image_2_1"}:
         raise ValueError("Use the Qwen Image Edit preset to edit a reference image.")
     if len(references) > 3:
         raise ValueError("Qwen Image Edit accepts up to three reference images here.")
@@ -315,14 +338,24 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
     with tempfile.TemporaryDirectory(prefix=".smartai-gguf-", dir=destination.parent) as temporary:
         work = Path(temporary)
         generated = work / "generated.png"
+        native_prompt = str(prompt)
+        if qwen_21:
+            native_prompt += f" <lora:{components['turbo_lora'].name}:1>"
         command = [executable, "--diffusion-model", components["diffusion"],
                    "--llm", components["llm"], "--vae", components["vae"],
-                   "-p", str(prompt), "-W", str(width), "-H", str(height),
+                   "-p", native_prompt, "-W", str(width), "-H", str(height),
                    "--steps", str(steps), "--seed", str(int(seed)), "--cfg-scale", "1",
-                   "--sampling-method", "euler" if architecture == "z_image" else "euler_a",
-                   "--scheduler", "discrete" if architecture == "z_image" else "beta",
-                   "--flow-shift", "3", "--auto-fit", "on",
+                   "--sampling-method", "euler_a" if architecture == "qwen_image" else "euler",
+                   "--scheduler", "beta" if architecture == "qwen_image" else "discrete",
+                   "--auto-fit", "on",
                    "-o", generated]
+        if qwen_21:
+            command.extend(["--sigmas", ",".join(format(value, ".10g") for value in
+                                                  _qwen_omni_turbo_sigmas(steps, width, height)),
+                            "--lora-model-dir", components["turbo_lora"].parent,
+                            "--lora-apply-mode", "at_runtime"])
+        else:
+            command.extend(["--flow-shift", "3"])
         if "llm_vision" in components:
             command.extend(["--llm_vision", components["llm_vision"]])
         negative = str(model_info.get("negative_prompt") or "")
@@ -331,7 +364,7 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
         for index, source in enumerate(references):
             converted = work / f"reference-{index}.png"
             with Image.open(source) as image:
-                image.convert("RGB").save(converted, format="PNG")
+                image.convert("RGBA" if qwen_21 else "RGB").save(converted, format="PNG")
             command.extend(["-r", converted])
         _notify(progress_callback, 0.03, "Loading the selected GGUF image components")
         run_gguf_media_command(command, cancel_event=cancel_event,
@@ -347,7 +380,8 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
             if image.size != (width, height):
                 raise RuntimeError("The native image runtime returned an unexpected image size.")
             prepared = work / ("validated" + destination.suffix.lower())
-            image.convert("RGB").save(prepared, format=formats[destination.suffix.lower()])
+            mode = "RGBA" if qwen_21 and "A" in image.getbands() and formats[destination.suffix.lower()] != "JPEG" else "RGB"
+            image.convert(mode).save(prepared, format=formats[destination.suffix.lower()])
         _check_cancelled(cancel_event)
         prepared.replace(destination)
     _notify(progress_callback, 0.99, "Generated image decoded successfully")

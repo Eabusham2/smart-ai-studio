@@ -532,6 +532,14 @@ class SmartAIChatbotApp:
                 "vram": "~3.5 GB on Mac / <16 GB",
                 "tag": "🔊 Stable Audio 3 SFX",
                 "accent": "#fb7185"
+            },
+            "model_16": {
+                "repo_id": "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized",
+                "model_path": None,
+                "model_type": "image",
+                "real_media_engine": True,
+                "max_context": 0,
+                "accent": "#06b6d4",
             }
         }
         from config.media_models import apply_builtin_media_catalog
