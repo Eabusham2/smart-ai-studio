@@ -308,9 +308,12 @@ def test_mlx_music_runtime_installs_separately_and_requires_its_music_probe(tmp_
     monkeypatch.setattr(runtime, "_run_command", run)
     python = runtime.ensure_stable_audio_runtime(mlx_audio=True)
     assert python != runtime._python_path(runtime._runtime_directory())
-    assert f"mlx-audio=={runtime.MLX_AUDIO_VERSION}" in calls[1][0]
-    assert "--native-probe" in calls[2][0] and "--mlx-audio" in calls[2][0]
-    assert calls[2][1]["env"]["HF_HUB_OFFLINE"] == "1"
+    setup, install, probe = calls[1:]
+    assert setup[0][:4] == install[0][:4] == [str(python), "-I", "-m", "pip"]
+    assert setup[0][-2:] == ["--no-deps", f"pip=={runtime.MLX_AUDIO_SETUP_PIP_VERSION}"]
+    assert f"mlx-audio=={runtime.MLX_AUDIO_VERSION}" in install[0]
+    assert "--native-probe" in probe[0] and "--mlx-audio" in probe[0]
+    assert probe[1]["env"]["HF_HUB_OFFLINE"] == "1"
     calls.clear()
     assert runtime.ensure_stable_audio_runtime(mlx_audio=True) == python and not calls
 

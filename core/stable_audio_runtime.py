@@ -34,6 +34,7 @@ PUBLISHER_SHA256 = "e49f190ab2cfc06e77bc395b8b793a2e9285046fab688ecb3d16b9fed696
 TORCH_VERSION = "2.7.1"
 TRANSFORMERS_VERSION = "5.8.0"
 MLX_AUDIO_VERSION = "0.6.10"
+MLX_AUDIO_SETUP_PIP_VERSION = "26.3"
 MLX_MODEL_REPOS = frozenset({"mlx-community/stable-audio-3-small-music", "mlx-community/stable-audio-3-small-sfx"})
 MODEL_REPOS = frozenset({"stabilityai/stable-audio-3-small-music", "stabilityai/stable-audio-3-small-sfx"})
 _EVENT_PREFIX = "SMARTAI_STABLE_AUDIO_PROGRESS "
@@ -297,6 +298,10 @@ def ensure_stable_audio_runtime(*, cancel_event=None, progress_callback=None, fo
             pip = [str(python), "-I", "-m", "pip", "--isolated", "install", "--disable-pip-version-check",
                    "--no-input", "--retries", "2", "--timeout", "45", "--only-binary=:all:"]
             if mlx_audio:
+                # Python 3.12.10 ships pip 25.0.1, which treats the "v2a" extra as a
+                # version and raises InvalidVersion when comparing it with "stt".
+                _run_command([*pip, "--no-deps", f"pip=={MLX_AUDIO_SETUP_PIP_VERSION}"], env=_child_env(),
+                             label="Private MLX audio package installer", cancel_event=cancel_event)
                 _notify(progress_callback, 0.08, "Installing the private MLX Stable Audio music runtime")
                 _run_command([*pip, f"mlx-audio=={MLX_AUDIO_VERSION}"], env=_child_env(),
                              label="MLX audio runtime installation", cancel_event=cancel_event)
