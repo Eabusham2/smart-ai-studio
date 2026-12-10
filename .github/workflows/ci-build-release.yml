@@ -118,6 +118,13 @@ jobs:
               core.notice('Tested native build artifacts are unavailable; full CI will run.');
               return;
             }
+            const depthNames = ['Linux-x86_64', 'Windows-x86_64', 'macOS-arm64'].flatMap(target =>
+              ['gguf', 'prism', 'bitnet', 'strata'].map(kind => `SmartAI-depth-${target}-${kind}`));
+            if (!depthNames.every(name => artifacts.artifacts.some(artifact =>
+                artifact.name === name && !artifact.expired && artifact.size_in_bytes > 0))) {
+              core.notice('Tested Pro worker artifacts are unavailable; full CI will run.');
+              return;
+            }
 
             core.notice(
               `Reusing successful PR CI run ${greenRun.id} for PR #${mergedPr.number} ` +
@@ -554,6 +561,66 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  recurrent-build:
+    name: Compile Pro Worker (${{ matrix.target }}, ${{ matrix.kind }}, no models)
+    needs: preflight
+    if: needs.preflight.outputs.reuse_green != 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [gguf, prism, bitnet, strata]
+        target: [Linux-x86_64, Windows-x86_64, macOS-arm64]
+        include:
+          - target: Linux-x86_64
+            os: ubuntu-22.04
+            device: cpu
+          - target: Windows-x86_64
+            os: windows-latest
+            device: cpu
+          - target: macOS-arm64
+            os: macos-latest
+            device: metal
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          # The image's Clang 20 is compatible with the 14.44 STL (Clang 19+).
+          toolset: ${{ matrix.kind == 'bitnet' && '14.44' || '' }}
+      - name: Install build tools
+        shell: bash
+        run: python -m pip install 'cmake>=3.28,<4' ninja
+      - name: Compile pinned shared-weight graph without loading a model
+        shell: bash
+        env:
+          CMAKE_GENERATOR: Ninja
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+          RUN_REAL_WEIGHTS_EVAL: "0"
+        run: |
+          device='${{ matrix.device }}'
+          if [ '${{ matrix.kind }}' = 'bitnet' ]; then device=cpu; fi
+          if [ '${{ runner.os }}' = 'Windows' ] && [ '${{ matrix.kind }}' = 'bitnet' ]; then
+            export CC=clang CXX=clang++
+            echo "Windows BitNet VCToolsVersion=$VCToolsVersion"
+            clang++ --version
+          fi
+          python tools/native_depth/build_worker.py \
+            --kind '${{ matrix.kind }}' --device "$device" \
+            --output "recurrent-release/${{ matrix.kind }}/$device" --jobs 2
+      - name: Preserve validated worker, dependencies and source licenses
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartAI-depth-${{ matrix.target }}-${{ matrix.kind }}
+          path: recurrent-release/
+          if-no-files-found: error
+          retention-days: 30
+
   reuse-native:
     name: Reuse Native Verifier (${{ matrix.backend }}, verified artifact)
     needs: preflight
@@ -627,11 +694,12 @@ jobs:
 
   package:
     name: Portable and Setup (${{ matrix.target }}, no models)
-    needs: [preflight, native-build, reuse-native]
+    needs: [preflight, native-build, reuse-native, recurrent-build]
     if: >-
       always() && needs.preflight.result == 'success' &&
       (needs.preflight.outputs.reuse_green == 'true' ||
        needs.native-build.result == 'success' || needs.reuse-native.result == 'success') &&
+      (needs.preflight.outputs.reuse_green == 'true' || needs.recurrent-build.result == 'success') &&
       (github.event_name == 'push' ||
        (github.event_name == 'workflow_dispatch' &&
         (inputs.verify_packages ||
@@ -665,6 +733,14 @@ jobs:
           path: native-runtime-downloads
           run-id: ${{ needs.preflight.outputs.verified_run_id || github.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch all verified Pro workers for this platform
+        uses: actions/download-artifact@v4
+        with:
+          pattern: SmartAI-depth-${{ matrix.target }}-*
+          path: recurrent-runtime-downloads
+          merge-multiple: true
+          run-id: ${{ needs.preflight.outputs.verified_run_id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Verify the no-admin installer on macOS
         if: runner.os == 'macOS'
         shell: bash
@@ -679,6 +755,7 @@ jobs:
         env:
           SMARTAI_MODEL_BUNDLE_RELEASE: "1"
           SMARTAI_NATIVE_RUNTIME_DIR: ${{ github.workspace }}/native-runtime-downloads
+          SMARTAI_RECURRENT_RUNTIME_DIR: ${{ github.workspace }}/recurrent-runtime-downloads
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
           RUN_REAL_WEIGHTS_EVAL: "0"
@@ -740,7 +817,7 @@ jobs:
 
   build-and-release:
     name: Build & Auto-Publish Release Packages
-    needs: [preflight, test, mlx-learning, native-build, reuse-native, package]
+    needs: [preflight, test, mlx-learning, native-build, reuse-native, recurrent-build, package]
     if: >-
       always() &&
       (github.event_name == 'push' ||
@@ -852,7 +929,15 @@ jobs:
           import os
           base = 'https://github.com/' + os.environ['GITHUB_REPOSITORY'] + '/releases/download/' + os.environ['RELEASE_TAG'] + '/'
           linux = 'Download-SmartAI-Linux.sh' if Path('dist/Download-SmartAI-Linux.sh').is_file() else 'SmartAI-Linux-x86_64-portable.zip'
-          notes = f'''## Smart AI Studio — simpler downloads
+          notes = f'''## Smart AI Studio — Pro recurrent depth
+
+          **Pro Branch now supports shared-weight recurrent depth.** The routed branch count also sets the number of internal hidden-state passes for every original candidate, revision, synthesis and model comparison. Existing Best Work text revision passes remain independent. Pro off retains the ordinary generation path, interface and settings; one routed branch retains the original neural graph.
+
+          Supported paths include Transformers/Torch, MLX language decoders (including compatible Bonsai 2.5 layouts), GGUF, Prism, BitNet I2_S, TensorFold's same-checkpoint MLX handoff and Strata's native Qwen4Exp fork. Repeated passes share physical weights and keep separate working caches. Unsupported architectures or inaccessible model internals are explicitly reported and retain text-based Best Work.
+
+          Portable and Setup packages contain all four verified native worker families. Linux and Windows workers use CPU; Apple Silicon workers require macOS 15 or later and use Metal except CPU BitNet. Model-free package checks verify the relocated workers and app launches. This is experimental inference-time refinement: full publisher checkpoints and answer quality have not been benchmarked, and additional passes do not guarantee better answers. [Implementation and compatibility guide](https://github.com/{os.environ['GITHUB_REPOSITORY']}/blob/{os.environ['GITHUB_SHA']}/docs/pro-recurrent-depth.md).
+
+          ### Included preset and packaging updates
 
           **New Qwen Image 2.1 Omni Turbo preset:** the exact ChatR Labs Q4_K_M transformer (4.47 GB) with its 8-step Turbo LoRA at strength 1.0. Install fetches the matching Qwen3-VL encoder, vision projector, Qwen 2.1 VAE and adapter together (12.01 GB total). Generation uses eight Euler steps, CFG 1.0 and the publisher's unstretched, resolution-dependent schedule. Both text-to-image and attached-image editing are supported; PNG/WebP preserve transparency.
 

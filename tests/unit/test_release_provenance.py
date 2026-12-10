@@ -79,6 +79,7 @@ def package_fixture(root, *, split_linux=True):
             'setup_smoke': 'passed', 'bonsai_native_smoke': 'passed',
             'macos_archive_signature': 'passed',
             'bundled_native_verified': 'not_applicable' if target.startswith('Windows') else 'passed',
+            'recurrent_depth_workers_verified': 'passed',
             'files': files,
         }))
     mac = file_record(root / 'SmartAI-macOS-arm64-portable.zip')
@@ -241,7 +242,7 @@ def test_release_rejects_installer_zip_without_execute_permission(tmp_path):
 def test_pipeline_bundles_native_artifacts_and_uploads_only_verified_allowlist():
     source = WORKFLOW.read_text(encoding='utf-8')
     package = source.split('\n  package:\n', 1)[1].split('\n  build-and-release:\n', 1)[0]
-    assert 'needs: [preflight, native-build, reuse-native]' in package
+    assert 'needs: [preflight, native-build, reuse-native, recurrent-build]' in package
     assert 'SMARTAI_NATIVE_RUNTIME_DIR:' in package
     assert 'run-id: ${{ needs.preflight.outputs.verified_run_id || github.run_id }}' in package
     assert source.index('- name: Build one Mac installer') < source.index('- name: Upload only the verified download set') < source.index('- name: ' + STEP_NAME)

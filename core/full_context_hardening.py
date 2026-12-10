@@ -17,7 +17,10 @@ def install(cls) -> None:
 
     def full_history_prompt(self, prompt, history=None):
         controller = getattr(self, "controller_backend", None)
-        if getattr(controller, "runtime", None) == "strata":
+        if (getattr(controller, "runtime", None) == "strata"
+                or (getattr(controller, "runtime", None) == "prism_speculative"
+                    and getattr(controller, "recurrent_source_runtime", None) == "strata"
+                    and callable(getattr(controller, "prepare_chat_prompt", None)))):
             # Strata owns the chat template. Preserve the structured conversation
             # before the legacy native-only whitespace/warning filters below.
             # GUI-only collapsible reasoning is persisted with a transcript,

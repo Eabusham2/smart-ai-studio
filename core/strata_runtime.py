@@ -12,6 +12,7 @@ from contextlib import contextmanager
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import platform
@@ -949,6 +950,79 @@ class StrataRuntime:
             "release": RELEASE, "model_key": self.model_key, "model_id": prepared["model_id"],
             "config": str(config), "files": files, "source_identity": source,
         })
+
+    def _recurrent_config(self, model_id: str) -> dict:
+        from core.recurrent_depth import UnsupportedRecurrenceError
+        if self._result is None or self._result.get("model_id") != model_id:
+            raise UnsupportedRecurrenceError("No active Strata preparation matches the selected model.")
+        record = _read_json(self.root / "prepared" / f"{self.model_key}.json")
+        config = Path(record.get("config") or "")
+        if (record.get("release") != RELEASE or record.get("model_id") != model_id
+                or record.get("model_key") != self.model_key or not _inside(config, self.session)):
+            raise UnsupportedRecurrenceError("Cannot identify the model file from this Strata session.")
+        cfg = _read_json(config)
+        if cfg.get("model_name") != model_id or not isinstance(cfg.get("args"), list):
+            raise UnsupportedRecurrenceError("Cannot identify the active Strata native model configuration.")
+        return cfg
+
+    def recurrent_source_profile(self, model_id: str, directory: Path) -> dict:
+        """Capture the running service's actual chat template, sampler and context scaling before suspension."""
+        from core.recurrent_depth import UnsupportedRecurrenceError
+        cfg = self._recurrent_config(model_id)
+        props = self._http_json("/props")
+        template = props.get("chat_template")
+        settings = (props.get("default_generation_settings") or {}).get("params")
+        if (props.get("model_alias") != model_id or not isinstance(template, str)
+                or not template.strip() or not isinstance(settings, dict)):
+            raise UnsupportedRecurrenceError("Strata did not report the active model's template and sampling settings.")
+        template_path = directory / "strata-chat.jinja"
+        template_path.write_text(template, encoding="utf-8")
+        # In Strata, unconfigured minimum probability and penalties are disabled.
+        sampling = {"top_k": 64, "min_p": 0.0, "repeat_penalty": 1.0, "repeat_last_n": 64,
+                    "presence_penalty": 0.0, "frequency_penalty": 0.0}
+        for key in (*sampling, "seed"):
+            if settings.get(key) is not None:
+                value = settings[key]
+                integral = key in {"top_k", "repeat_last_n", "seed"}
+                if type(value) not in ((int,) if integral else (int, float)) or not math.isfinite(value):
+                    raise UnsupportedRecurrenceError(f"Strata returned an invalid {key} sampler setting.")
+                sampling[key] = value
+        sampling["top_k"] = sampling["top_k"] if 1 <= sampling["top_k"] <= 64 else 64
+        if sampling["repeat_last_n"] <= 0:
+            sampling["repeat_last_n"] = 64
+        if sampling.get("seed", 0) <= 0:
+            sampling.pop("seed", None)
+        profile = {"chat_template_file": str(template_path), "sampling": sampling}
+        args = cfg["args"]
+        if "--rope-scaling" in args or "--rope-scale" in args:
+            try:
+                profile["rope"] = {"scaling": args[args.index("--rope-scaling") + 1],
+                                   "scale": float(args[args.index("--rope-scale") + 1])}
+            except (IndexError, ValueError, TypeError):
+                raise UnsupportedRecurrenceError("Invalid Strata RoPE scaling options.") from None
+        return profile
+
+    def prepared_gguf(self, selection: dict, model_id: str) -> Path:
+        """Resolve the exact original shards of this running catalog model for recurrent Pro inference."""
+        from core.recurrent_depth import UnsupportedRecurrenceError
+        cfg = self._recurrent_config(model_id)
+        args = cfg.get("args")
+        if args.count("--native") != 1:
+            raise UnsupportedRecurrenceError("The selected Strata model uses a pack with no original GGUF path.")
+        i = args.index("--native") + 1
+        if i >= len(args) or not isinstance(args[i], str):
+            raise UnsupportedRecurrenceError("Strata's prepared model has an invalid native GGUF path.")
+        first = Path(args[i]).resolve()
+        shards = selection.get("strata_files") or []
+        if not shards or first.name != Path(shards[0]["path"]).name:
+            raise UnsupportedRecurrenceError("The prepared Strata model does not use the selected catalog GGUF.")
+        paths = [first.with_name(Path(entry["path"]).name).resolve() for entry in shards]
+        if (any(not _inside(path, self._data_dir) or not path.is_file() or path.stat().st_size != entry["bytes"]
+                for path, entry in zip(paths, shards))
+                or any(j + 1 >= len(args) or not isinstance(args[j + 1], str)
+                       or Path(args[j + 1]).resolve() not in paths for j, flag in enumerate(args) if flag == "--ple-gguf")):
+            raise UnsupportedRecurrenceError("The original Strata weights or PLE shard differ from the selected preset.")
+        return first
 
     def _http_json(self, path: str) -> dict:
         connection = http.client.HTTPConnection("127.0.0.1", self._port, timeout=5)

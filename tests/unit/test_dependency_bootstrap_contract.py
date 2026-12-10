@@ -72,7 +72,7 @@ def test_first_launch_installers_generated_for_all_formats(tmp_path, monkeypatch
     (build_app.create_windows_bundle, "SmartAI-Windows"),
     (build_app.create_linux_bundle, "SmartAI-Linux/SmartAI.AppDir/usr/bin"),
 ])
-def test_relocated_bundle_ships_mlx_setup_only_for_windows_and_linux(tmp_path, monkeypatch, builder, layout):
+def test_relocated_bundle_ships_required_runtime_helpers(tmp_path, monkeypatch, builder, layout):
     monkeypatch.chdir(Path(__file__).resolve().parents[2])
     monkeypatch.setenv("SMARTAI_PACKAGE_ASSEMBLY_ONLY", "1")
     monkeypatch.delenv("SMARTAI_EMBEDDED_RUNTIME", raising=False)
@@ -80,6 +80,29 @@ def test_relocated_bundle_ships_mlx_setup_only_for_windows_and_linux(tmp_path, m
     dist.mkdir()
     builder(str(dist), "SmartAI")
     code = dist.rename(tmp_path / "relocated package") / layout
+
+    # Check the real source-based worker receipts in isolation. The Strata
+    # build hashes its extra graph patch, while the other families hash the
+    # common builder, graph patch and C++ header.
+    from tools.native_depth.build_worker import build_key
+    script = """
+import sys
+from pathlib import Path
+code = Path(sys.argv[1])
+sys.path.insert(0, str(code))
+from tools.native_depth import build_worker
+assert Path(build_worker.__file__).resolve() == code / 'tools/native_depth/build_worker.py'
+for kind in ('gguf', 'prism', 'bitnet', 'strata'):
+    device = 'cpu' if kind == 'bitnet' else sys.argv[2]
+    print(build_worker.build_key(kind, device))
+"""
+    device = "metal" if builder is build_app.create_macos_bundle else "cpu"
+    result = subprocess.run([sys.executable, "-I", "-S", "-c", script, str(code), device],
+                            cwd=tmp_path, check=True, capture_output=True, text=True)
+    assert result.stdout.splitlines() == [
+        build_key(kind, "cpu" if kind == "bitnet" else device)
+        for kind in ("gguf", "prism", "bitnet", "strata")
+    ]
 
     setup_files = ("mlx_import_compat.py", "mlx_setup.py", "tools/setup_mlx.py", "docs/cross-platform-mlx.md")
     if builder is build_app.create_macos_bundle:

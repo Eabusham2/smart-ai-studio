@@ -11,6 +11,12 @@ refinement, and selection cycle; existing learning operations remain separate.
 The progress card shows pass and branch progress. Ordinary chat keeps its existing
 streaming path.
 
+Supported language decoders also use [Pro recurrent depth](pro-recurrent-depth.md):
+the routed branch count controls neural passes inside each generation, including
+revisions and synthesis. The Best Work count below controls complete text
+generations independently. Choosing one Best Work pass skips text revision;
+neural recurrence still follows the stage's routed branch count.
+
 In the **Branches** dialog, set **Best Work passes** to a positive whole number
 and choose **Apply passes** for the next Best Work request. Set the value to
 **1** to skip refinement and the original-versus-revision comparison. Pro still

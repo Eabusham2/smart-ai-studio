@@ -252,6 +252,34 @@ def smoke_app(code, *, setup_home=None, smoke_data_dir=None, launch=1):
     subprocess.run(command, env=env, check=True)
 
 
+def smoke_recurrent_depth(code):
+    """Import the relocated Pro adapter and start all bundled workers, model-free."""
+    from bootstrap_runtime import python_path
+    code = Path(code).resolve()
+    env = dict(os.environ, PYTHONNOUSERSITE='1', HF_HUB_OFFLINE='1',
+               TRANSFORMERS_OFFLINE='1', RUN_REAL_WEIGHTS_EVAL='0')
+    env.pop('PYTHONHOME', None)
+    env.pop('PYTHONPATH', None)
+    script = '''
+from pathlib import Path
+import platform
+import subprocess
+from core.recurrent_depth_native import _CODE
+from tools.native_depth.build_worker import validate_worker
+assert _CODE == Path.cwd(), 'Pro adapter did not import from the relocated package'
+for kind in ('gguf', 'prism', 'bitnet', 'strata'):
+    device = 'metal' if platform.system() == 'Darwin' and kind != 'bitnet' else 'cpu'
+    binary = validate_worker(_CODE / 'runtime/native/recurrent-depth' / kind / device, kind, device)
+    probe = subprocess.run([str(binary), '--version'], cwd=binary.parent,
+                           capture_output=True, text=True, timeout=30)
+    if probe.returncode:
+        raise RuntimeError(kind + ' worker failed after relocation: ' + (probe.stdout + probe.stderr)[-1600:])
+print('RECURRENT_DEPTH_SMOKE passed; all four workers started without model weights')
+'''
+    subprocess.run([str(python_path(code / 'runtime/python')), '-c', script],
+                   cwd=code, env=env, check=True, timeout=150)
+
+
 def smoke_bonsai_runtime(code, cache_dir):
     """Verify each native OS can install and start the pinned MTP executable.
 
@@ -342,6 +370,7 @@ print('RESTORED_MLX_VIDEO_SMOKE passed; native code only, no pretrained model we
 def package(target, output, *, prepare_only=False):
     from bootstrap_runtime import pip_install, fingerprint, python_path
     from tools.bundled_native import embed_native_runtime
+    from tools.bundled_recurrent_depth import embed_recurrent_depth
     from tools.portable_download import write_linux_downloader
     from tools.build_gguf_media_runtime import build_gguf_media_runtime
     import build_app
@@ -366,6 +395,7 @@ def package(target, output, *, prepare_only=False):
         build_app.create_linux_bundle(str(build),'SmartAI')
         app=build/'SmartAI-Linux';code=app/'SmartAI.AppDir/usr/bin'
     bundled_native = embed_native_runtime(code, target)
+    embed_recurrent_depth(code, target)
     # A matching native build avoids new-OS-only publisher binaries and keeps
     # compilers off users' machines. The same files ship in portable and Setup.
     # Ubuntu 22's SDK predates required Vulkan structures. A deliberate CPU
@@ -418,6 +448,7 @@ def package(target, output, *, prepare_only=False):
     portable_smoke_data = build / 'portable launch preferences'
     smoke_app(code, smoke_data_dir=portable_smoke_data)
     smoke_app(code, smoke_data_dir=portable_smoke_data, launch=2)
+    smoke_recurrent_depth(code)
     smoke_bonsai_runtime(code, build / 'bonsai-runtime-smoke')
     if target.startswith('macOS'):
         smoke_bonsai_image_runtime(code, build / 'bonsai-image-runtime-smoke')
@@ -473,6 +504,7 @@ def package(target, output, *, prepare_only=False):
              'gguf_media_runtime_smoke':'passed',
              'mlx_video_runtime_smoke':'passed' if target.startswith('macOS') else 'not_applicable',
              'bundled_native_verified':'passed' if bundled_native else 'not_applicable',
+             'recurrent_depth_workers_verified':'passed',
              'files':[{'name':p.name,'size':p.stat().st_size,'sha256':sha(p)} for p in files]}
     (output/f'SmartAI-{target}.receipt.json').write_text(json.dumps(receipt,indent=2)+'\n',encoding='utf-8')
     print('PACKAGES_VERIFIED',target,len(files),flush=True)

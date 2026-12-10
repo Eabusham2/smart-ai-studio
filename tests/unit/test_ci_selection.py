@@ -10,10 +10,12 @@ from tools.run_ci_tests import ROOT, selected_tests, verify_desktop_report
 
 def test_default_gate_selects_regressions_without_collecting_the_entire_suite():
     selected = selected_tests("regression")
-    assert 20 <= len(selected) <= 46
+    assert 20 <= len(selected) <= 52
     assert all((ROOT / path).is_file() for path in selected)
     assert "tests/unit/test_desktop_app.py" in selected
     assert "tests/unit/test_best_work_tournament.py" in selected
+    assert "tests/unit/test_recurrent_depth_routing.py" in selected
+    assert "tests/unit/test_recurrent_depth_packaging.py" in selected
     assert "tests/unit/test_native_speculation.py" in selected
     assert "tests/unit/test_original_user_behaviors.py" in selected
     assert "tests/unit/test_persistent_context_memory.py" in selected

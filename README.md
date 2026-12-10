@@ -275,6 +275,12 @@ comparison that cannot fit reports an error. Progress and token counts reflect t
 passes, merges and comparisons that actually ran.
 See [Best Work, tool handoffs and telemetry](docs/best-work-handoffs.md).
 
+**Pro recurrent depth:** Supported language decoders now reuse a middle layer
+window for **B neural passes when B branches are routed**, including revisions
+and synthesis. This is separate from the Best Work text-pass setting. Pro off
+keeps ordinary execution. See [runtime support, exact pass semantics and
+validation limits](docs/pro-recurrent-depth.md).
+
 The new workflows coexist with ordinary streaming, Learn, RSI and both **Sleep EWC**
 sources: **Verified episodes (original Sleep/EWC)** and **Current chat exchanges**.
 Older adapter formats have explicit restore/import paths, and evaluation runs keep

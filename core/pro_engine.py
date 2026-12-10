@@ -1336,6 +1336,13 @@ class ProReasoningEngine:
                         progress_callback(b_idx + 1, branch_count, count, None)
                 return branches
             except Exception as e:
+                if getattr(self, "_best_work_inference_read_only", False):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return []
+                    if not getattr(self.settings, "use_mock", False):
+                        # A failed real Pro decoder is not a mock response.
+                        # Retain the ordinary-chat fallback outside this guard.
+                        raise
                 pass
 
         # 5. Fallback or Mock Generation
@@ -1500,25 +1507,44 @@ class ProReasoningEngine:
         if callable(best_work_selector):
             from core.generation_metrics import RequestMetrics, observe_generations
             from core.inference_fork import inference_cycle, inference_fork
+            from core.recurrent_depth import recurrent_depth_scope
             initial_work = RequestMetrics()
+            depth_report = {}
             # Share weights, isolate working context. This includes losing
             # originals as well as every revision and temporary judge call.
-            with inference_cycle(self, cancel_event=cancel_event), inference_fork(self):
-                with observe_generations(initial_work.update):
-                    candidates = self.generate_parallel_branches(
-                        prompt, branch_count=branch_count, history=history,
-                        temperatures=temp_ladder, **branch_options)
-                if generation_cancelled():
-                    return cancelled_result(candidates)
-                try:
+            # Freeze the routed B before the temperature policy appends its
+            # extra candidate. Revisions/merges still get B internal steps
+            # when their ordinary generation call requests just one candidate.
+            candidates = []
+            try:
+                with (inference_cycle(self, cancel_event=cancel_event),
+                      recurrent_depth_scope(self, branch_count,
+                          cancelled=cancel_event.is_set if cancel_event is not None else None,
+                          report=depth_report) as recurrent_backend,
+                      inference_fork(self)):
+                    if is_native and recurrent_backend is not None:
+                        native = recurrent_backend
+                        telemetry = native.get_speculative_telemetry
+                    elif is_sidecar and recurrent_backend is not None:
+                        controller = recurrent_backend
+                    with observe_generations(initial_work.update):
+                        candidates = self.generate_parallel_branches(
+                            prompt, branch_count=branch_count, history=history,
+                            temperatures=temp_ladder, **branch_options)
+                    if generation_cancelled():
+                        return cancelled_result(candidates)
                     candidates, selected_index, selection_metadata = best_work_selector(
                         prompt=prompt, history=history, candidates=candidates,
                         temperatures=temp_ladder, cancel_event=cancel_event,
                         generation_usage={key: initial_work.snapshot()[key] for key in ("invocations", "tokens")})
-                except InterruptedError:
-                    if cancel_event is None or not cancel_event.is_set():
-                        raise
-                    return cancelled_result(candidates)
+                    if is_native and recurrent_backend is not None:
+                        pro_telemetry = recurrent_backend.get_speculative_telemetry()
+                        telemetry = lambda: dict(pro_telemetry)
+            except InterruptedError:
+                if cancel_event is None or not cancel_event.is_set():
+                    raise
+                return cancelled_result(candidates)
+            selection_metadata["recurrent_depth"] = dict(depth_report)
         else:
             candidates = self.generate_parallel_branches(prompt, branch_count=branch_count, history=history, temperatures=temp_ladder, **branch_options)
         if generation_cancelled():

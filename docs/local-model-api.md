@@ -174,6 +174,14 @@ API Pro starts off even when desktop Pro is enabled. Set `smartai.pro.enabled`
 to `true` on a request to opt in. Best Work uses Studio’s configured pass count
 unless the request supplies `smartai.pro.best_work_passes`.
 
+Enabled Pro requests also use [recurrent depth](pro-recurrent-depth.md) on
+supported decoders. The routed branch count controls neural passes throughout
+the stage; the Best Work pass count controls text revisions independently.
+The Pro capability's `last_result.recurrent_depth` reports actual execution or
+the explicit reason a backend retains ordinary Best Work. Speculative decoding
+and prefix reuse are scoped off where their caches cannot represent recurrent
+state. Requests with Pro disabled keep the existing execution path.
+
 Omitted sampling options use the resident model’s recommendation, falling back to the existing API defaults when no recommendation is available. Bonsai 2.5 (including its CRACK derivative) uses Prism’s thinking profile (temperature 1.0, top-p 0.95, top-k 20, min-p 0, repetition penalty 1.0) or its non-thinking profile (0.7, 0.80, 20, 0, repetition penalty 1.0, presence penalty 1.5). Explicit supported client overrides take precedence. The loaded model’s speedups are inherited unless explicitly overridden; API disk prompt persistence and desktop Best Work remain disabled.
 
 `smartai.learning_mode` optionally accepts `legacy`, `managed`, `hybrid`, or `off`. Omission inherits the app’s currently selected implementation. A different implementation uses the existing checkpoint-aware mode switch and restores the original app selection afterward; this can require two model reloads. The API learns from a successfully completed ordinary user/assistant exchange via the existing trainer, never from injected desktop history, tool calls, system prompts, aborted or truncated responses. Learning can add latency and may be rejected by the trainer; the capabilities endpoint exposes the last outcome. API requests do not create desktop chat traces or retire the harness’s context. Existing managed replay/checkpoint metadata can still contain training evidence. Read-only/inference-only runtimes report unavailable learning, rather than fabricating a parameter update.

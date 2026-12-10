@@ -146,6 +146,17 @@ class UpdatePackagingTests(unittest.TestCase):
             (destination / 'sd-cli').write_bytes(b'fixture verified media runtime')
             return destination
 
+        def embed_depth(code, native_target):
+            self.assertEqual(native_target, target)
+            destination = code / 'runtime/native/recurrent-depth'
+            filename = 'llama-server.exe' if target.startswith('Windows') else 'llama-server'
+            for kind in ('gguf', 'prism', 'bitnet', 'strata'):
+                device = 'metal' if target.startswith('macOS') and kind != 'bitnet' else 'cpu'
+                worker = destination / kind / device
+                worker.mkdir(parents=True)
+                (worker / filename).write_bytes(b'fixture verified recurrent ' + kind.encode())
+            return destination
+
         original_split = builder.split_large
         def split(path):
             return original_split(path, limit=256 if split_portable and path.name.endswith('-portable.zip')
@@ -163,19 +174,23 @@ class UpdatePackagingTests(unittest.TestCase):
              patch.object(builder.subprocess, 'run', side_effect=run), \
              patch.object(builder, 'archive_macos_app', side_effect=lambda app, output, **_kw: builder.archive_tree(app, output)), \
              patch.object(builder, 'smoke_app', side_effect=smoke), \
+             patch.object(builder, 'smoke_recurrent_depth') as recurrent_smoke, \
              patch.object(builder, 'smoke_bonsai_runtime') as native_smoke, \
              patch.object(builder, 'smoke_bonsai_image_runtime') as image_smoke, \
              patch.object(builder, 'smoke_restored_media_runtimes') as media_smoke, \
              patch('tools.build_gguf_media_runtime.build_gguf_media_runtime', side_effect=embed_gguf) as build_media, \
+             patch('tools.bundled_recurrent_depth.embed_recurrent_depth', side_effect=embed_depth) as embed_pro, \
              patch.object(builder, 'split_large', side_effect=split), \
              patch.object(bundled_native, 'embed_native_runtime', side_effect=embed_native) as embed:
             result = builder.package(target, output, prepare_only=prepare_only)
             native_smoke.assert_called_once()
+            recurrent_smoke.assert_called_once()
             self.assertEqual(image_smoke.call_count, 1 if target.startswith('macOS') else 0)
             media_smoke.assert_called_once()
             self.assertEqual(media_smoke.call_args.kwargs['apple_silicon'], target.startswith('macOS'))
             build_media.assert_called_once()
             embed.assert_called_once()
+            embed_pro.assert_called_once()
         return output, result, smoke_kinds
 
     def test_each_platform_archives_its_own_portable_and_setup_identity(self):
@@ -198,6 +213,12 @@ class UpdatePackagingTests(unittest.TestCase):
                         media = next(name for name in archive.namelist()
                                      if name.endswith('/runtime/gguf-media/sd-cli'))
                         self.assertEqual(archive.read(media), b'fixture verified media runtime')
+                        workers = [name for name in archive.namelist()
+                                   if '/runtime/native/recurrent-depth/' in name]
+                        self.assertEqual(len(workers), 4)
+                        self.assertEqual({archive.read(name) for name in workers},
+                                         {b'fixture verified recurrent ' + kind.encode()
+                                          for kind in ('gguf', 'prism', 'bitnet', 'strata')})
                         if not target.startswith('Windows'):
                             native = next(name for name in archive.namelist()
                                           if name.endswith('/runtime/native/llama-server'))
@@ -215,6 +236,7 @@ class UpdatePackagingTests(unittest.TestCase):
                                  'passed' if target.startswith('macOS') else 'not_applicable')
                 self.assertEqual(receipt['bundled_native_verified'],
                                  'not_applicable' if target.startswith('Windows') else 'passed')
+                self.assertEqual(receipt['recurrent_depth_workers_verified'], 'passed')
                 self.assertEqual({path.name for path in output.iterdir()}, {
                     f'SmartAI-{target}-portable.zip', f'SmartAI-{target}-Setup.zip',
                     f'SmartAI-{target}.receipt.json'})

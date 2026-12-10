@@ -6,6 +6,7 @@ context ceiling, sampling and request-local speedup controls.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import replace
 from types import SimpleNamespace
 import math
@@ -25,6 +26,7 @@ def run_pro(adapter, backend, request, prompt, prompt_count, maximum, context,
     from core.inference_fork import inference_cycle, inference_fork
     from core.local_api import APIError, _OutputParser, _json
     from core.local_api_engine import FormattedPrompt
+    from core.recurrent_depth import recurrent_depth_scope
     from core.temperature_policy import pro_ladder
 
     if not valid_count(context) or not valid_count(prompt_count):
@@ -166,7 +168,8 @@ def run_pro(adapter, backend, request, prompt, prompt_count, maximum, context,
     guard = SimpleNamespace(awake_consolidator=getattr(engine, "awake_consolidator", None),
                             controller_backend=backend, active_backend="controller")
     try:
-        with inference_cycle(guard, cancel), inference_fork(engine), observe_generations(total.update):
+        with (inference_cycle(guard, cancel), observe_generations(total.update),
+              ExitStack() as recurrence):
             _check(cancel)
             if config["routing"] == "auto":
                 if getattr(backend, "runtime", None) in {"prism_speculative", "tensorfold_mlx"}:
@@ -176,12 +179,23 @@ def run_pro(adapter, backend, request, prompt, prompt_count, maximum, context,
                     router = getattr(engine, "router", None)
                     if not callable(measure) or not callable(getattr(router, "route", None)):
                         raise APIError(400, "This runtime has no entropy router. Choose fixed Pro routing.", code="unsupported_option")
-                    entropy = float(measure(prompt))
+                    with inference_fork(engine):
+                        entropy = float(measure(prompt))
                     if not math.isfinite(entropy):
                         raise APIError(500, "The model returned invalid routing entropy.", "server_error")
                     mode, count = router.route(entropy, has_test_cases=False)
             if type(count) is not int or not 1 <= count <= 64:
                 raise APIError(400, "Pro router returned an invalid branch count.")
+            depth_report = {}
+            depth_backend = recurrence.enter_context(recurrent_depth_scope(
+                engine, count, cancelled=cancel.is_set, report=depth_report))
+            if depth_backend is not None:
+                backend = depth_backend
+                prepare = getattr(backend, "prepare_request", None)
+            # Bind the cache fork to the recurrent decoder. A native scope
+            # closes and later reloads the ordinary model; retaining its old
+            # reset/cache methods across that replacement would use freed state.
+            recurrence.enter_context(inference_fork(engine))
             # Preserve the established extra fixed branch for N>1. A caller
             # who explicitly sets temperature controls each original rollout.
             temps = pro_ladder(count) if count > 1 else [options["temperature"]]
@@ -231,7 +245,8 @@ def run_pro(adapter, backend, request, prompt, prompt_count, maximum, context,
                       "passes_completed": report.get("passes_completed"),
                       "invocations": stats["invocations"], "generated_tokens": stats["tokens"],
                       "selected_completion_tokens": selected["tokens"],
-                      "selected_temperature": selected["temperature"], "original_temperatures": temps}
+                      "selected_temperature": selected["temperature"], "original_temperatures": temps,
+                      "recurrent_depth": depth_report}
             text = answer + (selected["stop_sequence"] or "")
             return {"text": text, "answer": answer, "completion_tokens": selected["tokens"],
                     "finish_reason": selected["finish_reason"], "tool_call": selected["tool_call"],
