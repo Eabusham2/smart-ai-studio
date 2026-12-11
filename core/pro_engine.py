@@ -978,6 +978,41 @@ class ProReasoningEngine:
             result["score"] = max(0.0, min(100.0, float(score)))
         return result
 
+    def _review_recurrently(self, backend, path, kind, prompt, passes):
+        from types import SimpleNamespace
+        from core.inference_fork import inference_cycle
+        from core.media_depth_policy import (
+            current_media_cancellation, record_media_execution, validated_media_report,
+        )
+        cancelled = current_media_cancellation()
+        event = SimpleNamespace(is_set=cancelled) if cancelled is not None else None
+        runtime = str(getattr(backend, "runtime", "") or "").lower()
+        native = backend is not None and (backend is getattr(self, "gguf_backend", None)
+                  or backend is getattr(self, "bitnet_backend", None)
+                  or runtime in {"gguf", "prism_gguf", "prism_speculative", "bitnet", "strata"})
+        with inference_cycle(self, cancel_event=event):
+            if native:
+                from core.recurrent_depth import recurrent_depth_scope
+                from core.recurrent_depth_native import native_media_review_request
+                evidence = {}
+                with (native_media_review_request(),
+                      recurrent_depth_scope(self, passes, cancelled=cancelled, report=evidence) as target):
+                    hook = getattr(target, "review_media_input", None)
+                    if not callable(hook):
+                        return {"perception_available": False,
+                                "reason": "The selected native recurrent runtime has no media inspection entry point."}
+                    result = hook(path=path, kind=kind, prompt=prompt)
+                if not isinstance(result, dict) or not result.get("perception_available"):
+                    raise RuntimeError("The selected native model did not confirm direct media perception")
+                result = {**result, "recurrent_depth": evidence}
+            else:
+                from core.recurrent_depth_review import review_python_media
+                result = review_python_media(self, backend, path, kind, prompt, passes, cancelled=cancelled)
+        evidence = validated_media_report(result.get("recurrent_depth"), passes)
+        result["recurrent_depth"] = evidence
+        record_media_execution(evidence, kind=kind + "-review")
+        return result
+
     def review_media_input(self, path: str, kind: str, prompt: str = "") -> Dict[str, Any]:
         """Delegate perception to the loaded controller itself, never a proxy grader."""
         kind = str(kind or "").lower()
@@ -996,6 +1031,11 @@ class ProReasoningEngine:
             backend = self.mlx_backend
         elif self.active_backend in ("torch", "cuda"):
             backend = self.model
+
+        from core.media_depth_policy import current_media_passes
+        passes = current_media_passes()
+        if passes > 1:
+            return self._review_recurrently(backend, path, kind, prompt, passes)
 
         hook = getattr(backend, "review_media_input", None) if backend is not None else None
         if callable(hook):

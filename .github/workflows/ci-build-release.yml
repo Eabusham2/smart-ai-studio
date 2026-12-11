@@ -120,6 +120,8 @@ jobs:
             }
             const depthNames = ['Linux-x86_64', 'Windows-x86_64', 'macOS-arm64'].flatMap(target =>
               ['gguf', 'prism', 'bitnet', 'strata'].map(kind => `SmartAI-depth-${target}-${kind}`));
+            depthNames.push(...['Linux-x86_64', 'Windows-x86_64', 'macOS-arm64'].map(target =>
+              `SmartAI-recurrent-media-${target}`));
             if (!depthNames.every(name => artifacts.artifacts.some(artifact =>
                 artifact.name === name && !artifact.expired && artifact.size_in_bytes > 0))) {
               core.notice('Tested Pro worker artifacts are unavailable; full CI will run.');
@@ -621,6 +623,53 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  recurrent-media-build:
+    name: Compile Pro Media Worker (${{ matrix.target }}, no models)
+    needs: preflight
+    if: needs.preflight.outputs.reuse_green != 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: Linux-x86_64
+            backend: cpu
+          - os: windows-latest
+            target: Windows-x86_64
+            backend: cpu
+          - os: macos-latest
+            target: macOS-arm64
+            backend: metal
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Install build tools
+        shell: bash
+        run: python -m pip install 'cmake>=3.28,<4' ninja
+      - name: Compile pinned denoiser graph without model weights
+        shell: bash
+        env:
+          CMAKE_GENERATOR: Ninja
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+          RUN_REAL_WEIGHTS_EVAL: "0"
+        run: |
+          python -m tools.native_depth.build_media_worker \
+            --destination recurrent-media-release --backend '${{ matrix.backend }}' --jobs 2
+      - name: Preserve validated media worker and dependencies
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartAI-recurrent-media-${{ matrix.target }}
+          path: recurrent-media-release/
+          if-no-files-found: error
+          retention-days: 30
+
   reuse-native:
     name: Reuse Native Verifier (${{ matrix.backend }}, verified artifact)
     needs: preflight
@@ -694,12 +743,13 @@ jobs:
 
   package:
     name: Portable and Setup (${{ matrix.target }}, no models)
-    needs: [preflight, native-build, reuse-native, recurrent-build]
+    needs: [preflight, native-build, reuse-native, recurrent-build, recurrent-media-build]
     if: >-
       always() && needs.preflight.result == 'success' &&
       (needs.preflight.outputs.reuse_green == 'true' ||
        needs.native-build.result == 'success' || needs.reuse-native.result == 'success') &&
       (needs.preflight.outputs.reuse_green == 'true' || needs.recurrent-build.result == 'success') &&
+      (needs.preflight.outputs.reuse_green == 'true' || needs.recurrent-media-build.result == 'success') &&
       (github.event_name == 'push' ||
        (github.event_name == 'workflow_dispatch' &&
         (inputs.verify_packages ||
@@ -741,6 +791,13 @@ jobs:
           merge-multiple: true
           run-id: ${{ needs.preflight.outputs.verified_run_id || github.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch verified Pro media worker for this platform
+        uses: actions/download-artifact@v4
+        with:
+          name: SmartAI-recurrent-media-${{ matrix.target }}
+          path: recurrent-media-downloads
+          run-id: ${{ needs.preflight.outputs.verified_run_id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Verify the no-admin installer on macOS
         if: runner.os == 'macOS'
         shell: bash
@@ -756,6 +813,7 @@ jobs:
           SMARTAI_MODEL_BUNDLE_RELEASE: "1"
           SMARTAI_NATIVE_RUNTIME_DIR: ${{ github.workspace }}/native-runtime-downloads
           SMARTAI_RECURRENT_RUNTIME_DIR: ${{ github.workspace }}/recurrent-runtime-downloads
+          SMARTAI_RECURRENT_MEDIA_DIR: ${{ github.workspace }}/recurrent-media-downloads
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
           RUN_REAL_WEIGHTS_EVAL: "0"
@@ -817,7 +875,7 @@ jobs:
 
   build-and-release:
     name: Build & Auto-Publish Release Packages
-    needs: [preflight, test, mlx-learning, native-build, reuse-native, recurrent-build, package]
+    needs: [preflight, test, mlx-learning, native-build, reuse-native, recurrent-build, recurrent-media-build, package]
     if: >-
       always() &&
       (github.event_name == 'push' ||
@@ -929,13 +987,15 @@ jobs:
           import os
           base = 'https://github.com/' + os.environ['GITHUB_REPOSITORY'] + '/releases/download/' + os.environ['RELEASE_TAG'] + '/'
           linux = 'Download-SmartAI-Linux.sh' if Path('dist/Download-SmartAI-Linux.sh').is_file() else 'SmartAI-Linux-x86_64-portable.zip'
-          notes = f'''## Smart AI Studio — Pro recurrent depth
+          notes = f'''## Smart AI Studio — Pro media and expanded recurrent depth
 
           **Pro Branch now supports shared-weight recurrent depth.** The routed branch count also sets the number of internal hidden-state passes for every original candidate, revision, synthesis and model comparison. Existing Best Work text revision passes remain independent. Pro off retains the ordinary generation path, interface and settings; one routed branch retains the original neural graph.
 
-          Supported paths include Transformers/Torch, MLX language decoders (including compatible Bonsai 2.5 layouts), GGUF, Prism, BitNet I2_S, TensorFold's same-checkpoint MLX handoff and Strata's native Qwen4Exp fork. Repeated passes share physical weights and keep separate working caches. Unsupported architectures or inaccessible model internals are explicitly reported and retain text-based Best Work.
+          **This release extends recurrence to local media and more model architectures.** A selected Pro tool carries its routed B into compatible image/video/audio denoisers and perceptual reviews. The selected scheduler, diffusion step count, CFG, seed, adapters, dimensions, duration and output codecs remain unchanged. Each internal network window uses shared weights, and execution receipts must confirm B before the generated artifact is published. Direct single-output media still has one branch and one pass.
 
-          Portable and Setup packages contain all four verified native worker families. Linux and Windows workers use CPU; Apple Silicon workers require macOS 15 or later and use Metal except CPU BitNet. Model-free package checks verify the relocated workers and app launches. This is experimental inference-time refinement: full publisher checkpoints and answer quality have not been benchmarked, and additional passes do not guarantee better answers. [Implementation and compatibility guide](https://github.com/{os.environ['GITHUB_REPOSITORY']}/blob/{os.environ['GITHUB_SHA']}/docs/pro-recurrent-depth.md).
+          Language support includes Transformers/Torch, MLX (including compatible Bonsai 2.5 layouts), GGUF, Prism, BitNet I2_S and verified TL1/TL2 packing, TensorFold's same-checkpoint MLX handoff and Strata's native Qwen4Exp fork. Expanded adapters handle verified shared KV, static/sliding/hybrid caches, beam reordering and compatible vision encoders. Media adapters cover the repository's supported FLUX.2/Bonsai, SDXL, Qwen Image/Edit/2.1, Z-Image, Wan, CogVideoX, MLX LTX/MiniMax and Stable Audio/MOSS routes, plus verified audio predictors. Unsupported imported layouts receive an explicit capability result; a failed recurrent pass is never silently replayed as successful work.
+
+          Portable and Setup packages contain four verified native language workers plus an independent recurrent-media worker. Ordinary runtimes and the UI remain in place. Linux and Windows Pro workers use CPU; Apple Silicon uses Metal except CPU BitNet. Language worker binaries target macOS 15+, but the **complete current Apple Silicon app packages require macOS 26+** because of their existing bundled Python wheels. Model-free package checks verify relocated workers and app launches; no pretrained generation runs on GitHub. Local numerical fixtures exercise actual model blocks and restoration, but full publisher checkpoints and output quality have not been benchmarked. Additional passes do not guarantee better answers. [Implementation and compatibility guide](https://github.com/{os.environ['GITHUB_REPOSITORY']}/blob/{os.environ['GITHUB_SHA']}/docs/pro-recurrent-depth.md).
 
           ### Included preset and packaging updates
 

@@ -157,6 +157,13 @@ class UpdatePackagingTests(unittest.TestCase):
                 (worker / filename).write_bytes(b'fixture verified recurrent ' + kind.encode())
             return destination
 
+        def embed_media_depth(code, native_target):
+            self.assertEqual(native_target, target)
+            destination = code / 'runtime/native/recurrent-media'
+            destination.mkdir(parents=True)
+            (destination / 'sd-cli').write_bytes(b'fixture verified recurrent media')
+            return destination
+
         original_split = builder.split_large
         def split(path):
             return original_split(path, limit=256 if split_portable and path.name.endswith('-portable.zip')
@@ -180,6 +187,7 @@ class UpdatePackagingTests(unittest.TestCase):
              patch.object(builder, 'smoke_restored_media_runtimes') as media_smoke, \
              patch('tools.build_gguf_media_runtime.build_gguf_media_runtime', side_effect=embed_gguf) as build_media, \
              patch('tools.bundled_recurrent_depth.embed_recurrent_depth', side_effect=embed_depth) as embed_pro, \
+             patch('tools.bundled_recurrent_media.embed_recurrent_media', side_effect=embed_media_depth) as embed_media_pro, \
              patch.object(builder, 'split_large', side_effect=split), \
              patch.object(bundled_native, 'embed_native_runtime', side_effect=embed_native) as embed:
             result = builder.package(target, output, prepare_only=prepare_only)
@@ -191,6 +199,7 @@ class UpdatePackagingTests(unittest.TestCase):
             build_media.assert_called_once()
             embed.assert_called_once()
             embed_pro.assert_called_once()
+            embed_media_pro.assert_called_once()
         return output, result, smoke_kinds
 
     def test_each_platform_archives_its_own_portable_and_setup_identity(self):
@@ -213,6 +222,9 @@ class UpdatePackagingTests(unittest.TestCase):
                         media = next(name for name in archive.namelist()
                                      if name.endswith('/runtime/gguf-media/sd-cli'))
                         self.assertEqual(archive.read(media), b'fixture verified media runtime')
+                        recurrent_media = next(name for name in archive.namelist()
+                                               if name.endswith('/runtime/native/recurrent-media/sd-cli'))
+                        self.assertEqual(archive.read(recurrent_media), b'fixture verified recurrent media')
                         workers = [name for name in archive.namelist()
                                    if '/runtime/native/recurrent-depth/' in name]
                         self.assertEqual(len(workers), 4)
@@ -237,6 +249,7 @@ class UpdatePackagingTests(unittest.TestCase):
                 self.assertEqual(receipt['bundled_native_verified'],
                                  'not_applicable' if target.startswith('Windows') else 'passed')
                 self.assertEqual(receipt['recurrent_depth_workers_verified'], 'passed')
+                self.assertEqual(receipt['recurrent_media_worker_verified'], 'passed')
                 self.assertEqual({path.name for path in output.iterdir()}, {
                     f'SmartAI-{target}-portable.zip', f'SmartAI-{target}-Setup.zip',
                     f'SmartAI-{target}.receipt.json'})

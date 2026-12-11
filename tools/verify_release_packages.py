@@ -43,6 +43,8 @@ def verify(root, commit, *, include_installer=False):
             raise RuntimeError('Bundled native runtime was not verified: ' + target)
         if record.get('recurrent_depth_workers_verified') != 'passed':
             raise RuntimeError('Bundled Pro recurrent worker set was not verified: ' + target)
+        if record.get('recurrent_media_worker_verified') != 'passed':
+            raise RuntimeError('Bundled Pro recurrent media worker was not verified: ' + target)
         if target.startswith('macOS') and record.get('macos_archive_signature') != 'passed':
             raise RuntimeError('Extracted Mac app signature was not verified after launch: ' + target)
         files = record.get('files')

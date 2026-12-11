@@ -130,5 +130,5 @@ def test_native_runtime_is_included_before_app_packaging():
     assert package.index("Fetch matching verified native runtime for the app") < package.index("Build bundled runtime and test relocated first launch")
     publisher = source.split("  build-and-release:", 1)[1]
     assert "python build_app.py" not in publisher
-    assert "needs: [preflight, test, mlx-learning, native-build, reuse-native, recurrent-build, package]" in source
+    assert "needs: [preflight, test, mlx-learning, native-build, reuse-native, recurrent-build, recurrent-media-build, package]" in source
     assert "needs.native-build.result == 'success'" in source

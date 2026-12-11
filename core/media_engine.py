@@ -1,12 +1,13 @@
 """Real lazy image/video generation backend for Smart AI Studio.
 
-Selected media presets never enter the text Pro engine. This backend loads a
-Diffusers-compatible pipeline only for the active generation request, writes a real
-artifact, then releases it so 16 GB systems do not keep multiple media models resident.
+Selected media presets keep their own generation pipelines. A selected Pro
+tool may carry its routed depth budget into those pipelines. Models load only
+for the active request and release afterward so media weights do not accumulate.
 """
 from __future__ import annotations
 
 import gc
+from contextlib import ExitStack
 import importlib.util
 import inspect
 import json
@@ -279,6 +280,21 @@ class MediaGenerationEngine:
             kwargs["callback_on_step_end"] = callback
         return pipe(**kwargs)
 
+    def _call_recurrent_pipeline(self, pipe, kwargs, callback, passes, cancel_event):
+        from core.recurrent_depth import UnsupportedRecurrenceError
+        from core.recurrent_depth_media import media_depth_scope
+        from core.media_depth_policy import unsupported_media_report, validated_media_report
+        with ExitStack() as stack:
+            try:
+                receipt = stack.enter_context(media_depth_scope(
+                    pipe, passes, cancelled=cancel_event.is_set if cancel_event is not None else None))
+            except UnsupportedRecurrenceError as error:
+                # Capability refusal precedes inference. A failure in an
+                # installed recurrent graph never retries ordinary generation.
+                receipt = unsupported_media_report(error, passes)
+            result = self._call_pipeline(pipe, kwargs, callback)
+        return result, validated_media_report(receipt, passes)
+
     @staticmethod
     def _preview(path, kind, callback):
         if callback is None:
@@ -299,14 +315,19 @@ class MediaGenerationEngine:
             pass
 
     def _finish_output(self, temporary, output_path, kind, repo_id, backend,
-                       progress_callback, preview_callback, cancel_event):
+                       progress_callback, preview_callback, cancel_event, *, recurrent_depth=None):
         details = validate_media_file(temporary, kind)
         self._check_cancelled(cancel_event)
         os.replace(temporary, output_path)
         self._preview(output_path, kind, preview_callback)
         if progress_callback:
             progress_callback(1.0, f"{kind.title()} complete")
-        return {"status": "success", "path": output_path, "repo_id": repo_id, "backend": backend, **details}
+        result = {"status": "success", "path": output_path, "repo_id": repo_id, "backend": backend, **details}
+        if recurrent_depth is not None:
+            from core.media_depth_policy import record_media_execution
+            result["recurrent_depth"] = recurrent_depth
+            record_media_execution(recurrent_depth, kind=kind)
+        return result
 
     def _generator(self, model_info):
         import torch
@@ -322,6 +343,7 @@ class MediaGenerationEngine:
         preview_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         cancel_event=None,
         image_path: Optional[str] = None,
+        recurrent_passes: Optional[int] = None,
     ) -> Dict[str, Any]:
         repo_id = str(model_info.get("repo_id") or "").strip()
         if not repo_id:
@@ -332,8 +354,12 @@ class MediaGenerationEngine:
 
         output_path = os.path.abspath(output_path or f"image_{uuid.uuid4().hex}.png")
         temporary = str(Path(output_path).with_name(f".smartai-{uuid.uuid4().hex}{Path(output_path).suffix}"))
+        depth_receipt_path = None
 
         try:
+            from core.media_depth_policy import resolve_media_passes, validated_media_report
+            depth_passes = resolve_media_passes(recurrent_passes)
+            depth_options = {"recurrent_passes": depth_passes} if depth_passes > 1 else {}
             model_info = self._model_info(model_info)
             if Path(output_path).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
                 raise ValueError("Generated images must be saved as PNG, JPEG, or WebP.")
@@ -358,19 +384,22 @@ class MediaGenerationEngine:
                     width=int(model_info.get("width", 1024)), height=int(model_info.get("height", 1024)),
                     seed=int(model_info.get("seed", 42)), reference_images=[image_path] if image_path else None,
                     progress_callback=progress_callback, preview_callback=preview_callback, cancel_event=cancel_event,
+                    **depth_options,
                 )
                 if result.get("status") != "success":
                     return result
+                depth = validated_media_report(result.get("recurrent_depth"), depth_passes) if depth_options else None
                 return self._finish_output(temporary, output_path, "image", repo_id, "gguf",
-                                           progress_callback, preview_callback, cancel_event)
+                                           progress_callback, preview_callback, cancel_event, recurrent_depth=depth)
             if backend_hint == "bonsai_mlx":
                 from core.bonsai_image_runtime import generate_bonsai_image
                 result = generate_bonsai_image(model_info, prompt, temporary, steps=steps,
-                                              progress_callback=progress_callback, cancel_event=cancel_event)
+                                              progress_callback=progress_callback, cancel_event=cancel_event, **depth_options)
                 if result.get("status") != "success":
                     return result
+                depth = validated_media_report(result.get("recurrent_depth"), depth_passes) if depth_options else None
                 return self._finish_output(temporary, output_path, "image", repo_id, "bonsai_mlx",
-                                           progress_callback, preview_callback, cancel_event)
+                                           progress_callback, preview_callback, cancel_event, recurrent_depth=depth)
             if backend_hint == "mflux":
                 if importlib.util.find_spec("mflux") is None:
                     return {
@@ -413,6 +442,10 @@ class MediaGenerationEngine:
                     cmd.extend(["--lora-paths", lora_files[-1], "--lora-scales", "1.0"])
                 if progress_callback:
                     progress_callback(0.12, "Rendering image")
+                if depth_options:
+                    from core.recurrent_depth_media import media_depth_command
+                    depth_receipt_path = temporary + ".depth.json"
+                    cmd = media_depth_command(cmd, depth_passes, depth_receipt_path)
                 from core.hf_transfer import hf_subprocess_command
                 process = subprocess.Popen(hf_subprocess_command(cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 with self._process_lock:
@@ -444,8 +477,12 @@ class MediaGenerationEngine:
                         "error": (stderr or stdout or "mflux generation failed").strip(),
                         "repo_id": repo_id,
                     }
+                depth = None
+                if depth_options:
+                    from core.recurrent_depth_media import read_media_depth_receipt
+                    depth = validated_media_report(read_media_depth_receipt(depth_receipt_path, depth_passes), depth_passes)
                 return self._finish_output(temporary, output_path, "image", repo_id, "mflux",
-                                           progress_callback, preview_callback, cancel_event)
+                                           progress_callback, preview_callback, cancel_event, recurrent_depth=depth)
 
             if backend_hint != "diffusers":
                 raise ValueError(f"Unsupported image runtime: {backend_hint}.")
@@ -468,16 +505,22 @@ class MediaGenerationEngine:
             for key in ("guidance_scale", "width", "height"):
                 if model_info.get(key) is not None:
                     call_kwargs[key] = model_info[key]
-            result = self._call_pipeline(pipe, call_kwargs, _step_callback)
+            depth = None
+            if depth_options:
+                result, depth = self._call_recurrent_pipeline(pipe, call_kwargs, _step_callback, depth_passes, cancel_event)
+            else:
+                result = self._call_pipeline(pipe, call_kwargs, _step_callback)
             images = getattr(result, "images", None)
             if images is None or len(images) == 0:
                 return {"status": "error", "error": "Image pipeline returned no image."}
             images[0].save(temporary)
             return self._finish_output(temporary, output_path, "image", repo_id, "diffusers",
-                                       progress_callback, preview_callback, cancel_event)
+                                       progress_callback, preview_callback, cancel_event, recurrent_depth=depth)
         except Exception as exc:
             return {"status": "error", "error": str(exc), "repo_id": repo_id}
         finally:
+            if depth_receipt_path is not None:
+                Path(depth_receipt_path).unlink(missing_ok=True)
             Path(temporary).unlink(missing_ok=True)
             self.unload_model()
 
@@ -490,6 +533,7 @@ class MediaGenerationEngine:
         progress_callback: Optional[Callable[[float, str], None]] = None,
         preview_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         cancel_event=None,
+        recurrent_passes: Optional[int] = None,
     ) -> Dict[str, Any]:
         repo_id = str(model_info.get("repo_id") or "").strip()
         if not repo_id:
@@ -502,6 +546,9 @@ class MediaGenerationEngine:
         temporary = str(Path(output_path).with_name(f".smartai-{uuid.uuid4().hex}.mp4"))
 
         try:
+            from core.media_depth_policy import resolve_media_passes, validated_media_report
+            depth_passes = resolve_media_passes(recurrent_passes)
+            depth_options = {"recurrent_passes": depth_passes} if depth_passes > 1 else {}
             model_info = self._model_info(model_info)
             if Path(output_path).suffix.lower() != ".mp4":
                 raise ValueError("Generated videos must be saved as MP4.")
@@ -525,11 +572,13 @@ class MediaGenerationEngine:
                 result = generate_native_video(
                     model_info, prompt, temporary, frames=int(frames),
                     progress_callback=progress_callback, preview_callback=preview_callback, cancel_event=cancel_event,
+                    **depth_options,
                 )
                 if result.get("status") != "success":
                     return result
+                depth = validated_media_report(result.get("recurrent_depth"), depth_passes) if depth_options else None
                 return self._finish_output(temporary, output_path, "video", repo_id, backend,
-                                           progress_callback, preview_callback, cancel_event)
+                                           progress_callback, preview_callback, cancel_event, recurrent_depth=depth)
             if backend != "diffusers":
                 raise ValueError(f"Unsupported video runtime: {backend}.")
             from diffusers.utils import export_to_video
@@ -553,7 +602,11 @@ class MediaGenerationEngine:
             for key in ("guidance_scale", "width", "height"):
                 if model_info.get(key) is not None:
                     call_kwargs[key] = model_info[key]
-            result = self._call_pipeline(pipe, call_kwargs, _step_callback)
+            depth = None
+            if depth_options:
+                result, depth = self._call_recurrent_pipeline(pipe, call_kwargs, _step_callback, depth_passes, cancel_event)
+            else:
+                result = self._call_pipeline(pipe, call_kwargs, _step_callback)
             frame_sets = getattr(result, "frames", None)
             if frame_sets is None or len(frame_sets) == 0:
                 return {"status": "error", "error": "Video pipeline returned no frames."}
@@ -568,7 +621,7 @@ class MediaGenerationEngine:
                 progress_callback(0.95, "Encoding video")
             export_to_video(frames_out, temporary, fps=int(model_info.get("fps", 16)))
             return self._finish_output(temporary, output_path, "video", repo_id, "diffusers",
-                                       progress_callback, preview_callback, cancel_event)
+                                       progress_callback, preview_callback, cancel_event, recurrent_depth=depth)
         except Exception as exc:
             return {"status": "error", "error": str(exc), "repo_id": repo_id}
         finally:

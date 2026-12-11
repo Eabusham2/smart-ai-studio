@@ -1,20 +1,26 @@
 """Local audio-generation runtime for Smart AI Studio.
 
-Audio is deliberately separate from Pro/text reasoning. It lazily loads music/SFX
-models, supports Apple-Silicon MLX backends when available, and never reports a
-generation as successful unless an actual audio file was written.
+Audio keeps its own music/SFX generation route. Selected Pro tools may scope
+recurrent model blocks without changing its sampling schedule. Apple-Silicon
+MLX backends remain available, and success requires an actual audio file.
 """
 from __future__ import annotations
 
 import glob
+from contextlib import ExitStack
+from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
 import platform
+import tempfile
 import time
 from typing import Any, Callable, Dict, Optional
 
 from core.hf_transfer import format_download_error, run_hf_operation, snapshot_download
+
+
+_AUDIO_DEPTH_ACTIVE = ContextVar("smartai_audio_depth_active", default=False)
 
 
 class AudioGenerationEngine:
@@ -353,6 +359,55 @@ class AudioGenerationEngine:
         except Exception as exc:
             raise RuntimeError(f"Could not save generated waveform: {exc}") from exc
 
+    def _generate_recurrently(self, prompt, passes, **options):
+        """Wrap the original audio route; keep its scheduler and waveform code."""
+        from core.media_depth_policy import (
+            record_media_execution, unsupported_media_report, validated_media_report,
+        )
+        from core.recurrent_depth import UnsupportedRecurrenceError
+        cancelled = options.get("cancel_event")
+        cancelled = cancelled.is_set if cancelled is not None else None
+        if (self.backend == "transformers_text_to_audio" or
+                (self.backend == "mlx_audio" and
+                 self.model_info.get("audio_variant") not in {"small-music", "small-sfx"})):
+            from core.recurrent_depth_audio import autoregressive_audio_scope
+            context = autoregressive_audio_scope(self, passes, cancelled=cancelled)
+        else:
+            from core.recurrent_depth_media import media_depth_scope
+            model = self.model[0] if self.backend == "stable_audio_tools" else self.model
+            context = media_depth_scope(model, passes, cancelled=cancelled)
+        destination = Path(options["output_path"]).absolute()
+        # Publish Pro audio only after the model's execution evidence passes.
+        # A failed/unused hook cannot replace an existing successful waveform.
+        with tempfile.TemporaryDirectory(prefix=".smartai-audio-depth-", dir=destination.parent) as directory:
+            staged = Path(directory) / destination.name
+            with ExitStack() as stack:
+                try:
+                    receipt = stack.enter_context(context)
+                except UnsupportedRecurrenceError as error:
+                    receipt = unsupported_media_report(error, passes)
+                token = _AUDIO_DEPTH_ACTIVE.set(True)
+                try:
+                    result = self.generate(prompt, recurrent_passes=1, **{**options, "output_path": str(staged)})
+                    if result.get("status") != "success":
+                        if result.get("status") == "cancelled":
+                            raise InterruptedError(str(result.get("error") or "Audio generation cancelled."))
+                        raise RuntimeError(str(result.get("error") or "Recurrent audio generation failed."))
+                finally:
+                    _AUDIO_DEPTH_ACTIVE.reset(token)
+            result["recurrent_depth"] = validated_media_report(receipt, passes)
+            actual = Path(result.get("path") or staged).absolute()
+            if (actual.parent.resolve() != Path(directory).resolve() or actual.is_symlink()
+                    or not actual.is_file() or actual.stat().st_size == 0):
+                raise RuntimeError("Recurrent audio did not write a valid waveform in its output directory")
+            if cancelled and cancelled():
+                raise InterruptedError("Audio generation cancelled.")
+            final = destination.parent / actual.name
+            os.replace(actual, final)
+            result["path"] = str(final)
+            record_media_execution(result["recurrent_depth"], kind="audio")
+        return result
+
     def generate(
         self,
         prompt: str,
@@ -363,6 +418,7 @@ class AudioGenerationEngine:
         progress_callback: Optional[Callable[[float, str], None]] = None,
         preview_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         cancel_event=None,
+        recurrent_passes: Optional[int] = None,
     ) -> Dict[str, Any]:
         if cancel_event is not None and cancel_event.is_set():
             return {"status": "cancelled", "error": "Audio generation cancelled."}
@@ -386,13 +442,25 @@ class AudioGenerationEngine:
             cfg_scale = 1.0 if stable_audio_small else 5.0
 
         try:
+            from core.media_depth_policy import resolve_media_passes, validated_media_report, record_media_execution
+            depth_passes = resolve_media_passes(recurrent_passes)
+            depth_options = {"recurrent_passes": depth_passes} if depth_passes > 1 else {}
+            if depth_options and self.backend not in {"stable_audio_3_isolated", "mlx_audio_isolated"}:
+                return self._generate_recurrently(
+                    prompt, depth_passes, output_path=output_path, duration_seconds=duration_seconds,
+                    steps=steps, cfg_scale=cfg_scale, progress_callback=progress_callback,
+                    preview_callback=preview_callback, cancel_event=cancel_event)
             if progress_callback:
                 progress_callback(0.05, "Preparing audio generation")
             if self.backend in {"stable_audio_3_isolated", "mlx_audio_isolated"}:
                 from core.stable_audio_runtime import generate_stable_audio
-                return generate_stable_audio(self.model, prompt, output_path, duration=duration_seconds,
+                result = generate_stable_audio(self.model, prompt, output_path, duration=duration_seconds,
                                              steps=steps, cfg_scale=cfg_scale, progress_callback=progress_callback,
-                                             preview_callback=preview_callback, cancel_event=cancel_event)
+                                             preview_callback=preview_callback, cancel_event=cancel_event, **depth_options)
+                if depth_options and result.get("status") == "success":
+                    result["recurrent_depth"] = validated_media_report(result.get("recurrent_depth"), depth_passes)
+                    record_media_execution(result["recurrent_depth"], kind="audio")
+                return result
             if self.backend == "mlx_audio":
                 if self.model_info.get("audio_variant") in ("small-music", "small-sfx"):
                     import numpy as np
@@ -419,10 +487,19 @@ class AudioGenerationEngine:
                 before = set(glob.glob(prefix + "*"))
                 if progress_callback:
                     progress_callback(0.18, "Synthesizing waveform")
-                try:
-                    result = generate_audio(model=self.model, text=prompt, file_prefix=prefix)
-                except TypeError:
-                    result = generate_audio(model=self.model, text=prompt, ref_audio=None, file_prefix=prefix)
+                if _AUDIO_DEPTH_ACTIVE.get():
+                    # Do not replay an audio generator after an internal error
+                    # in a recurrent pass. Resolve its API before calling it.
+                    import inspect
+                    parameters = inspect.signature(generate_audio).parameters
+                    ref = parameters.get("ref_audio")
+                    extra = {"ref_audio": None} if ref is not None and ref.default is inspect.Parameter.empty else {}
+                    result = generate_audio(model=self.model, text=prompt, file_prefix=prefix, **extra)
+                else:
+                    try:
+                        result = generate_audio(model=self.model, text=prompt, file_prefix=prefix)
+                    except TypeError:
+                        result = generate_audio(model=self.model, text=prompt, ref_audio=None, file_prefix=prefix)
 
                 candidates = [p for p in glob.glob(prefix + "*") if p not in before and os.path.isfile(p)]
                 if os.path.isfile(output_path):

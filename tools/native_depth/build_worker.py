@@ -30,6 +30,11 @@ def build_key(kind, device):
     digest = hashlib.sha256()
     for name in ("build_worker.py", "patch_runtime.py", "recurrent-depth.h"):
         digest.update(Path(__file__).with_name(name).read_bytes())
+    if kind in {"gguf", "prism"}:
+        for name in ("patch_vision.py", "vision-depth.h"):
+            digest.update(Path(__file__).with_name(name).read_bytes())
+    if kind == "bitnet":
+        digest.update(Path(__file__).with_name("bitnet-tile.h").read_bytes())
     if kind == "strata":
         digest.update(Path(__file__).with_name("patch_strata.py").read_bytes())
     return f"{kind}-{device}-{digest.hexdigest()[:16]}"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 import math
 import os
 from pathlib import Path
@@ -23,6 +24,18 @@ from tools.native_depth.patch_runtime import ARCHITECTURES
 _CONTRACT = "studio-anchored-depth-v1"
 _BUILD_LOCK = threading.Lock()
 _CODE = Path(__file__).resolve().parents[1]
+_VISION_RECEIPT = ContextVar("native_depth_vision_receipt", default=None)
+
+
+@contextmanager
+def native_media_review_request():
+    """Load the active projector only for the request actually consuming pixels."""
+    with tempfile.TemporaryDirectory(prefix="studio-vision-depth-") as work:
+        token = _VISION_RECEIPT.set(Path(work) / "executed.tsv")
+        try:
+            yield
+        finally:
+            _VISION_RECEIPT.reset(token)
 
 
 def _cancel(cancelled):
@@ -129,6 +142,15 @@ class _DepthTarget(PrismSpeculativeReasoningBackend):
             sampling_defaults=getattr(owner, "sampling_defaults", None),
         )
         self.context_budget_tokens = budget if type(budget) is int else context
+        self.vision_cancelled = None
+        self.vision_receipt = _VISION_RECEIPT.get()
+        self.projector = None
+        if self.vision_receipt is not None:
+            selected = getattr(owner, "mmproj_path", None)
+            if kind not in {"gguf", "prism"} or not selected or not Path(selected).is_file():
+                raise UnsupportedRecurrenceError("The selected native reviewer has no installed vision projector")
+            self.projector = Path(selected).resolve(strict=True)
+        self.bitnet_tile_layout = info.get("bitnet_tile_layout", "")
         self.passes, self.kind, self.physical_limit = passes, kind, int(info["layer_count"])
         self.adapter_path = str(lora_path or "")
         self.source_profile = dict(source_profile or {})
@@ -150,10 +172,18 @@ class _DepthTarget(PrismSpeculativeReasoningBackend):
         _cancel(cancelled)
 
     def _runtime_env(self):
-        return {**super()._runtime_env(), "SMARTAI_TARGET_DEPTH_PASSES": str(self.passes)}
+        env = {**super()._runtime_env(), "SMARTAI_TARGET_DEPTH_PASSES": str(self.passes)}
+        env.pop("SMARTAI_DEPTH_VISION_RECEIPT", None)
+        if self.vision_receipt is not None:
+            env["SMARTAI_DEPTH_VISION_RECEIPT"] = str(self.vision_receipt)
+        if self.kind == "bitnet":
+            env["SMARTAI_BITNET_TILE_LAYOUT"] = self.bitnet_tile_layout
+        return env
 
     def _build_command(self, port):
         command = super()._build_command(port)
+        if self.projector:
+            command += ["--mmproj", str(self.projector)]
         template = self.source_profile.get("chat_template_file")
         if template:
             command += ["--chat-template-file", str(Path(template).resolve(strict=True))]
@@ -198,6 +228,60 @@ class _DepthTarget(PrismSpeculativeReasoningBackend):
         self.receipt = dict(method="anchored-euler", passes=self.passes, window_start=first, window_end=last,
                             physical_depth=physical, logical_depth=logical, runtime_contract=_CONTRACT,
                             native_backend=self.kind, device=self.device, speculative_mode="target-only")
+
+    def supports_media_input(self, kind):
+        return bool(self.projector and self.is_loaded and kind in {"image", "video"})
+
+    def review_media_input(self, path, kind, prompt=""):
+        if not self.supports_media_input(kind) or not self.receipt:
+            raise UnsupportedRecurrenceError("The native recurrent vision target is unavailable")
+        from core.engines.bonsai25_engine import _BonsaiModelProxy
+        from core.engines.gguf_engine import GGUFReasoningBackend
+        from types import SimpleNamespace
+        # Ignore any setup-time encoder warmup. Only actual request graph
+        # completion and a nonempty decoded response can attest this review.
+        self.vision_receipt.unlink(missing_ok=True)
+        proxy = SimpleNamespace(model=_BonsaiModelProxy(self), supports_media_input=self.supports_media_input,
+                                _image_data_url_from_bytes=GGUFReasoningBackend._image_data_url_from_bytes)
+        proxy._video_frame_data_urls = lambda path: GGUFReasoningBackend._video_frame_data_urls(proxy, path)
+        finished = threading.Event()
+        watcher = None
+        if self.vision_cancelled:
+            _cancel(self.vision_cancelled)
+
+            def watch_request():
+                while not finished.wait(0.05):
+                    if self.vision_cancelled():
+                        self.cancel_generation()
+                        return
+
+            watcher = threading.Thread(target=watch_request, name="native-vision-cancellation", daemon=True)
+            watcher.start()
+        try:
+            result = GGUFReasoningBackend.review_media_input(proxy, path, kind, prompt)
+        finally:
+            finished.set()
+            if watcher:
+                watcher.join()
+            _cancel(self.vision_cancelled)
+        if not result.get("perception_available") or not result.get("description"):
+            raise RuntimeError("Native vision target did not return a perception result")
+        if not self.vision_receipt.is_file() or not 0 < self.vision_receipt.stat().st_size < 1024 * 1024:
+            raise RuntimeError("Native projector did not return an execution receipt")
+        rows = self.vision_receipt.read_text(encoding="ascii").splitlines()
+        if not rows or len(set(rows)) != 1:
+            raise RuntimeError("Native vision projector reported inconsistent graph evidence")
+        fields = rows[0].split()
+        if len(fields) != 5 or fields[0] not in {"vit", "llava", "qwen2vl", "qwen3vl"}:
+            raise RuntimeError("Unsupported native projector graph evidence")
+        depth, first, width, passes = map(int, fields[1:])
+        if resolve_depth_window(depth) != (first, first + width) or passes != self.passes:
+            raise RuntimeError("Native vision projector reported an incorrect recurrent window")
+        vision = {"architecture": fields[0], "passes": passes, "actual_passes": passes, "executed": True,
+                  "physical_depth": depth, "window_start": first, "window_end": first + width,
+                  "graph_evaluations": len(rows), "checkpoint": str(self.projector)}
+        record_depth_execution(**self.receipt, executed=True, actual_passes=self.passes, vision=vision)
+        return result
 
     def get_speculative_telemetry(self):
         return {"requested_mode": getattr(self.owner, "mode", "none"), "mode": "none",
@@ -263,6 +347,12 @@ def _memory_check(owner, target, info):
     gpu_start = 0 if target.n_gpu_layers < 0 else max(0, depth + 1 - target.n_gpu_layers)
     extra_gpu = max(0, last - max(first, gpu_start)) * (target.passes - 1) * size
     extra_cpu = (last - first) * (target.passes - 1) * size - extra_gpu
+    if getattr(target, "projector", None):
+        projector_bytes = target.projector.stat().st_size
+        if target.device == "cpu":
+            extra_cpu += projector_bytes
+        else:
+            extra_gpu += projector_bytes
     hw = placement_hardware()
     host = extra_cpu + (extra_gpu if hw["unified_memory"] else 0)
     hw["ram_available_bytes"] -= host
@@ -291,13 +381,15 @@ def prepared_native_depth_scope(backend, model_path, passes, *, runtime_kind="gg
     if runtime_kind == "bitnet":
         supported = {"bitnet", "bitnet-b1.58", "llama"}
         if {38, 42}.intersection(info["quantization_types"]):
-            raise UnsupportedRecurrenceError("BitNet TL kernels require model-specific packing; this worker supports I2_S")
+            from core.recurrent_depth_bitnet import packed_tile_layout
+            info["bitnet_tile_layout"] = packed_tile_layout(backend, info)
     if info["architecture"] not in supported:
         raise UnsupportedRecurrenceError(f"No recurrent {runtime_kind} graph for {info['architecture']}")
     resolve_depth_window(info["layer_count"])
     device = _device(backend, runtime_kind)
     server, device = _server(runtime_kind, device, cancelled)
     target = _DepthTarget(backend, info, server, passes, runtime_kind, device, lora_path, source_profile)
+    target.vision_cancelled = cancelled
     from core.local_api_memory import RequestMemoryLimit
     memory_guard = getattr(cancelled, "__self__", None)
     if not isinstance(memory_guard, RequestMemoryLimit):

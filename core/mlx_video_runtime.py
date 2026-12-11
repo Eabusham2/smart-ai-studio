@@ -702,14 +702,25 @@ def _native_worker(request, directory):
         root = Path(request["roots"][selection["role"]])
         if any(not (root / name).is_file() or (root / name).stat().st_size <= 0 for name in selection["required_files"]):
             raise RuntimeError(f"The selected {selection['role']} component changed before generation.")
-    (_ltx_generate if request["backend"] == "ltx_mlx" else _minimax_generate)(request)
+    generate = _ltx_generate if request["backend"] == "ltx_mlx" else _minimax_generate
+    if request.get("recurrent_passes", 1) != 1:
+        import runpy
+        adapter = runpy.run_path(str(Path(__file__).with_name("recurrent_depth_media.py")))
+        run_media_worker = adapter["run_media_worker"]
+        run_media_worker(request["backend"], request["recurrent_passes"], request["depth_receipt"],
+                         lambda: generate(request))
+        if not Path(request["output_path"]).exists():
+            # A typed preflight refusal is delivered to the owner through its receipt.
+            return
+    else:
+        generate(request)
     _validate_video(request["output_path"], request)
     _event(0.99, "Generated MP4 verified")
 
 
 def generate_mlx_video(model_info, prompt, output_path, *, steps=None, frames=None, fps=None,
                        width=None, height=None, seed=None, progress_callback=None, cancel_event=None,
-                       preview_callback=None):
+                       preview_callback=None, recurrent_passes=1):
     """Generate, decode-check and publish an MP4 without changing cached weights."""
     kind = model_info.get("video_backend", "mlx_video")
     try:
@@ -736,6 +747,9 @@ def generate_mlx_video(model_info, prompt, output_path, *, steps=None, frames=No
             request = _request(info, job / "generated.mp4", steps=steps, frames=frames, fps=fps,
                                width=width, height=height, seed=seed, previews=preview_callback is not None)
             request["prompt"] = str(prompt)
+            if recurrent_passes != 1:
+                from core.recurrent_depth_media import configure_media_worker
+                configure_media_worker(request, recurrent_passes, job)
             request_file = job / "request.json"
             request_file.write_text(json.dumps(request), encoding="utf-8")
             _run_command([str(python), "-I", str(Path(__file__).resolve()), "--worker", str(request_file),
@@ -743,6 +757,9 @@ def generate_mlx_video(model_info, prompt, output_path, *, steps=None, frames=No
                          label="MLX video generation", cancel_event=cancel_event,
                          progress_callback=progress_callback, preview_callback=preview_callback,
                          preview_root=job, timeout=48 * 60 * 60)
+            if recurrent_passes != 1:
+                from core.recurrent_depth_media import read_media_depth_receipt
+                report = read_media_depth_receipt(request["depth_receipt"], recurrent_passes)
             picture = _validate_video(request["output_path"], request)
             _check_cancelled(cancel_event)
             output.parent.mkdir(parents=True, exist_ok=True)
@@ -758,10 +775,15 @@ def generate_mlx_video(model_info, prompt, output_path, *, steps=None, frames=No
                 from PIL import Image
                 preview_callback({"kind": "video", "image": Image.fromarray(picture), "label": "Generated video"})
         return {"status": "success", "path": str(output), "backend": kind,
+                **({"recurrent_depth": report} if recurrent_passes != 1 else {}),
                 "frames": request["frames"], "fps": request["fps"]}
     except MLXVideoCancelled as error:
         return {"status": "cancelled", "error": str(error), "backend": kind}
     except Exception as error:
+        if recurrent_passes != 1:
+            from core.recurrent_depth import UnsupportedRecurrenceError
+            if isinstance(error, UnsupportedRecurrenceError):
+                raise
         if cancel_event is not None and cancel_event.is_set():
             return {"status": "cancelled", "error": "Video generation cancelled.", "backend": kind}
         return {"status": "error", "error": str(error), "backend": kind}

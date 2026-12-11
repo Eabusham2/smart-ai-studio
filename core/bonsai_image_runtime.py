@@ -349,7 +349,7 @@ def _native_worker(request):
     _event(0.96, "Native image generation complete")
 
 
-def generate_bonsai_image(model_info, prompt, output_path, *, steps=4, progress_callback=None, cancel_event=None):
+def generate_bonsai_image(model_info, prompt, output_path, *, steps=4, progress_callback=None, cancel_event=None, recurrent_passes=1):
     """Generate a real PNG for the caller to validate and publish atomically."""
     try:
         _check_cancelled(cancel_event)
@@ -395,6 +395,9 @@ def generate_bonsai_image(model_info, prompt, output_path, *, steps=4, progress_
         jobs = python.parent.parent / "jobs"
         jobs.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="generation-", dir=jobs) as job:
+            if recurrent_passes != 1:
+                from core.recurrent_depth_media import configure_media_worker
+                configure_media_worker(request, recurrent_passes, job)
             request_path = Path(job) / "request.json"
             request_path.write_text(json.dumps(request), encoding="utf-8")
             _run_command(
@@ -402,10 +405,18 @@ def generate_bonsai_image(model_info, prompt, output_path, *, steps=4, progress_
                 env=_child_env(offline=True), label="Bonsai image generation",
                 cancel_event=cancel_event, progress_callback=progress_callback, timeout=6 * 60 * 60,
             )
-        return {"status": "success", "path": str(output_path), "backend": "bonsai_mlx"}
+            if recurrent_passes != 1:
+                from core.recurrent_depth_media import read_media_depth_receipt
+                report = read_media_depth_receipt(request["depth_receipt"], recurrent_passes)
+        return {"status": "success", "path": str(output_path), "backend": "bonsai_mlx",
+                **({"recurrent_depth": report} if recurrent_passes != 1 else {})}
     except BonsaiImageCancelled as error:
         return {"status": "cancelled", "error": str(error)}
     except Exception as error:
+        if recurrent_passes != 1:
+            from core.recurrent_depth import UnsupportedRecurrenceError
+            if isinstance(error, UnsupportedRecurrenceError):
+                raise
         return {"status": "error", "error": str(error), "backend": "bonsai_mlx"}
 
 
@@ -421,7 +432,15 @@ def main():
     if args.native_probe:
         _native_probe()
     elif args.worker:
-        _native_worker(json.loads(Path(args.worker).read_text(encoding="utf-8")))
+        request = json.loads(Path(args.worker).read_text(encoding="utf-8"))
+        if request.get("recurrent_passes", 1) != 1:
+            import runpy
+            adapter = runpy.run_path(str(Path(__file__).with_name("recurrent_depth_media.py")))
+            run_media_worker = adapter["run_media_worker"]
+            run_media_worker("bonsai_mlx", request["recurrent_passes"], request["depth_receipt"],
+                             lambda: _native_worker(request))
+        else:
+            _native_worker(request)
     elif args.prepare:
         print(ensure_bonsai_image_runtime(force_probe=args.probe), flush=True)
     else:

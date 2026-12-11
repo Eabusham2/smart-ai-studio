@@ -1,0 +1,109 @@
+"""Build and verify the independent Pro sd-cli from the same pinned source archives."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import tempfile
+
+from tools import build_gguf_media_runtime as ordinary
+from tools.native_depth.patch_media_runtime import ABI, apply_patch
+from tools.native_depth.build_worker import _verify_macos_deployment, _verify_windows_crt
+
+HERE = Path(__file__).parent
+
+
+def build_key():
+    identity = hashlib.sha256()
+    for path in (HERE / "patch_media_runtime.py", HERE / "media-depth.hpp", Path(__file__), Path(ordinary.__file__)):
+        # Git for Windows may check text out with CRLF. Archive bytes and
+        # installed Python files retain the same source-level contract.
+        identity.update(path.read_text(encoding="utf-8").encode("utf-8"))
+    return identity.hexdigest()
+
+
+def validate_worker(directory, *, probe=True):
+    directory = Path(directory)
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("Invalid native recurrent media bundle directory")
+    if any(path.is_symlink() or not path.is_file() for path in directory.iterdir()):
+        raise ValueError("Expected only regular files in the native recurrent media bundle")
+    executable, receipt = ordinary.validate_runtime_bundle(directory)
+    if receipt.get("studio_depth") != {"abi": ABI, "build_key": build_key()}:
+        raise ValueError("Native recurrent media build does not match this Studio version")
+    if probe:
+        value = ordinary._runtime.run_gguf_media_command(
+            [executable, "--studio-depth-probe"], timeout=30, label="Recurrent media ABI")
+        if ABI not in value.splitlines():
+            raise ValueError("Native media runtime lacks the expected denoiser graph")
+        ordinary.probe_sd_cpp_runtime(executable)
+    return executable
+
+
+def build_runtime(destination, *, backend="auto", work_dir=None, jobs=2, cmake=None):
+    destination = Path(destination).resolve()
+    selected = ordinary.select_backend(backend)
+    if destination.exists():
+        executable = validate_worker(destination)
+        if ordinary.validate_runtime_bundle(destination)[1]["backend"] != selected:
+            raise ValueError("Existing Pro media worker uses another device backend")
+        return executable
+    cmake = cmake or shutil.which("cmake")
+    if not cmake or jobs < 1:
+        raise ValueError("Pro media packaging requires CMake and positive build parallelism")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    # Keep compiler paths short on Windows and publish only the completed worker.
+    with (tempfile.TemporaryDirectory(prefix="sdg-", dir=os.environ.get("RUNNER_TEMP") or None) as tmp,
+          tempfile.TemporaryDirectory(prefix=".sdg-", dir=destination.parent) as staging):
+        work = Path(work_dir or tmp).resolve()
+        work.mkdir(parents=True, exist_ok=True)
+        source, build = work / "source", work / "build"
+        key = build_key()
+        marker = source / ".studio-depth-patch"
+        if source.exists() and (not marker.is_file() or marker.read_text(encoding="utf-8") != key):
+            raise ValueError("Choose a clean build directory for the pinned Pro media graph")
+        if not source.exists():
+            for name, url, digest in ordinary.SOURCE_ARCHIVES:
+                archive = work / (name + "-" + digest[:16] + ".zip")
+                ordinary._download_source(url, archive, digest)
+                ordinary._extract_source(archive, source if name == "stable-diffusion" else source / "ggml")
+            apply_patch(source)
+            marker.write_text(key, encoding="utf-8")
+        config = ordinary._configure_command(cmake, source, build, selected)
+        env = dict(os.environ)
+        if platform.system() == "Darwin":
+            env["MACOSX_DEPLOYMENT_TARGET"] = "14.0"
+        elif platform.system() == "Windows":
+            # Upstream declares CMake 3.12. Select CMP0091 before project() so
+            # its targets and GGML honor the configured MultiThreaded CRT.
+            config.append("-DCMAKE_POLICY_DEFAULT_CMP0091=NEW")
+        subprocess.run(config, check=True, env=env)
+        subprocess.run([cmake, "--build", str(build), "--config", "Release", "--target", "sd-cli",
+                        "--parallel", str(jobs)], check=True, env=env)
+        stage = Path(staging) / "bundle"
+        ordinary._bundle_build_outputs(source, build, stage, selected)
+        if platform.system() == "Darwin":
+            _verify_macos_deployment(stage)
+        elif os.name == "nt":
+            _verify_windows_crt(stage)
+        path = stage / ordinary.RECEIPT_NAME
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        receipt["studio_depth"] = {"abi": ABI, "build_key": key}
+        path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        validate_worker(stage)
+        stage.rename(destination)
+    return validate_worker(destination, probe=False)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--destination", type=Path, required=True)
+    parser.add_argument("--backend", choices=("auto", "cpu", "vulkan", "metal"), default="auto")
+    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--work-dir", type=Path)
+    parser.add_argument("--cmake")
+    args = parser.parse_args()
+    print(build_runtime(args.destination, backend=args.backend, work_dir=args.work_dir, jobs=args.jobs, cmake=args.cmake))

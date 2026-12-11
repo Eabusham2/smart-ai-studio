@@ -303,7 +303,7 @@ def _qwen_omni_turbo_sigmas(steps, width, height):
 
 def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=1024, height=1024,
                         seed=0, reference_images=None, progress_callback=None,
-                        preview_callback=None, cancel_event=None):
+                        preview_callback=None, cancel_event=None, recurrent_passes=1):
     """Generate and decode real pixels, then atomically publish the result."""
     from PIL import Image
 
@@ -329,7 +329,11 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
     if len(references) > 3:
         raise ValueError("Qwen Image Edit accepts up to three reference images here.")
     components = _image_components(model_info)
-    executable = ensure_sd_cpp_runtime(progress_callback=progress_callback, cancel_event=cancel_event)
+    if recurrent_passes != 1:
+        from core import recurrent_depth_native_media
+        executable = recurrent_depth_native_media.ensure_runtime(cancel_event)
+    else:
+        executable = ensure_sd_cpp_runtime(progress_callback=progress_callback, cancel_event=cancel_event)
     destination = Path(output_path).absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
     formats = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}
@@ -366,11 +370,15 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
             with Image.open(source) as image:
                 image.convert("RGBA" if qwen_21 else "RGB").save(converted, format="PNG")
             command.extend(["-r", converted])
+        if recurrent_passes != 1:
+            command, receipt = recurrent_depth_native_media.configure(command, recurrent_passes, work)
         _notify(progress_callback, 0.03, "Loading the selected GGUF image components")
         run_gguf_media_command(command, cancel_event=cancel_event,
                                progress_callback=lambda value, text: _notify(progress_callback, 0.04 + value * 0.91, text),
                                label="GGUF image generation", timeout=None)
         _check_cancelled(cancel_event)
+        if recurrent_passes != 1:
+            depth = recurrent_depth_native_media.read_execution(receipt, architecture, recurrent_passes)
         if not generated.is_file() or generated.stat().st_size == 0:
             raise RuntimeError("The native image runtime exited without producing an image.")
         with Image.open(generated) as image:
@@ -386,7 +394,8 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
         prepared.replace(destination)
     _notify(progress_callback, 0.99, "Generated image decoded successfully")
     return {"status": "success", "path": str(destination), "backend": "gguf",
-            "repo_id": model_info.get("repo_id"), "runtime_commit": SD_CPP_COMMIT}
+            "repo_id": model_info.get("repo_id"), "runtime_commit": SD_CPP_COMMIT,
+            **({"recurrent_depth": depth} if recurrent_passes != 1 else {})}
 
 
 def main():

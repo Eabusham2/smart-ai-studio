@@ -194,7 +194,7 @@ def _encode_mp4(source, destination, options, run_command, cancel_event):
 
 
 def generate_wan_gguf_video(model_info, prompt, output_path, *, frames=33,
-                            progress_callback=None, preview_callback=None, cancel_event=None):
+                            progress_callback=None, preview_callback=None, cancel_event=None, recurrent_passes=1):
     """Generate a checked MP4 from the installed exact Remix component set."""
     try:
         _check_cancelled(cancel_event)
@@ -207,10 +207,14 @@ def generate_wan_gguf_video(model_info, prompt, output_path, *, frames=33,
         options = _generation_options(model_info, frames)
         files = _component_files(model_info)
         from core.gguf_image_runtime import ensure_gguf_media_runtime, run_gguf_media_command
-        executable = ensure_gguf_media_runtime(
-            cancel_event=cancel_event,
-            progress_callback=(lambda _fraction, message: progress_callback(0.05, message)) if progress_callback else None,
-        )
+        if recurrent_passes != 1:
+            from core import recurrent_depth_native_media
+            executable = recurrent_depth_native_media.ensure_runtime(cancel_event)
+        else:
+            executable = ensure_gguf_media_runtime(
+                cancel_event=cancel_event,
+                progress_callback=(lambda _fraction, message: progress_callback(0.05, message)) if progress_callback else None,
+            )
         _check_cancelled(cancel_event)
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".smartai-wan-", dir=destination.parent) as work:
@@ -233,11 +237,15 @@ def generate_wan_gguf_video(model_info, prompt, output_path, *, frames=33,
                 progress_callback(0.10, "Loading Wan Remix Q4 experts and generating video")
             command = _generation_command(executable, files, prompt, model_info, options,
                                           native_video, preview if preview_callback else None)
+            if recurrent_passes != 1:
+                command, receipt = recurrent_depth_native_media.configure(command, recurrent_passes, work)
             run_gguf_media_command(command, cancel_event=cancel_event, progress_callback=on_progress,
                                    label="Generating Wan Remix video", timeout=None)
             _check_cancelled(cancel_event)
             if progress_callback:
                 progress_callback(0.92, "Encoding generated Wan video")
+            if recurrent_passes != 1:
+                depth = recurrent_depth_native_media.read_execution(receipt, "wan", recurrent_passes)
             details = _encode_mp4(native_video, encoded, options, run_gguf_media_command, cancel_event)
             _check_cancelled(cancel_event)
             os.replace(encoded, destination)
@@ -245,6 +253,7 @@ def generate_wan_gguf_video(model_info, prompt, output_path, *, frames=33,
         if progress_callback:
             progress_callback(1.0, "Video complete")
         return {"status": "success", "path": str(destination), "backend": "wan_gguf",
-                "repo_id": MODEL_REPO, **details}
+                "repo_id": MODEL_REPO, **details,
+                **({"recurrent_depth": depth} if recurrent_passes != 1 else {})}
     except Exception as exc:
         return {"status": "error", "error": str(exc), "repo_id": model_info.get("repo_id", MODEL_REPO)}

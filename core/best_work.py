@@ -239,6 +239,13 @@ def continue_selected_best_work(
 
 
 def _execute_action(controller, action, user_prompt, executed):
+    from core.media_depth_policy import selected_media_tool
+    metadata = getattr(controller.app.engine, "_last_stream_pro_meta", None)
+    with selected_media_tool(metadata):
+        return _execute_action_plain(controller, action, user_prompt, executed)
+
+
+def _execute_action_plain(controller, action, user_prompt, executed):
     kind, name, args = action
     key = (name.casefold(), json.dumps(args, sort_keys=True, ensure_ascii=False))
     if key in executed:
@@ -491,6 +498,7 @@ def stream_best_work_sequential(controller, prompt, history=None, cancel_event=N
     completed_stages = []
     measurements = RequestMetrics()
     stage_usage = {}
+    media_execution_reports = []
 
     def finish_single_stage():
         if (passes != 1 or not completed_stages or completed_stages[-1].get("best_work")
@@ -514,6 +522,8 @@ def stream_best_work_sequential(controller, prompt, history=None, cancel_event=N
                                     for row in item.get("pass_summaries", [])]
         usage = measurements.snapshot()
         report["pass_usage"] = {key: usage[key] for key in ("invocations", "tokens")}
+        if media_execution_reports:
+            report["media_recurrent_depth"] = list(media_execution_reports)
         controller.last_best_work_metadata = {
             **getattr(controller, "last_best_work_metadata", {}), **report}
 
@@ -560,7 +570,10 @@ def stream_best_work_sequential(controller, prompt, history=None, cancel_event=N
     engine._best_work_passes = passes
 
     def measured_handoff():
-        with observe_generations(measurements.update):
+        from core.media_depth_policy import media_handoff_scope
+        with (observe_generations(measurements.update),
+              media_handoff_scope(media_execution_reports,
+                  cancelled=cancel_event.is_set if cancel_event is not None else None)):
             yield from stream_best_work_legacy(
                 controller, prompt, history, cancel_event, progress_callback,
                 decision, max_tool_calls, route_with_history,

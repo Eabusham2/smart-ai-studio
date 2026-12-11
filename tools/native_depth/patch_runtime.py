@@ -13,6 +13,9 @@ BITNET_PARENT = "0b341e582afbf9e1011f24744b554c96a3477eb5"
 ARCHITECTURES = (
     "llama", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "qwen35moe",
     "gemma", "gemma2", "gemma3", "phi3", "bitnet",
+    "olmo", "olmo2", "olmoe", "cohere2", "mistral3", "granite", "phi2", "gpt2",
+    "gpt-oss", "qwen2vl", "qwen3vl", "qwen3vlmoe", "qwen3next", "starcoder2",
+    "falcon", "falcon-h1", "deepseek2", "deepseek32",
 )
 
 
@@ -31,11 +34,18 @@ def apply_patch(root: Path, revision: str):
     if subprocess.check_output(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"]):
         raise ValueError("Refusing to patch modified runtime source")
     output = {}
+    if revision in {STOCK, PRISM}:
+        if __package__:
+            from .patch_vision import patch_vision
+        else:
+            from patch_vision import patch_vision
+        output.update(patch_vision(root, revision == STOCK))
     architectures = ("llama", "bitnet") if revision == BITNET else ARCHITECTURES
     if revision == STRATA:
         architectures = ("qwen4exp",)
     for architecture in architectures:
-        path = root / "src" / "models" / (architecture + ".cpp")
+        source_name = "openai-moe" if architecture == "gpt-oss" else architecture
+        path = root / "src" / "models" / (source_name + ".cpp")
         source = '#include "../studio-recurrent-depth.h"\n' + path.read_text(encoding="utf-8")
         if revision == STRATA:
             if __package__:
@@ -49,13 +59,25 @@ def apply_patch(root: Path, revision: str):
         loop = "    for (int il = 0; il < n_layer; ++il) {\n"
         source = replace_once(source, loop, "    studio_depth::graph depth(n_layer);\n" + loop +
                               "        depth.enter(il, inpL);\n")
+        if architecture in {"qwen3vl", "qwen3vlmoe"}:
+            # The external vision embedding axis is indexed by physical layer.
+            source = replace_once(source, "if (il < (int) n_deepstack_layers)",
+                                  "if (depth.w.source(il) < (int) n_deepstack_layers)")
+            source = replace_once(source, "(il + 1) * n_embd * sizeof(float)",
+                                  "(depth.w.source(il) + 1) * n_embd * sizeof(float)")
+        if architecture == "granite":
+            source = replace_once(source, "hparams.deepstack_mapping_arr[il];",
+                                  "hparams.deepstack_mapping_arr[depth.w.source(il)];")
+        if architecture in {"deepseek2", "deepseek32"}:
+            source = replace_once(source, "if ((uint32_t) il < hparams.n_layer_dense_lead)",
+                                  "if ((uint32_t) depth.w.source(il) < hparams.n_layer_dense_lead)")
         output[path] = replace_once(source, "        inpL = cur;\n",
                                     "        inpL = depth.leave(ctx0, il, cur);\n")
 
     path = root / "src" / "llama-model.cpp"
     source = '#include "studio-recurrent-depth.h"\n' + path.read_text(encoding="utf-8")
     arches = list(architectures) + (["bitnet_b158"] if revision == BITNET else [])
-    checks = " && ".join("arch != LLM_ARCH_" + name.upper() for name in arches)
+    checks = " && ".join("arch != LLM_ARCH_" + ("OPENAI_MOE" if name == "gpt-oss" else name.upper().replace("-", "_")) for name in arches)
     # Read only fields used by the supported architectures (some members were
     # added after the BitNet fork). Do not copy entire uninitialised arrays.
     hparams = (root / "src/llama-hparams.h").read_text(encoding="utf-8")
@@ -81,6 +103,8 @@ def apply_patch(root: Path, revision: str):
         fields += ("is_ple_impl", "dsv4_compress_ratios")
     copies = "".join(f"            hparams.{f}[il] = hparams.{f}[source];\n"
                      for f in fields if f + ";" in hparams)
+    if revision in {STOCK, PRISM}:
+        copies += "            if (arch == LLM_ARCH_GRANITE) hparams.rope_pattern[il] = hparams.rope_pattern[source];\n"
     expand = """    auto expand_depth = [&]() {
         if (studio_depth::passes() == 1) return;
         if (ARCH_CHECK) throw std::invalid_argument("unsupported recurrent graph architecture");
@@ -138,5 +162,18 @@ COPIES        }
     suffix += ' + "/" + std::to_string(llama_model_n_layer(impl->model_tgt)),'
     output[path] = replace_once(source, old, "std::string(llama_build_info())" + suffix)
     output[root / "src/studio-recurrent-depth.h"] = Path(__file__).with_name("recurrent-depth.h").read_text(encoding="utf-8")
+    if revision == BITNET:
+        cpu = root / "ggml/src/ggml-cpu"
+        path = cpu / "ggml-cpu.c"
+        source = path.read_text(encoding="utf-8")
+        source = replace_once(source, '#include "ggml-cpu-i2s.h"', '#include "ggml-cpu-i2s.h"\n#include "studio-bitnet-tile.h"')
+        marker = "    // BitNet T-MAC fast path:"
+        source = replace_once(source, marker, """    if (src0->type == GGML_TYPE_TL1 || src0->type == GGML_TYPE_TL2) {
+        studio_tl_matmul(params, dst);
+        return;
+    }
+""" + marker)
+        output[path] = source
+        output[cpu / "studio-bitnet-tile.h"] = Path(__file__).with_name("bitnet-tile.h").read_text(encoding="utf-8")
     for path, source in output.items():
         path.write_text(source, encoding="utf-8")

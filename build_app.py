@@ -27,6 +27,13 @@ _RECURRENT_PACKAGE_FILES = (
     "tools/native_depth/patch_runtime.py",
     "tools/native_depth/patch_strata.py",
     "tools/native_depth/recurrent-depth.h",
+    "tools/native_depth/bitnet-tile.h",
+    "tools/native_depth/patch_vision.py",
+    "tools/native_depth/vision-depth.h",
+    "tools/build_gguf_media_runtime.py",
+    "tools/native_depth/build_media_worker.py",
+    "tools/native_depth/patch_media_runtime.py",
+    "tools/native_depth/media-depth.hpp",
     "docs/pro-recurrent-depth.md",
 )
 

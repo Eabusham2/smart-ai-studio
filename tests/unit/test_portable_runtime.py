@@ -93,6 +93,7 @@ def test_receipts_reject_wrong_commit_missing_file_and_corruption(tmp_path):
             'macos_archive_signature':'passed',
             'bundled_native_verified':'not_applicable' if target.startswith('Windows') else 'passed',
             'recurrent_depth_workers_verified':'passed',
+            'recurrent_media_worker_verified':'passed',
             'files':files}))
     verifier.verify(tmp_path,'a'*40)
     receipt_path = tmp_path / 'SmartAI-Windows-x86_64.receipt.json'
@@ -217,7 +218,7 @@ def test_mac_smoke_checks_native_entry_and_direct_bootstrap_relaunch(tmp_path, m
     assert calls[0][1]['env']['SMARTAI_SMOKE_DATA_DIR'] == calls[1][1]['env']['SMARTAI_SMOKE_DATA_DIR']
 
 
-@pytest.mark.parametrize('missing', ['setup_smoke', 'bundled_native_verified', 'macos_archive_signature', 'recurrent_depth_workers_verified'])
+@pytest.mark.parametrize('missing', ['setup_smoke', 'bundled_native_verified', 'macos_archive_signature', 'recurrent_depth_workers_verified', 'recurrent_media_worker_verified'])
 def test_release_refuses_package_without_format_specific_launch_proof(tmp_path, missing):
     for target in ('Linux-x86_64','Windows-x86_64','macOS-arm64'):
         rows = []
@@ -229,7 +230,7 @@ def test_release_refuses_package_without_format_specific_launch_proof(tmp_path, 
                  'setup_smoke':'passed','bonsai_native_smoke':'passed',
                  'macos_archive_signature':'passed',
                  'bundled_native_verified':'not_applicable' if target.startswith('Windows') else 'passed',
-                 'recurrent_depth_workers_verified':'passed','files':rows}
+                 'recurrent_depth_workers_verified':'passed','recurrent_media_worker_verified':'passed','files':rows}
         if target == 'macOS-arm64':
             receipt.pop(missing)
         (tmp_path/f'SmartAI-{target}.receipt.json').write_text(json.dumps(receipt))

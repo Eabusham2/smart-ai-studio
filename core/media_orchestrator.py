@@ -489,6 +489,8 @@ class MediaController:
             record = {"artifact_id": aid, "visual_id": visual_id, "kind": kind, "model_id": mid,
                       "title": title, "repo_id": info["repo_id"], "prompt": prompt, "path": str(actual),
                       "backend": result.get("backend"), **details}
+            if "recurrent_depth" in result:
+                record["recurrent_depth"] = result["recurrent_depth"]
             self.artifacts[aid] = record
             show("_finish_generation_visual", True, f"✓ {kind.title()} complete")
             return {"status": "success", **record, "weights_updated": False}

@@ -266,6 +266,7 @@ import platform
 import subprocess
 from core.recurrent_depth_native import _CODE
 from tools.native_depth.build_worker import validate_worker
+from tools.native_depth.build_media_worker import validate_worker as validate_media_worker
 assert _CODE == Path.cwd(), 'Pro adapter did not import from the relocated package'
 for kind in ('gguf', 'prism', 'bitnet', 'strata'):
     device = 'metal' if platform.system() == 'Darwin' and kind != 'bitnet' else 'cpu'
@@ -274,7 +275,8 @@ for kind in ('gguf', 'prism', 'bitnet', 'strata'):
                            capture_output=True, text=True, timeout=30)
     if probe.returncode:
         raise RuntimeError(kind + ' worker failed after relocation: ' + (probe.stdout + probe.stderr)[-1600:])
-print('RECURRENT_DEPTH_SMOKE passed; all four workers started without model weights')
+validate_media_worker(_CODE / 'runtime/native/recurrent-media')
+print('RECURRENT_DEPTH_SMOKE passed; four language workers and media worker started without model weights')
 '''
     subprocess.run([str(python_path(code / 'runtime/python')), '-c', script],
                    cwd=code, env=env, check=True, timeout=150)
@@ -371,6 +373,7 @@ def package(target, output, *, prepare_only=False):
     from bootstrap_runtime import pip_install, fingerprint, python_path
     from tools.bundled_native import embed_native_runtime
     from tools.bundled_recurrent_depth import embed_recurrent_depth
+    from tools.bundled_recurrent_media import embed_recurrent_media
     from tools.portable_download import write_linux_downloader
     from tools.build_gguf_media_runtime import build_gguf_media_runtime
     import build_app
@@ -396,6 +399,7 @@ def package(target, output, *, prepare_only=False):
         app=build/'SmartAI-Linux';code=app/'SmartAI.AppDir/usr/bin'
     bundled_native = embed_native_runtime(code, target)
     embed_recurrent_depth(code, target)
+    embed_recurrent_media(code, target)
     # A matching native build avoids new-OS-only publisher binaries and keeps
     # compilers off users' machines. The same files ship in portable and Setup.
     # Ubuntu 22's SDK predates required Vulkan structures. A deliberate CPU
@@ -505,6 +509,7 @@ def package(target, output, *, prepare_only=False):
              'mlx_video_runtime_smoke':'passed' if target.startswith('macOS') else 'not_applicable',
              'bundled_native_verified':'passed' if bundled_native else 'not_applicable',
              'recurrent_depth_workers_verified':'passed',
+             'recurrent_media_worker_verified':'passed',
              'files':[{'name':p.name,'size':p.stat().st_size,'sha256':sha(p)} for p in files]}
     (output/f'SmartAI-{target}.receipt.json').write_text(json.dumps(receipt,indent=2)+'\n',encoding='utf-8')
     print('PACKAGES_VERIFIED',target,len(files),flush=True)

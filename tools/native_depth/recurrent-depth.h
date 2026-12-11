@@ -50,6 +50,7 @@ struct graph {
     window w;
     ggml_tensor * start = nullptr;
     ggml_tensor * anchor = nullptr;
+    ggml_tensor * last_delta = nullptr;
     explicit graph(int logical) : w(window::from_logical(logical)) {}
 
     void enter(int layer, ggml_tensor * hidden) {
@@ -60,12 +61,14 @@ struct graph {
     }
 
     ggml_tensor * leave(ggml_context * ctx, int layer, ggml_tensor * hidden) {
+        last_delta = nullptr;
         const int offset = layer - w.first + 1;
         if (w.steps == 1 || offset <= 0 || offset > w.width * w.steps || offset % w.width != 0) {
             return hidden;
         }
         if (offset == w.width) anchor = hidden;
-        auto * change = ggml_scale(ctx, ggml_sub(ctx, hidden, start), 1.0f / w.steps);
+        last_delta = ggml_sub(ctx, hidden, start);
+        auto * change = ggml_scale(ctx, last_delta, 1.0f / w.steps);
         auto * next = ggml_add(ctx, start, change);
         if (offset == w.width * w.steps) {
             next = ggml_scale(ctx, ggml_add(ctx, anchor, next), 0.5f);

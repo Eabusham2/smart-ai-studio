@@ -234,7 +234,7 @@ def test_all_python_lanes_still_run_and_release_requires_verified_native_job():
     assert '"python-version":["3.10","3.11"]' in python_job
     assert "inputs.full_tests" in python_job
     assert "python tools/run_ci_tests.py regression" in python_job
-    assert "needs: [preflight, test, mlx-learning, native-build, reuse-native, recurrent-build, package]" in source
+    assert "needs: [preflight, test, mlx-learning, native-build, reuse-native, recurrent-build, recurrent-media-build, package]" in source
     assert "needs.mlx-learning.result == 'success'" in source
     assert "(needs.native-build.result == 'success' || needs.reuse-native.result == 'success')" in source
     assert "name: ${{ matrix.name }}" in source

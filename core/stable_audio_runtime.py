@@ -535,7 +535,7 @@ def inspect_waveform(path):
 
 
 def generate_stable_audio(prepared, prompt, output_path, *, duration=10.0, steps=8, cfg_scale=1.0,
-                          progress_callback=None, preview_callback=None, cancel_event=None):
+                          progress_callback=None, preview_callback=None, cancel_event=None, recurrent_passes=1):
     backend = "mlx_audio_isolated" if prepared.get("repo_id") in MLX_MODEL_REPOS else "stable_audio_3_isolated"
     try:
         from core.hf_transfer import hf_subprocess_command
@@ -554,12 +554,18 @@ def generate_stable_audio(prepared, prompt, output_path, *, duration=10.0, steps
             request = {**prepared, "prompt": str(prompt), "duration": duration, "steps": steps,
                        "cfg_scale": cfg_scale, "device": os.getenv("SMARTAI_AUDIO_DEVICE", "auto").lower(),
                        "output_path": str(temporary)}
+            if recurrent_passes != 1:
+                from core.recurrent_depth_media import configure_media_worker
+                configure_media_worker(request, recurrent_passes, job)
             request_path = Path(job) / "request.json"
             request_path.write_text(json.dumps(request), encoding="utf-8")
             command = [prepared["python"], "-I", str(Path(__file__).resolve()), "--worker", str(request_path)]
             _run_command(hf_subprocess_command(command), env=_child_env(offline=True), label="Stable Audio generation",
                          progress_callback=progress_callback, cancel_event=cancel_event, timeout=6 * 60 * 60)
             _check_cancelled(cancel_event)
+            if recurrent_passes != 1:
+                from core.recurrent_depth_media import read_media_depth_receipt
+                report = read_media_depth_receipt(request["depth_receipt"], recurrent_passes)
             preview = inspect_waveform(temporary)
             if abs(preview["duration_seconds"] - duration) > max(0.05, duration * 0.01):
                 raise RuntimeError("The generated WAV does not have the requested audio duration.")
@@ -571,8 +577,13 @@ def generate_stable_audio(prepared, prompt, output_path, *, duration=10.0, steps
             _check_cancelled(cancel_event)
             os.replace(temporary, destination)
         _notify(progress_callback, 1.0, "Audio complete")
-        return {"status": "success", "path": str(destination), "backend": backend}
+        return {"status": "success", "path": str(destination), "backend": backend,
+                **({"recurrent_depth": report} if recurrent_passes != 1 else {})}
     except Exception as error:
+        if recurrent_passes != 1:
+            from core.recurrent_depth import UnsupportedRecurrenceError
+            if isinstance(error, UnsupportedRecurrenceError):
+                raise
         cancelled = isinstance(error, StableAudioCancelled) or (cancel_event is not None and cancel_event.is_set())
         return {"status": "cancelled" if cancelled else "error", "error": str(error), "backend": backend}
 
@@ -595,7 +606,15 @@ def main():
     elif args.worker:
         if args.cpu_probe:
             parser.error("The CPU verification environment is not a generation runtime.")
-        _native_worker(json.loads(Path(args.worker).read_text(encoding="utf-8")))
+        request = json.loads(Path(args.worker).read_text(encoding="utf-8"))
+        if request.get("recurrent_passes", 1) != 1:
+            import runpy
+            adapter = runpy.run_path(str(Path(__file__).with_name("recurrent_depth_media.py")))
+            run_media_worker = adapter["run_media_worker"]
+            kind = "mlx_audio" if request.get("repo_id") in MLX_MODEL_REPOS else "stable_audio_3"
+            run_media_worker(kind, request["recurrent_passes"], request["depth_receipt"], lambda: _native_worker(request))
+        else:
+            _native_worker(request)
     elif args.prepare:
         print(ensure_stable_audio_runtime(force_probe=args.probe, cpu_probe=args.cpu_probe, mlx_audio=args.mlx_audio,
                                          progress_callback=lambda value, message: print(message, flush=True)), flush=True)

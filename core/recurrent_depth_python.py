@@ -12,23 +12,23 @@ from contextvars import ContextVar
 from copy import deepcopy
 from functools import wraps
 import inspect
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, ref
 
 from core.recurrent_depth import UnsupportedRecurrenceError
 
 
 # These decoders thread the residual stream through ordinary language blocks.
-# Models with cross-layer KV sharing, skip tapes, or global state need a
-# dedicated adapter. Merely finding an attribute named "layers" is insufficient.
+# Cross-layer KV producers/consumers use a layer-indexed native dependency map.
+# Other skip tapes or global state need a dedicated adapter. Merely finding an attribute named "layers" is insufficient.
 _TORCH_FAMILIES = frozenset("""
-    bart bitnet cohere cohere2 deepseek_v2 deepseek_v3 gemma gemma2 gemma3
-    glm glm4 glm4_moe gpt2 gpt_neox granite granitemoe llama mistral mixtral
+    bart bitnet cohere cohere2 deepseek_v2 deepseek_v3 gemma gemma2 gemma3 gemma3n gemma4
+    glm glm4 glm4_moe gpt2 gpt_neox gpt_neo gptj starcoder2 granite granitemoe llama mistral mixtral
     mllama olmo olmo2 opt phi phi3 qwen2 qwen2_moe qwen2_vl qwen2_5_vl
     qwen3 qwen3_moe qwen3_next qwen3_5 qwen3_5_moe qwen3_vl qwen3_vl_moe
     t5 whisper
 """.split())
 _MLX_FAMILIES = frozenset("""
-    bitnet deepseek deepseek_v2 deepseek_v3 gemma gemma2 gemma3 gemma3_text
+    bitnet deepseek deepseek_v2 deepseek_v3 gemma gemma2 gemma3 gemma3_text gemma3n gemma4 gemma4_text
     glm4 glm4_moe gpt2 granite llama mistral mixtral phi phi3 qwen2 qwen2_moe
     qwen2_vl qwen2_5_vl qwen3 qwen3_moe qwen3_vl qwen3_vl_moe
     qwen3_next qwen3_5 qwen3_5_moe
@@ -74,20 +74,52 @@ def _hidden(output):
     return value
 
 
+class _MllamaCrossCache:
+    """Mllama tests sequence length without specifying its cross-attention slot."""
+    def __init__(self, cache, layer):
+        self.cache, self.layer = cache, layer
+
+    def get_seq_length(self, layer_idx=None):
+        return self.cache.get_seq_length(self.layer if layer_idx is None else layer_idx)
+
+    def __getattr__(self, name):
+        return getattr(self.cache, name)
+
+
+class _SharedReadKV:
+    """Read a Gemma3n producer's KV with the query chunk's starting position."""
+    def __init__(self, cache, length):
+        self.cache = cache
+        self.offset = cache.offset - length
+
+    def __getattr__(self, name):
+        return getattr(self.cache, name)
+
+
 class _Window:
-    def __init__(self, start, end, passes, torch, config, cancelled):
+    def __init__(self, start, end, passes, torch, config, cancelled, *, shared_sources=None, shared_cache_reads=False):
         self.start, self.end, self.passes = start, end, passes
         self.torch, self.config, self.cancelled = torch, config, cancelled
         # Let generator close/OOM recovery release the latent KVs immediately,
         # including when a later candidate starts in the same stage.
         self.caches = WeakKeyDictionary()
+        self.convertible = WeakKeyDictionary()
+        self.shared_sources = shared_sources or {}
+        self.shared_cache_reads = shared_cache_reads
+        self.exported = {}
         self.calls = []
         self.completed = 0
         self.replaying = False
+        self.active_indices = None
 
     def clear(self):
         self.calls.clear()
+        for cache, method in list(self.convertible.items()):
+            if vars(cache).get("to_quantized") is method:
+                del cache.to_quantized
+        self.convertible.clear()
         self.caches.clear()
+        self.exported.clear()
         self.anchor = self.previous = None
 
     def _latent_caches(self, index, source):
@@ -98,7 +130,7 @@ class _Window:
             return banks
 
         if self.torch:
-            from transformers.cache_utils import DynamicCache, EncoderDecoderCache
+            from transformers.cache_utils import DynamicCache, EncoderDecoderCache, StaticCache
             def empty_cache(original):
                 if type(original) is DynamicCache:
                     # "dynamic_full" creates its physical layers lazily; the
@@ -106,6 +138,14 @@ class _Window:
                     config = None if original.layer_class_to_replicate else self.config
                     return DynamicCache(config=config, offloading=original.offloading,
                                         offload_only_non_sliding=getattr(original, "only_non_sliding", False))
+                if type(original) is StaticCache:
+                    # Hybrid caches can mix bounded sliding slots, full slots, and
+                    # GDN state which has no max_cache_len attribute.
+                    length = max((getattr(layer, "max_cache_len", 0) for layer in original.layers), default=0)
+                    if length <= 0:
+                        raise UnsupportedRecurrenceError("No addressable attention slots in static cache")
+                    return StaticCache(self.config, max_cache_len=length, offloading=original.offloading,
+                                       offload_only_non_sliding=getattr(original, "only_non_sliding", True))
                 if type(original) is EncoderDecoderCache:
                     return EncoderDecoderCache(empty_cache(original.self_attention_cache),
                                                empty_cache(original.cross_attention_cache))
@@ -114,7 +154,8 @@ class _Window:
             slots = getattr(physical, "layers", ())
             if index < len(slots):
                 slot = slots[index]
-                if getattr(slot, "is_initialized", False) or getattr(slot, "has_previous_state", False):
+                length = getattr(slot, "get_seq_length", None)
+                if (callable(length) and length() > 0) or getattr(slot, "has_previous_state", False):
                     raise RuntimeError("Recurrent depth requires a fresh Transformers prompt cache")
             extras = [empty_cache(source) for _ in range(self.passes - 1)]
         else:
@@ -127,9 +168,70 @@ class _Window:
             if len({id(cache) for cache in [source, *extras]}) != self.passes:
                 raise RuntimeError("Native MLX cache did not provide independent state")
         self.caches[source] = extras
+        if not self.torch and type(source).__module__ == "mlx_lm.models.cache" and type(source).__name__ == "KVCache":
+            self._follow_mlx_quantization(source)
         return extras
 
-    def wrap(self, index, forward, block):
+    def _follow_mlx_quantization(self, cache):
+        # mlx_lm.generate replaces each physical KVCache when it reaches the
+        # configured quantization threshold. Convert corresponding latent KVs
+        # at that same token boundary, using their own contents and quantizer.
+        if "to_quantized" in vars(cache):
+            raise UnsupportedRecurrenceError("Custom MLX cache conversion cannot preserve latent history")
+        cache_ref = ref(cache)
+        convert = type(cache).to_quantized
+
+        def quantize(*args, **kwargs):
+            original = cache_ref()
+            converted = convert(original, *args, **kwargs)
+            self.caches[converted] = [bank.to_quantized(*args, **kwargs) for bank in self.caches[original]]
+            return converted
+
+        cache.to_quantized = quantize
+        self.convertible[cache] = quantize
+
+    def _replay_pass(self, updated, step):
+        exports = {}
+        for idx, layer, call, hidden, key, original_cache, banks in self.calls:
+            if self.cancelled and self.cancelled():
+                raise InterruptedError("Pro recurrent generation cancelled")
+            call.arguments[hidden] = updated
+            latent = banks[step]
+            if key is not None:
+                if self.torch and latent is not None and type(layer).__name__ == "MllamaCrossAttentionDecoderLayer":
+                    call.arguments[key] = _MllamaCrossCache(latent, idx)
+                else:
+                    call.arguments[key] = self.read_cache(idx, latent, updated)
+            if self.torch and hasattr(original_cache, "shared_layers"):
+                if not hasattr(latent, "shared_layers"):
+                    latent.shared_layers = {}
+                # Gemma3n/4 borrow the latest KV by layer type. A
+                # producer outside the loop is a read-only input.
+                for producer, kv in original_cache.shared_layers.items():
+                    if producer < self.start:
+                        latent.shared_layers[producer] = kv
+            producer = self.shared_sources.get(idx)
+            if producer in exports and "shared_kv" in call.arguments:
+                call.arguments["shared_kv"], call.arguments["offset"] = exports[producer]
+            value = layer(*call.args, **call.kwargs)
+            updated = _hidden(value)
+            if idx in self.shared_sources.values():
+                exports[idx] = value[1:] if "shared_kv" in call.arguments else latent
+            if self.torch and step == self.passes - 2 and hasattr(latent, "shared_layers"):
+                for producer, kv in latent.shared_layers.items():
+                    if self.start <= producer < self.end:
+                        original_cache.shared_layers[producer] = kv
+        self.exported = exports
+        return updated
+
+    def read_cache(self, index, cache, hidden):
+        if self.shared_cache_reads and index in self.shared_sources and cache is not None:
+            # The producer has already appended this chunk when the borrowing
+            # layer runs. RoPE still positions the query at the chunk start.
+            return _SharedReadKV(cache, hidden.shape[-2])
+        return cache
+
+    def wrap(self, index, forward, block, *, cacheless=False):
         try:
             signature = inspect.signature(forward)
         except (TypeError, ValueError) as exc:
@@ -138,37 +240,48 @@ class _Window:
         cache_name = next((name for name in (
             "past_key_values", "past_key_value", "cache", "layer_past", "cache_params"
         ) if name in names), None)
-        if not names or cache_name is None:
+        if not names or (cache_name is None and not cacheless):
             raise UnsupportedRecurrenceError(f"Unsupported recurrent cache interface on {type(block).__name__}")
         hidden_name = names[0]
 
         @wraps(forward)
         def wrapped(*args, **kwargs):
-            if self.replaying:
+            if self.replaying or (self.active_indices is not None and index not in self.active_indices):
                 return forward(*args, **kwargs)
             if self.cancelled and self.cancelled():
                 raise InterruptedError("Pro recurrent generation cancelled")
             if index == self.start:
                 self.calls.clear()
-            if index != self.start + len(self.calls):
+                self.exported.clear()
+            expected = (self.active_indices[len(self.calls)] if self.active_indices is not None
+                        else self.start + len(self.calls))
+            if index != expected:
                 raise RuntimeError("Language decoder did not visit the selected depth window in order")
             bound = signature.bind(*args, **kwargs)
             source = bound.arguments.get(cache_name)
-            caches = self._latent_caches(index, source)
+            producer = self.shared_sources.get(index, index)
+            if not self.torch and producer < self.start:
+                # MLX Gemma3n borrows the physical producer cache for readers;
+                # upstream of the loop its prefix was computed only once.
+                caches = (source,) * (self.passes - 1)
+            else:
+                caches = self._latent_caches(index, source)
             h = bound.arguments[hidden_name]
             if index == self.start:
                 self.anchor = h
             elif h is not self.previous:
                 raise RuntimeError("Unsupported residual connection between recurrent decoder blocks")
+            if cache_name is not None:
+                bound.arguments[cache_name] = self.read_cache(index, source, h)
             try:
-                output = forward(*args, **kwargs)
+                output = forward(*bound.args, **bound.kwargs)
             except BaseException:
                 self.clear()
                 raise
             self.previous = _hidden(output)
             # Retain only masks, positions and conditioning while replaying.
             del bound.arguments[hidden_name]
-            self.calls.append((block, bound, hidden_name, cache_name, caches))
+            self.calls.append((index, block, bound, hidden_name, cache_name, source, caches))
             if index + 1 != self.end:
                 return output
             first = self.previous
@@ -177,13 +290,7 @@ class _Window:
             try:
                 state = state + (first - state) / self.passes
                 for step in range(self.passes - 1):
-                    updated = state
-                    for layer, call, hidden, key, banks in self.calls:
-                        if self.cancelled and self.cancelled():
-                            raise InterruptedError("Pro recurrent generation cancelled")
-                        call.arguments[hidden] = updated
-                        call.arguments[key] = banks[step]
-                        updated = _hidden(layer(*call.args, **call.kwargs))
+                    updated = self._replay_pass(state, step)
                     state = state + (updated - state) / self.passes
                 result = 0.5 * first + 0.5 * state
                 self.completed += 1
@@ -200,6 +307,118 @@ def _replace(stack, owner, name, value):
     old = getattr(owner, name)
     stack.callback(setattr, owner, name, old)
     setattr(owner, name, value)
+
+
+def _method(stack, owner, name, value):
+    """Restore both value and instance-vs-class ownership after cancellation."""
+    if name in vars(owner):
+        stack.callback(setattr, owner, name, getattr(owner, name))
+    else:
+        stack.callback(delattr, owner, name)
+    setattr(owner, name, value)
+
+
+def _scope_torch_generation(stack, target, window):
+    if not hasattr(target, "generation_config"):
+        return
+    custom_reorder = hasattr(target, "_reorder_cache")
+    def reorder(cache, indices):
+        if custom_reorder:
+            raise UnsupportedRecurrenceError("This model uses a custom beam-cache layout")
+        cache.reorder_cache(indices)
+        for bank in window.caches.get(cache, ()):
+            bank.reorder_cache(indices)
+        return cache
+    _method(stack, target, "_reorder_cache", reorder)
+
+    if hasattr(target, "_valid_auto_compile_criteria"):
+        # A captured static graph could retain these request-local wrappers
+        # after they are removed. Use eager generation inside this scope.
+        _method(stack, target, "_valid_auto_compile_criteria", lambda *args, **kwargs: False)
+    if hasattr(target, "_prepare_static_cache"):
+        prepare = target._prepare_static_cache
+        def fresh(*args, **kwargs):
+            # The ordinary generation cache belongs to the unrolled model.
+            # Isolate it even between two static generations in this stage.
+            with ExitStack() as temporary:
+                _method(temporary, target, "_cache", None)
+                return prepare(*args, **kwargs)
+        _method(stack, target, "_prepare_static_cache", fresh)
+
+
+def _install_blocks(stack, decoder, name, layers, torch, window, *, cacheless=False):
+    def evaluate(i, block, forward):
+        if window.active_indices is not None or window.start <= i < window.end:
+            return window.wrap(i, forward, block, cacheless=cacheless)
+        # MLX Gemma readers beyond the repeated window must see the last
+        # execution of the shared producer. The native outer loop otherwise
+        # retained only its first-pass KV tuple or cache reference.
+        source = window.shared_sources[i]
+        signature = inspect.signature(forward)
+        @wraps(forward)
+        def consume(*args, **kwargs):
+            call = signature.bind(*args, **kwargs)
+            if "shared_kv" in signature.parameters:
+                call.arguments["shared_kv"], call.arguments["offset"] = window.exported[source]
+            else:
+                original = call.arguments.get("cache")
+                cache = window.exported[source] if window.start <= source < window.end else original
+                call.arguments["cache"] = window.read_cache(i, cache, next(iter(call.arguments.values())))
+            return forward(*call.args, **call.kwargs)
+        return consume
+
+    indices = list(range(len(layers))) if window.active_indices is not None else list(range(window.start, window.end))
+    indices.extend(i for i, source in window.shared_sources.items()
+                   if not window.start <= i < window.end and
+                   (window.shared_cache_reads or window.start <= source < window.end))
+    if torch:
+        for i in indices:
+            block = layers[i]
+            _method(stack, block, "forward", evaluate(i, block, block.forward))
+        return
+    import mlx.nn as nn
+    class RecurrentBlock(nn.Module):
+        def __init__(self, i, block):
+            super().__init__()
+            self.original = block
+            self.evaluate = evaluate(i, block, block.__call__)
+
+        def __getattr__(self, attribute):
+            try:
+                return super().__getattr__(attribute)
+            except AttributeError:
+                original = self.get("original")
+                if original is None:
+                    raise
+                return getattr(original, attribute)
+
+        def __call__(self, *args, **kwargs):
+            return self.evaluate(*args, **kwargs)
+
+    scoped = list(layers)
+    for i in indices:
+        scoped[i] = RecurrentBlock(i, layers[i])
+    _replace(stack, decoder, name, scoped)
+
+
+def _scope_mllama_layout(stack, decoder, layers, window):
+    from core.recurrent_depth import resolve_depth_window
+    window.active_indices = list(range(window.start, window.end))
+    cross = set(decoder.cross_attention_layers)
+    signature = inspect.signature(decoder.forward)
+
+    def select_active(module, args, kwargs):
+        bound = signature.bind(*args, **kwargs)
+        cache = bound.arguments.get("past_key_values")
+        has_images = bound.arguments.get("cross_attention_states") is not None
+        active = [i for i in range(len(layers)) if i not in cross or has_images or
+                  (cache is not None and cache.get_seq_length(i) > 0)]
+        left, right = resolve_depth_window(len(active))
+        window.active_indices = active[left:right]
+        window.start, window.end = window.active_indices[0], window.active_indices[-1] + 1
+
+    hook = decoder.register_forward_pre_hook(select_active, with_kwargs=True)
+    stack.callback(hook.remove)
 
 
 def _scope_mlx_caches(stack, backend):
@@ -221,7 +440,7 @@ def _scope_mlx_caches(stack, backend):
 
 
 @contextmanager
-def _installed_depth(backend, passes, cancelled, *, verify=True):
+def _installed_depth(backend, passes, cancelled, *, verify=True, report=None, require_vision=False):
     if type(passes) is not int or passes < 1:
         raise ValueError("Recurrent pass count must be a positive integer")
     if passes == 1:
@@ -231,12 +450,18 @@ def _installed_depth(backend, passes, cancelled, *, verify=True):
     model = getattr(backend, "model", None)
     decoder, name, layers, torch = _decoder(model)
     start, end = resolve_depth_window(len(layers))
-    window = _Window(start, end, passes, torch, getattr(decoder, "config", None), cancelled)
+    sources = getattr(decoder, "previous_kvs", None) if not torch else None
+    cache_reads = type(decoder).__module__ == "mlx_lm.models.gemma3n"
+    if cache_reads:
+        sources = decoder.layer_idx_to_cache_idx
+    shared = {i: src for i, src in enumerate(sources or ()) if i != src}
+    window = _Window(start, end, passes, torch, getattr(decoder, "config", None), cancelled,
+                     shared_sources=shared, shared_cache_reads=cache_reads)
     with ExitStack() as stack:
         stack.callback(window.clear)
         if torch:
-            if any(type(layer).__name__ == "MllamaCrossAttentionDecoderLayer" for layer in layers[start:end]):
-                raise UnsupportedRecurrenceError("This window includes an optional Mllama vision-only block")
+            if type(decoder).__name__ == "MllamaTextModel":
+                _scope_mllama_layout(stack, decoder, layers, window)
             if getattr(model, "training", False):
                 raise UnsupportedRecurrenceError("Recurrent generation requires inference-mode Transformers weights")
             getter = getattr(model, "get_base_model", None)
@@ -244,50 +469,34 @@ def _installed_depth(backend, passes, cancelled, *, verify=True):
             generation = getattr(target, "generation_config", None)
             if generation is not None:
                 mode = generation.get_generation_mode()
-                if mode not in ("greedy_search", "sample"):
+                if mode not in ("greedy_search", "sample", "beam_search", "beam_sample"):
                     raise UnsupportedRecurrenceError(f"Recurrent depth cannot reorder or roll back {mode} caches")
                 implementation = getattr(generation, "cache_implementation", None)
-                if implementation not in (None, "dynamic", "dynamic_full", "offloaded"):
+                if implementation not in (None, "dynamic", "dynamic_full", "offloaded", "static",
+                                           "offloaded_static", "hybrid", "sliding_window"):
                     raise UnsupportedRecurrenceError(f"Recurrent depth has no per-pass {implementation} cache")
-            for i in range(start, end):
-                block = layers[i]
-                # Preserve Accelerate's dispatched forward and module hooks.
-                original = block.forward
-                wrapped = window.wrap(i, original, block)
-                if "forward" in vars(block):
-                    stack.callback(setattr, block, "forward", original)
-                else:
-                    stack.callback(delattr, block, "forward")
-                block.forward = wrapped
+            _scope_torch_generation(stack, target, window)
         else:
-            import mlx.nn as nn
-            class RecurrentBlock(nn.Module):
-                def __init__(self, index, original):
-                    super().__init__()
-                    self.original = original
-                    self.evaluate = window.wrap(index, original.__call__, original)
-
-                def __getattr__(self, attribute):
-                    try:
-                        return super().__getattr__(attribute)
-                    except AttributeError:
-                        original = self.get("original")
-                        if original is None:
-                            raise
-                        return getattr(original, attribute)
-
-                def __call__(self, *args, **kwargs):
-                    return self.evaluate(*args, **kwargs)
-
             _scope_mlx_caches(stack, backend)
-            scoped_layers = list(layers)
-            for i in range(start, end):
-                scoped_layers[i] = RecurrentBlock(i, layers[i])
-            _replace(stack, decoder, name, scoped_layers)
+        _install_blocks(stack, decoder, name, layers, torch, window)
+        from core.recurrent_depth_vision import install_vision_depth
+        vision = install_vision_depth(stack, model, passes, cancelled)
+        if require_vision and vision is None:
+            raise UnsupportedRecurrenceError("This visual tower has no supported recurrent block layout")
         yield
+        if require_vision and not vision.completed:
+            raise RuntimeError("Media review did not evaluate the recurrent visual tower")
         if window.completed:
             from core.recurrent_depth import record_depth_execution
-            record_depth_execution(executed=True, actual_passes=passes, window=[start, end])
+            facts = dict(executed=True, actual_passes=passes, window=[window.start, window.end])
+            if window.active_indices is not None:
+                facts["layer_indices"] = list(window.active_indices)
+            if vision is not None and vision.completed:
+                facts["vision"] = dict(status="completed", executed=True, actual_passes=passes,
+                                       window=[vision.start, vision.end])
+            if report is not None:
+                report.update(facts)
+            record_depth_execution(**facts)
         elif verify and not (cancelled and cancelled()):
             raise RuntimeError("Generation did not execute the installed recurrent depth window")
 
