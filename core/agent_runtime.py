@@ -1,9 +1,10 @@
 """Desktop-only chat team. A root and all its descendants share one admission cap."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import copy
 from dataclasses import dataclass, field
+from functools import wraps
 import re
 import threading
 from types import SimpleNamespace
@@ -72,12 +73,34 @@ class _Turn:
     def list_available_tools(self):
         return [*self.team.controller.app.tools.list_available_tools(), *_TEAM_TOOLS]
 
+    def wrap_stream(self, decode):
+        """Refresh this turn's private decoder context after each tool call."""
+        from core.best_work import BEST_WORK_GUIDE
+
+        @wraps(decode)
+        def stream(prompt, *, history, **options):
+            self.app.engine._gui_force_single_stream = not self.pro
+            history = self.context(history, prompt, BEST_WORK_GUIDE)
+            pieces = []
+            with closing(decode(prompt, history=history, **options)) as iterator:
+                for chunk in iterator:
+                    if self.agent.parent:
+                        pieces.append(str(chunk or ""))
+                    yield chunk
+            # The handoff closes the stream early at a tool boundary. Only an
+            # uninterrupted final answer should be relayed to a parent.
+            if not self.agent.interrupt.is_set():
+                self.result = "".join(pieces)
+
+        return stream
+
     def context(self, turns, prompt, guide):
-        self.turns = list(turns)
+        # Keep the handoff's injected guide out of inherited chat history.
+        self.turns = [row for row in turns if row.get("role") != "system" or row.get("content") != guide]
         if not turns or turns[-1].get("role") != "user" or turns[-1].get("content") != prompt:
             self.turns.append({"role": "user", "content": prompt})
         agent = self.agent
-        system = [row["content"] for row in turns if row.get("role") == "system"]
+        system = [row["content"] for row in self.turns if row.get("role") == "system"]
         system.extend([guide, f"You are {agent.name} ({agent.id}), model {agent.model}, parent {agent.parent or 'none'}.",
                        self.team.roster(), "Text model IDs: " + ", ".join(
                            f"{key} ({info.get('short_name') or info.get('name') or key!r})"
@@ -413,6 +436,7 @@ class AgentRuntime:
                                 prompt, history = prepare_awake_request(engine, prompt, agent.history, signal)
                                 agent.history = list(history)
                         turn = _Turn(self, agent, engine)
+                        engine.stream_solve = turn.wrap_stream(engine.stream_solve)
                         stream = stream_best_work_sequential if agent.pro else stream_best_work_legacy
                         iterator = stream(turn, prompt, history=agent.history, cancel_event=signal, **options,
                                           **({"passes": agent.passes} if agent.pro else {}))
