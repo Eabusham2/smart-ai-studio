@@ -12,7 +12,89 @@ import shutil
 import sys
 import threading
 import time
+import weakref
+from contextlib import contextmanager
 from typing import Any, Callable, Dict, Optional, Tuple
+
+
+_context_lock = threading.Lock()
+_active_contexts = {}
+_retained_contexts = weakref.WeakValueDictionary()
+
+
+@contextmanager
+def track_context(engine, cancel_event):
+    """Track a native lane without keeping its weights or idle prefix cache alive."""
+    ticket = object()
+    with _context_lock:
+        _active_contexts[ticket] = (engine, cancel_event)
+    try:
+        yield
+    finally:
+        with _context_lock:
+            del _active_contexts[ticket]
+            try:
+                _retained_contexts[id(engine)] = engine
+            except TypeError:  # A non-weakrefable adapter is tracked only while active.
+                pass
+
+
+def cancel_generation_contexts():
+    """Signal all live decoders; owners release their own KV on iterator close."""
+    with _context_lock:
+        events = [event for _, event in _active_contexts.values()]
+    for event in events:
+        if callable(getattr(event, "set", None)):
+            event.set()
+    return bool(events)
+
+
+def _kv_bytes(value, seen):
+    """Read storage metadata only. Never materialize layer.state or allocate a cache."""
+    if value is None or id(value) in seen:
+        return 0
+    seen.add(id(value))
+    if isinstance(value, (list, tuple, dict)):
+        items = tuple(value.values()) if isinstance(value, dict) else value
+        return sum(_kv_bytes(item, seen) for item in items)
+    # MLX native, quantized and recurrent layers expose their backing arrays.
+    # Prefer those over per-layer sums so aliases across contexts count once.
+    fields = getattr(value, "__dict__", {})
+    buffers = ("keys", "values", "cache", "caches")
+    if any(name in fields for name in buffers):
+        return sum(_kv_bytes(fields.get(name), seen) for name in buffers)
+    return max(0, int(getattr(value, "nbytes", 0)))
+
+
+def _context_allocations():
+    with _context_lock:
+        engines = dict(_retained_contexts.items())
+        engines.update((id(engine), engine) for engine, _ in _active_contexts.values())
+    seen, pids, runtimes = set(), [], set()
+    kv_bytes, complete = 0, True
+    for engine in engines.values():
+        active = getattr(engine, "active_backend", None)
+        backend = getattr(engine, f"{active}_backend", None) or engine
+        runtimes.update((active, getattr(backend, "runtime", None)))
+        provider = getattr(backend, "owned_process_ids", None)
+        if callable(provider):
+            try:
+                pids.extend(provider() or ())
+            except Exception:
+                complete = False
+        try:
+            arena = getattr(backend, "kv_cache_manager", None)
+            kv_bytes += _kv_bytes(getattr(arena, "cache", None), seen)
+            snapshots = getattr(getattr(backend, "_prompt_prefixes", None), "entries", {})
+            for snapshot in tuple(snapshots.values()):
+                kv_bytes += _kv_bytes(snapshot.cache, seen)
+            apc = getattr(getattr(backend, "_vlm_prefixes", None), "_manager", None)
+            for entry in tuple(getattr(apc, "_exact_cache", {}).values()):
+                kv_bytes += _kv_bytes(entry.prompt_cache, seen)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            # A changing or opaque cache is still in the allocator/process footprint.
+            pass
+    return kv_bytes, runtimes, pids, complete
 
 
 class SystemMemoryWatchdog:
@@ -98,7 +180,9 @@ class SystemMemoryWatchdog:
         owned_rss_gb = 0.0
         owned_footprint_gb = 0.0
         owned_process_count = 0
-        owned_memory_complete = True
+        kv_bytes, runtimes, context_pids, owned_memory_complete = _context_allocations()
+        if context_pids:
+            owned_pids = [*(owned_pids or ()), *context_pids]
         if owned_pids:
             try:
                 import psutil
@@ -163,9 +247,30 @@ class SystemMemoryWatchdog:
             # event. The watchdog can still enforce the measured process cap.
             pass
 
-        total_allocated_gb = app_footprint_gb + owned_footprint_gb
+        # RSS/physical footprint, MLX active tensors (including opaque VLM/MTP
+        # caches) and measured KV overlap. Use the largest live measurement as
+        # a floor, not a second charge for each agent's copy of shared weights.
+        mlx_in_use = runtimes.intersection(("mlx", "mlx_lm", "mlx_vlm", "mlx_repo_vlm", "jang_vlm"))
+        tensors_gb = max(kv_bytes / (1024 ** 3), model_active_gb if mlx_in_use else 0.0)
+        app_usage_gb = max(app_footprint_gb, tensors_gb)
+        # Dedicated GPU allocations, unlike unified memory, are outside RSS.
+        # Query only already-initialized runtimes, not global device usage.
+        if platform.system() != "Darwin":
+            try:
+                if mlx_in_use and model_active_gb and mx.default_device() == mx.gpu and not mx.metal.is_available():
+                    app_usage_gb = app_footprint_gb + tensors_gb
+            except (AttributeError, RuntimeError, ValueError):
+                pass
+            cuda = getattr(sys.modules.get("torch"), "cuda", None)
+            try:
+                if runtimes.intersection(("torch", "cuda", "transformers_auto")) and cuda and cuda.is_initialized():
+                    app_usage_gb += sum(cuda.memory_allocated(i) for i in range(cuda.device_count())) / (1024 ** 3)
+            except (AttributeError, RuntimeError, ValueError):
+                pass
+        total_allocated_gb = app_usage_gb + owned_footprint_gb
 
         return {
+            "kv_cache_bytes": kv_bytes,
             "app_rss_gb": round(app_rss_gb, 2),
             "app_footprint_gb": round(app_footprint_gb, 2),
             "owned_process_rss_gb": round(owned_rss_gb, 2),
@@ -228,7 +333,8 @@ class SystemMemoryWatchdog:
             "used_gb": breakdown["system_used_gb"],
             "free_gb": breakdown["system_free_gb"],
             "used_percent": breakdown["system_percent"],
-            "process_rss_gb": breakdown["total_allocated_gb"],
+            "process_rss_gb": breakdown["total_allocated_bytes"] / (1024 ** 3),
+            "kv_cache_bytes": breakdown["kv_cache_bytes"],
             "app_rss_gb": breakdown["app_rss_gb"],
             "app_footprint_gb": breakdown.get("app_footprint_gb", breakdown["app_rss_gb"]),
             "owned_process_rss_gb": breakdown.get("owned_process_rss_gb", 0.0),

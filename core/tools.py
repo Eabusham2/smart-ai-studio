@@ -88,6 +88,8 @@ class AgentToolRegistry:
             {"name": "math_calculate", "description": "Solves symbolic math, equations, derivatives, integrals, and arithmetic.", "parameters": {"expression": "string"}},
             {"name": "calculate", "description": "Solves arithmetic, math formulas, equations, derivatives, integrals, and scientific calculations.", "parameters": {"expression": "string"}},
             {"name": "system_monitor", "description": "Returns host CPU, RAM, OS, Disk, and VRAM hardware telemetry.", "parameters": {}},
+            {"name": "process_list", "description": "List active processes and resource use.", "parameters": {}},
+            {"name": "mcp_list_tools", "description": "List connected MCP servers and tools.", "parameters": {}},
             {"name": "sql_query", "description": "Executes a SELECT query on the episodic SQLite database.", "parameters": {"query": "string"}},
             {"name": "json_csv_analyzer", "description": "Parses and summarizes a JSON or CSV data file.", "parameters": {"path": "string"}},
             {"name": "read_chat_history", "description": "Searches past conversation transcripts and episodic memory.", "parameters": {"query": "optional string", "limit": "optional int"}},

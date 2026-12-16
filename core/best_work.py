@@ -353,12 +353,17 @@ def stream_best_work_legacy(controller, prompt, history=None, cancel_event=None,
     engine = controller.app.engine
     original_prompt = str(prompt)
     turns = [turn.copy() for turn in (history or [])]
-    if not any(turn.get("role") == "system" and turn.get("content") == BEST_WORK_GUIDE for turn in turns):
+    # Desktop agents reuse the selected-action handoff (including permissions
+    # and duplicate suppression), even when branch selection is disabled.
+    agent = getattr(controller, "agent_turn", None)
+    if agent is not None:
+        authorization_prompt = agent.authorization_prompt
+    elif not any(turn.get("role") == "system" and turn.get("content") == BEST_WORK_GUIDE for turn in turns):
         turns.insert(0, {"role": "system", "content": BEST_WORK_GUIDE})
-    executed = set()
+    executed = agent.executed if agent is not None else set()
     state_names = ("_gui_force_single_stream", "_best_work_stop_at_tools", "_best_work_raw_winner", "_best_work_route_with_history")
     previous = {name: getattr(engine, name, False) for name in state_names}
-    engine._gui_force_single_stream = False
+    engine._gui_force_single_stream = bool(agent is not None and not agent.pro)
     engine._best_work_stop_at_tools = True
     engine._best_work_raw_winner = True
     controller.last_best_work_metadata = {}
@@ -372,7 +377,9 @@ def stream_best_work_legacy(controller, prompt, history=None, cancel_event=None,
                 status_callback({"kind": "routing", "stage": stage + 1})
             detector = ToolBoundaryStopper()
             emitted = 0
-            options = {"history": turns, "cancel_event": cancel_event}
+            # Refresh the team roster and live limit after every real call.
+            active_turns = agent.context(turns, prompt, BEST_WORK_GUIDE) if agent is not None else turns
+            options = {"history": active_turns, "cancel_event": cancel_event}
             # Production wrappers expose these signatures; small external
             # adapters can keep their original stream API.
             import inspect
@@ -403,6 +410,8 @@ def stream_best_work_legacy(controller, prompt, history=None, cancel_event=None,
             before, action, _tail = split_selected_action(detector.text)
             if action is None:
                 visible = visible_prefix(detector.text, finished=True)
+                if agent is not None:
+                    agent.result = visible
                 if len(visible) > emitted:
                     yield visible[emitted:]
                 return

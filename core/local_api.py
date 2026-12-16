@@ -29,6 +29,13 @@ class APIError(ValueError):
 
 
 DEFAULT_API_MEMORY_LIMIT_GB = 14.5
+MAX_CONCURRENT_AGENTS = 32  # Bound the local listener and its worker threads.
+
+
+def validate_concurrency(value):
+    if type(value) is not int or not 1 <= value <= MAX_CONCURRENT_AGENTS:
+        raise ValueError(f"Enter a whole number from 1 to {MAX_CONCURRENT_AGENTS} for max concurrent agents.")
+    return value
 
 
 def validate_memory_limit(value):
@@ -829,7 +836,8 @@ class _HTTPServer(ThreadingHTTPServer):
 
     def __init__(self, address, handler, owner):
         self.owner = owner
-        self._connections = threading.BoundedSemaphore(32)
+        # Keep health checks and a busy response available even at the limit.
+        self._connections = threading.BoundedSemaphore(max(32, owner.max_concurrent_agents + 4))
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(address, handler)
@@ -852,7 +860,7 @@ class _HTTPServer(ThreadingHTTPServer):
 
 
 class LocalModelAPIServer:
-    """Serve one loaded model, with at most one active inference callback.
+    """Serve one loaded model with a bounded number of independent requests.
 
     ``generate(request, cancel_event)`` yields text or ``GenerationChunk``.
     ``model_info()`` returns a model dict with ``id`` (and optional ``aliases``),
@@ -861,7 +869,8 @@ class LocalModelAPIServer:
     must not unload/reuse its model before it returns True.
     """
     def __init__(self, generate, model_info, *, host="127.0.0.1", port=1234, api_key="",
-                 busy=None, count_tokens=None, max_body_bytes=8 * 1024 * 1024, max_output_bytes=16 * 1024 * 1024):
+                 busy=None, count_tokens=None, max_concurrent_agents=1, generation_slots=None,
+                 max_body_bytes=8 * 1024 * 1024, max_output_bytes=16 * 1024 * 1024):
         host = str(host).strip()
         if host == "localhost":
             host = "127.0.0.1"
@@ -874,6 +883,8 @@ class LocalModelAPIServer:
         if type(port) is not int or not 0 <= port <= 65535:
             raise ValueError("Port must be between 0 and 65535.")
         self.generate, self.model_info, self.busy, self.count_tokens = generate, model_info, busy, count_tokens
+        self.max_concurrent_agents = validate_concurrency(max_concurrent_agents)
+        self._slots = generation_slots
         self.host, self.port, self.api_key = host, port, str(api_key)
         self.max_body_bytes, self.max_output_bytes = max_body_bytes, max_output_bytes
         self._http, self._thread = None, None
@@ -926,12 +937,20 @@ class LocalModelAPIServer:
         with self._lock:
             if self._stopping.is_set():
                 raise APIError(503, "The API server is stopping.", "server_error")
-            if self._jobs or (callable(self.busy) and self.busy()):
+            if len(self._jobs) >= self.max_concurrent_agents or (callable(self.busy) and self.busy()):
                 raise APIError(409, "The model is busy. Retry when the current request or desktop operation finishes.", "server_error", "model_busy")
             if not self.model_info():
                 raise APIError(503, "Load a text model in Smart AI Studio first.", "server_error", "model_not_loaded")
             job = _Job()
+            if self._slots is not None and not self._slots.try_acquire():
+                raise APIError(409, "All generation slots are in use.", "server_error", "model_busy")
             self._jobs.add(job)
+        def finish():
+            with self._lock:
+                self._jobs.discard(job)
+                if self._slots is not None:
+                    self._slots.release()
+            job.done.set()
         def put(value):
             while not job.cancel.is_set():
                 try:
@@ -957,11 +976,13 @@ class LocalModelAPIServer:
                 finally:
                     # Removal is after generator.close: the model must remain
                     # leased while an owner thread cleans up its lazy cache.
-                    with self._lock:
-                        self._jobs.discard(job)
-                    job.done.set()
-        job.thread = threading.Thread(target=run, name="smartai-api-inference", daemon=True)
-        job.thread.start()
+                    finish()
+        try:
+            job.thread = threading.Thread(target=run, name="smartai-api-inference", daemon=True)
+            job.thread.start()
+        except BaseException:
+            finish()
+            raise
         return job
 
     def _count(self, request):

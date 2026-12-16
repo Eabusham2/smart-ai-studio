@@ -115,7 +115,7 @@ def speed_busy_reason(app: Any) -> str:
         "_model_unload_in_progress", "_model_unload_pending", "_strata_unload_pending", "_native_unload_pending",
     )):
         return "Wait for model unloading to finish before tuning."
-    if getattr(app, "is_generating", False):
+    if getattr(app, "is_generating", False) or getattr(getattr(app, "agent_runtime", None), "busy", False):
         return "Finish the current chat or learning task before tuning."
     if getattr(getattr(app, "multimodal", None), "busy", False):
         return "Finish the current media task before tuning."

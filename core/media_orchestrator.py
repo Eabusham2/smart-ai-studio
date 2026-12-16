@@ -791,7 +791,19 @@ class MediaController:
 
     def stream_solve(self, prompt, history=None, cancel_event=None, progress_callback=None,
                      best_work_enabled=False, status_callback=None, route_with_history=False,
-                     best_work_passes=None):
+                     best_work_passes=None, *, authorization_prompt=None):
+        # Desktop team turns can wait on a child that needs this controller's
+        # media tools. Acquire the media lock only for actual tool calls.
+        team = getattr(self.app, "agent_runtime", None)
+        if team is not None and authorization_prompt is not None:
+            panel = self.app.agent_panel
+            yield from team.stream_solve(
+                self, prompt, history=history, cancel_event=cancel_event,
+                best_work_enabled=best_work_enabled, best_work_passes=best_work_passes,
+                progress_callback=progress_callback, status_callback=status_callback,
+                route_with_history=route_with_history, authorization_prompt=authorization_prompt,
+                subagent_pro=panel.pro, subagent_passes=panel.passes)
+            return
         with self.lock:
             self._depth += 1
             self.busy = True

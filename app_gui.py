@@ -741,6 +741,8 @@ class SmartAIChatbotApp:
             ai_text = f"{ai_ram:.1f} GiB" if mem.get("process_memory_known", True) else "unavailable"
             host_text = (f"{sys_used:.1f}/{sys_total:.0f} GiB" if mem.get("system_memory_known", True)
                          else "unavailable")
+            if mem.get("kv_cache_bytes") and mem.get("process_memory_known", True):
+                ai_text += f" (KV {mem['kv_cache_bytes'] / 1024**2:.1f} MiB)"
             text = f"💾 AI RAM: {ai_text} | Total RAM: {host_text}"
 
             self.lbl_vram.configure(text=text)
@@ -756,6 +758,10 @@ class SmartAIChatbotApp:
             if self._ui_poll_closed:
                 return
             try:
+                panel = getattr(self, "agent_panel", None)
+                if panel and panel.changed.is_set() and time.monotonic() >= panel.next_refresh:
+                    panel.next_refresh = time.monotonic() + .08
+                    panel.refresh()
                 # Bound each drain so a fast model cannot starve user input.
                 for _ in range(128):
                     evt, data = self._event_queue.get_nowait()
@@ -1388,6 +1394,10 @@ class SmartAIChatbotApp:
                 self.watchdog.stop_monitoring()
             if hasattr(self, "cancel_event"):
                 self.cancel_event.set()
+            if getattr(self, "agent_runtime", None) and self.agent_runtime.busy:
+                self.agent_runtime.stop()
+                self.root.after(100, self._on_close_app)
+                return
             setup_cancel = getattr(self, "_model_load_cancel_event", None)
             if setup_cancel is not None:
                 setup_cancel.set()
@@ -1413,6 +1423,9 @@ class SmartAIChatbotApp:
     #  MASTER UI STRUCTURE
     # ─────────────────────────────────────────────────────
     def _build_ui(self):
+        from core.gui_agents import AgentPanel
+        self.agent_panel = AgentPanel(self, sys.modules[__name__])
+        self.agent_runtime = self.agent_panel.runtime
         self.main_container = tk.Frame(self.root, bg=self.C["bg_app"])
         self.main_container.pack(fill="both", expand=True)
 
@@ -1421,6 +1434,7 @@ class SmartAIChatbotApp:
 
         # 2. SLIDE-OUT RESOURCE VIEWER (Hidden by default)
         self._build_resource_viewer()
+        self.chat_workspace = self.agent_panel.mount()
 
         # 3. BOTTOM INPUT AREA (Packed on bottom FIRST so it is ALWAYS 100% visible!)
         self._build_bottom_input_area()
@@ -1433,7 +1447,7 @@ class SmartAIChatbotApp:
 
         # 6. CENTER WORKSPACE (Single Chat Feed + Optional Side-by-Side AI Canvas)
         self.content_paned = tk.PanedWindow(
-            self.main_container, orient="horizontal", bg=self.C["border"],
+            self.chat_workspace, orient="horizontal", bg=self.C["border"],
             sashwidth=4, bd=0
         )
         self.content_paned.pack(fill="both", expand=True, padx=16, pady=(4, 6))
@@ -1521,6 +1535,7 @@ class SmartAIChatbotApp:
         if self.workspace_dir:
             self.btn_remove_folder.pack(side="left", padx=(2, 0))
         self.btn_remove_folder.bind("<Button-1>", lambda e: self._on_remove_workspace_folder())
+        self.agent_panel.toolbar(left_box)
 
         # Right Section: Status Chips + Action Buttons
         right_box = tk.Frame(self.hud_bar, bg=self.C["bg_hud"])
@@ -2851,7 +2866,7 @@ class SmartAIChatbotApp:
     # ─────────────────────────────────────────────────────
     def _build_bottom_input_area(self):
         self.input_container = tk.Frame(
-            self.main_container, bg=self.C["bg_input"],
+            self.chat_workspace, bg=self.C["bg_input"],
             bd=0, highlightthickness=0
         )
         self.input_container.pack(fill="x", side="bottom", padx=20, pady=(0, 10))
@@ -3163,7 +3178,7 @@ class SmartAIChatbotApp:
     #  ATTACHMENT & QUEUE BARS
     # ─────────────────────────────────────────────────────
     def _build_attachment_bar(self):
-        self.attachment_bar = tk.Frame(self.main_container, bg=self.C["bg_card"], height=30)
+        self.attachment_bar = tk.Frame(self.chat_workspace, bg=self.C["bg_card"], height=30)
         self.lbl_attached_file = tk.Label(
             self.attachment_bar, text="📎 Attached File: None", font=_FONT_SMALL,
             bg=self.C["bg_card"], fg=self.C["accent_cyan"], padx=10, pady=2,
@@ -3180,7 +3195,7 @@ class SmartAIChatbotApp:
         btn_remove_attach.pack(side="left", padx=(0, 20))
 
     def _build_queue_bar(self):
-        self.queue_bar = tk.Frame(self.main_container, bg=self.C["bg_hud"], height=32)
+        self.queue_bar = tk.Frame(self.chat_workspace, bg=self.C["bg_hud"], height=32)
 
         self.lbl_queue_indicator = tk.Label(
             self.queue_bar, text="📋 Pending Tasks: None", font=_FONT_TINY_BOLD,
@@ -3367,6 +3382,8 @@ class SmartAIChatbotApp:
     #  SINGLE RESET & REINSTALL
     # ─────────────────────────────────────────────────────
     def _on_reset_and_reinstall_single_confirm(self):
+        if getattr(getattr(self, "agent_runtime", None), "busy", False):
+            return
         if getattr(getattr(self, "multimodal", None), "busy", False):
             self._append_ai_message("A media tool is using this model session. Finish or cancel it before switching or unloading.")
             return
@@ -3948,6 +3965,8 @@ class SmartAIChatbotApp:
 
     def _on_toggle_load_unload(self, *, _skip_download: bool = False, _legacy_adapter_path=None,
                                _legacy_adapter_format=None):
+        if getattr(getattr(self, "agent_runtime", None), "busy", False):
+            return
         worker = getattr(self, "_generation_worker", None)
         if getattr(self, "is_generating", False) or (worker is not None and worker.is_alive()):
             return
@@ -4364,6 +4383,8 @@ class SmartAIChatbotApp:
             self._scroll_chat_to_bottom()
 
     def _on_switch_model_tab(self, target_tab_id: str):
+        if getattr(getattr(self, "agent_runtime", None), "busy", False):
+            return
         worker = getattr(self, "_generation_worker", None)
         if (getattr(self, "is_generating", False) or (worker is not None and worker.is_alive())
                 or getattr(self, "_model_load_in_progress", False)):
@@ -4423,6 +4444,8 @@ class SmartAIChatbotApp:
         queues[self.active_tab_id] = getattr(self, "prompt_queue", [])
         self._model_prompt_queues = queues
         self.prompt_queue = queues.setdefault(target_tab_id, [])
+        if getattr(self, "agent_panel", None):
+            self.agent_panel.reset()
         self.active_tab_id = target_tab_id
         self._generation_epoch = getattr(self, "_generation_epoch", 0) + 1
         self._chat_follow_tail = True
@@ -4541,18 +4564,27 @@ class SmartAIChatbotApp:
                 messagebox.showerror("Chat Export", str(error))
 
     def _on_memory_pressure_emergency(self, status: Dict[str, Any]):
+        if not self._memory_limit_enabled or not self.is_model_loaded:
+            return
+        process_gb = float(status.get("process_rss_gb", 0.0) or 0.0)
+        cap = float(self._memory_limit_gb)
+        model = getattr(self, "models_config", {}).get(getattr(self, "active_tab_id", None), {})
+        cap_reached = process_gb >= cap and model.get("model_type", "text") == "text"
+        critical = status.get("used_percent", 0.0) >= 99.0 and status.get("free_gb", 1.0) < 0.10
+        if cap_reached or critical:
+            from core.memory_watchdog import cancel_generation_contexts
+            stopping = cancel_generation_contexts()
+            agents = getattr(self, "agent_runtime", None)
+            if agents is not None:
+                agents.stop()
+            if getattr(self, "is_generating", False):
+                self.cancel_event.set()
         runtime = getattr(getattr(self.engine, "controller_backend", None), "runtime", None)
         if ((runtime == "strata" or (runtime == "tensorfold_mlx" and tensorfold_platform()))
                 or getattr(getattr(self.engine, "gguf_backend", None), "runtime", None) == "prism_speculative"):
             # The external native process is counted by the owned-PID provider.
             # Honor the user's enabled cap while allowing cancellation to unblock
             # an active HTTP request before the background unload takes its lock.
-            if not self._memory_limit_enabled or not self.is_model_loaded:
-                return
-            process_gb = float(status.get("process_rss_gb", 0.0) or 0.0)
-            cap = float(self._memory_limit_gb)
-            cap_reached = process_gb >= cap
-            critical = status.get("used_percent", 0.0) >= 99.0 and status.get("free_gb", 1.0) < 0.10
             if cap_reached or critical:
                 if not getattr(self, "_model_unload_in_progress", False):
                     reason = (f"Studio and its native runtime reached the {cap:.1f} GiB RAM limit ({process_gb:.1f} GiB)."
@@ -4564,12 +4596,13 @@ class SmartAIChatbotApp:
         SystemMemoryWatchdog.reclaim_process_memory()
         self._update_memory_hud_badge()
 
-        # Only unload if system is at absolute critical limit (>99.0%) and not actively generating
-        used_pct = status.get("used_percent", 0.0)
-        free_gb = status.get("free_gb", 1.0)
-        if used_pct >= 99.0 and free_gb < 0.10 and not getattr(self, "is_generating", False) and getattr(self, "is_model_loaded", False):
-            active_info = self.models_config.get(self.active_tab_id, {})
-            active_type = str(active_info.get("model_type", "text") or "text").lower()
+        # Allow native iterators to release private KV before unloading shared weights.
+        if cap_reached or critical:
+            worker = getattr(self, "_generation_worker", None)
+            if (stopping or getattr(agents, "busy", False) or getattr(self, "is_generating", False)
+                    or (worker and worker.is_alive())):
+                return
+            active_type = str(model.get("model_type", "text") or "text").lower()
             try:
                 if active_type == "text":
                     self.engine.unload_model()
@@ -4586,14 +4619,9 @@ class SmartAIChatbotApp:
             self._update_model_action_buttons()
             self._update_input_lock_state()
             self._update_resource_view_metrics()
-            used_gb = status.get("used_gb", 0.0)
-            total_gb = status.get("total_gb", 16.0)
-            proc_gb = status.get("process_rss_gb", 0.0)
-            self._append_ai_message(
-                f"🛡️ **System Memory Watchdog**: Total host RAM utilization reached {used_pct:.1f}% "
-                f"({used_gb:.1f} GiB / {total_gb:.1f} GiB; app process: {proc_gb:.1f} GiB).\n\n"
-                f"• Cleaned transient caches to preserve responsiveness while keeping model ready."
-            )
+            reason = (f"AI RAM reached the {cap:.1f} GiB limit ({process_gb:.1f} GiB)."
+                      if cap_reached else "The system reached critical RAM pressure.")
+            self._append_ai_message(f"🛡️ {reason} Model placed on standby.")
 
     def _on_remove_workspace_folder(self):
         self.workspace_dir = None
@@ -5073,6 +5101,9 @@ class SmartAIChatbotApp:
         self.txt_input.delete("1.0", "end")
         self._recompute_input_height(is_focused=True)
 
+        if getattr(getattr(self, "agent_runtime", None), "main_running", False):
+            self.agent_runtime.steer("main", steer_text)
+            return
         self._pending_steer = steer_text
         if self.is_generating:
             self._append_steer_directive(steer_text)
@@ -5771,6 +5802,8 @@ class SmartAIChatbotApp:
                     options.update(best_work_enabled=True, progress_callback=_branch_progress,
                                    status_callback=_decision, route_with_history=route_with_history,
                                    best_work_passes=getattr(self.settings, "best_work_passes", 2))
+                if getattr(self, "agent_runtime", None):
+                    options["authorization_prompt"] = user_prompt
                 iterator = self.multimodal.stream_solve(full_msg,
                     history=curr_history, cancel_event=self.cancel_event, **options
                 )
@@ -6060,6 +6093,8 @@ class SmartAIChatbotApp:
         self._generation_worker.start()
 
     def _on_stop_generation(self):
+        if getattr(self, "agent_runtime", None):
+            self.agent_runtime.stop()
         self.cancel_event.set()
         controller = getattr(self.engine, "controller_backend", None)
         if getattr(controller, "runtime", None) == "tensorfold_mlx" and tensorfold_platform():
@@ -6217,12 +6252,16 @@ class SmartAIChatbotApp:
             self.lbl_res_adapter_updates.configure(text="• " + label)
 
     def _on_clear_chat(self):
+        if getattr(getattr(self, "agent_runtime", None), "busy", False):
+            return
         worker = getattr(self, "_generation_worker", None)
         if getattr(self, "is_generating", False) or (worker is not None and worker.is_alive()):
             return
         learning = getattr(getattr(self, "engine", None), "awake_consolidator", None)
         if getattr(self, "_sleep_consolidating", False) or getattr(learning, "is_consolidating", False):
             return
+        if getattr(self, "agent_panel", None):
+            self.agent_panel.reset()
         from core.gui_thinking import clear_display_state
         clear_display_state(self)
         self._generation_epoch = getattr(self, "_generation_epoch", 0) + 1
@@ -6313,6 +6352,8 @@ assert glyph_res["invariants_passed"] == True
         pass_entry.bind("<Return>", lambda _event: _apply_passes())
         from core.responsive_toolbar import install_wrapping_controls
         install_wrapping_controls(pass_controls)
+        if getattr(self, "agent_panel", None):
+            self.agent_panel.branch_controls(modal)
 
         # Telemetry HUD Row
         hud_row = tk.Frame(modal, bg=self.C["bg_hud"])
@@ -6967,6 +7008,7 @@ assert glyph_res["invariants_passed"] == True
                 txt_cons_log.insert("end", "\nSelect and load a trainable backend, then reopen this panel.\n")
                 return
             if (self.is_generating or self.multimodal.busy or getattr(self, "_model_load_in_progress", False)
+                    or getattr(getattr(self, "agent_runtime", None), "busy", False)
                     or getattr(self, "_speed_ui_running", False) or getattr(self.engine, "speed_tuning_active", False)
                     or getattr(self, "_sleep_consolidating", False)):
                 txt_cons_log.insert("end", "\nFinish the current model operation before starting sleep.\n")
@@ -7108,7 +7150,7 @@ assert glyph_res["invariants_passed"] == True
         """Displays interactive granular memory telemetry modal (App vs Model vs System RAM)."""
         modal = tk.Toplevel(self.root)
         modal.title("💾 System & AI Model Memory Telemetry")
-        fit_window_to_screen(modal, 680, 520, min_width=640, min_height=440)
+        fit_window_to_screen(modal, 680, 580, min_width=640, min_height=440)
         modal.configure(bg=self.C["bg_app"])
         modal.transient(self.root)
         modal.grab_set()
@@ -7134,8 +7176,11 @@ assert glyph_res["invariants_passed"] == True
                 host = (f"{mem['system_used_gb']:.1f} / {mem['system_total_gb']:.1f} GiB "
                         f"({mem['system_percent']:.1f}%), {mem['system_free_gb']:.1f} GiB available"
                         if mem.get("system_memory_known", True) else "unavailable")
+                kv_text = (f"{mem['kv_cache_bytes'] / 1024**2:.1f} MiB measured"
+                           if mem.get("kv_cache_bytes") else "not reported separately")
                 text = (
                     f"• AI RAM total               : {app_total}\n"
+                    f"• Agent KV (included)        : {kv_text}\n"
                     f"• App footprint              : {mem.get('app_footprint_gb', mem['app_rss_gb']):.2f} GiB\n"
                     f"• Owned workers              : {mem.get('owned_process_footprint_gb', 0):.2f} GiB "
                     f"({mem.get('owned_process_count', 0)} processes)\n"

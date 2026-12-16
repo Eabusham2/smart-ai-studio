@@ -12,11 +12,18 @@ def api_serving(app):
     return bool(controller is not None and controller.reserves_model)
 
 
-def desktop_busy_reason(app):
+def _shares_chat(app):
+    # Older embedders without AgentRuntime bypass the shared generation gate.
+    return getattr(app, "agent_runtime", None) is not None
+
+
+def desktop_busy_reason(app, *, allow_chat=False):
+    if not allow_chat and getattr(getattr(app, "agent_runtime", None), "busy", False):
+        return "Finish or cancel active agents before starting the API server."
     for flag in ("is_generating", "_model_load_in_progress", "_model_unload_in_progress",
                  "_model_unload_pending", "_strata_unload_pending", "_native_unload_pending",
                  "_sleep_consolidating", "_speed_ui_running"):
-        if getattr(app, flag, False):
+        if getattr(app, flag, False) and not (allow_chat and flag == "is_generating"):
             return "Finish or cancel the current model operation before starting the API server."
     engine = getattr(app, "engine", None)
     if (getattr(engine, "speed_tuning_active", False)
@@ -24,12 +31,12 @@ def desktop_busy_reason(app):
             or getattr(getattr(app, "multimodal", None), "busy", False)):
         return "Finish the current model, learning, or media task first."
     worker = getattr(app, "_generation_worker", None)
-    if worker is not None and worker.is_alive():
+    if not allow_chat and worker is not None and worker.is_alive():
         return "Wait for the model worker to finish."
     evaluation = getattr(app, "_eval_proc", None)
     if evaluation is not None and evaluation.poll() is None:
         return "Finish or cancel evaluation first."
-    if getattr(app, "prompt_queue", ()) or any((getattr(app, "_model_prompt_queues", None) or {}).values()):
+    if not allow_chat and (getattr(app, "prompt_queue", ()) or any((getattr(app, "_model_prompt_queues", None) or {}).values())):
         return "Finish or clear queued prompts first."
     return ""
 
@@ -47,6 +54,8 @@ class LocalAPIUI:
         self._paused_watchdog = None
         self.memory_limit_defaults = {"enabled": False, "limit_gb": DEFAULT_API_MEMORY_LIMIT_GB}
         self._memory_enabled_var = None
+        self.max_concurrent_agents = 1
+        self._agents_var = None
         self._status = "Load a text model, then start serving it to other programs."
         self.host = os.getenv("SMARTAI_API_HOST", "127.0.0.1")
         self.port = os.getenv("SMARTAI_API_PORT", "1234")
@@ -67,7 +76,8 @@ class LocalAPIUI:
         )
         self.app.btn_local_api.pack(side="left", padx=2)
 
-    def start(self, *, host=None, port=None, api_key=None, memory_limit_enabled=None, memory_limit_gb=None):
+    def start(self, *, host=None, port=None, api_key=None, memory_limit_enabled=None, memory_limit_gb=None,
+              max_concurrent_agents=None):
         if self.reserves_model:
             return False
         reason = desktop_busy_reason(self.app)
@@ -76,7 +86,15 @@ class LocalAPIUI:
             self._render()
             return False
         from core.local_api_engine import LoadedModelAdapter
-        from core.local_api import LocalModelAPIServer, validate_memory_limit
+        from core.local_api import LocalModelAPIServer, validate_concurrency, validate_memory_limit
+        from core.generation_sessions import slots_for
+        count = self.max_concurrent_agents if max_concurrent_agents is None else max_concurrent_agents
+        try:
+            count = validate_concurrency(int(count.strip()) if isinstance(count, str) and count.strip().isdecimal() else count)
+        except ValueError as error:
+            self._status = str(error)
+            self._render()
+            return False
         limit = dict(self.memory_limit_defaults)
         try:
             if memory_limit_enabled is not None:
@@ -93,9 +111,13 @@ class LocalAPIUI:
         # Keep the app's pass count as the default when a client opts in.
         settings = getattr(self.app, "settings", None)
         pro_defaults = {"best_work_passes": getattr(settings, "best_work_passes", 2)}
+
+        def busy():
+            return desktop_busy_reason(self.app, allow_chat=_shares_chat(self.app))
+
         adapter = factory(
             self.app.engine, selected_model=lambda: self.app.models_config.get(self.app.active_tab_id, {}),
-            busy=lambda: desktop_busy_reason(self.app), pro_defaults=pro_defaults,
+            busy=busy, pro_defaults=pro_defaults, max_concurrent_agents=count,
             memory_limit_defaults=limit, owned_processes_provider=getattr(self.app, "_owned_runtime_pids", None),
         )
         model = adapter.model_info()
@@ -103,6 +125,7 @@ class LocalAPIUI:
             self._status = "Select and load a text model with the Load button first."
             self._render()
             return False
+        slots = slots_for(self.app.engine)
         try:
             self.host = str(self.host if host is None else host).strip()
             self.port = str(self.port if port is None else port).strip()
@@ -110,19 +133,25 @@ class LocalAPIUI:
             server = (self.server_factory or LocalModelAPIServer)(
                 adapter.generate, adapter.model_info, host=self.host,
                 port=int(self.port), api_key=self.api_key, count_tokens=adapter.count_tokens,
-                busy=lambda: desktop_busy_reason(self.app),
+                busy=busy, max_concurrent_agents=count, generation_slots=slots,
             )
             watchdog = getattr(self.app, "watchdog", None)
-            if watchdog is not None and getattr(watchdog, "_running", False):
+            if not _shares_chat(self.app) and watchdog is not None and getattr(watchdog, "_running", False):
                 self._paused_watchdog = watchdog
                 self.app._sync_memory_watchdog(force_stop=True)
+            slots.configure(count)
             server.start()
         except Exception as error:
+            slots.configure(None)
             self._resume_desktop_watchdog()
             self._status = f"Could not start API server: {error}"
             self._render()
             return False
         self.server = server
+        self._slots = slots
+        self.max_concurrent_agents = count
+        if self._agents_var is not None:
+            self._agents_var.set(str(count))
         self.memory_limit_defaults = limit
         if self._memory_enabled_var is not None:
             self._memory_enabled_var.set(limit["enabled"])
@@ -135,7 +164,7 @@ class LocalAPIUI:
         if self.server is None or self._stopping:
             return
         self._stopping = True
-        self._status = "Stopping server and cancelling the active request…"
+        self._status = "Stopping server and cancelling active requests…"
         self._render()
         server = self.server
 
@@ -172,6 +201,7 @@ class LocalAPIUI:
             self.app.root.after(200, lambda: self._finish_stop(server, not server.active_requests))
             return
         self.server = None
+        self._slots.configure(None)
         self._stopping = False
         self._resume_desktop_watchdog()
         self._status = "API server stopped. The model is still loaded and ready in Studio."
@@ -210,13 +240,14 @@ class LocalAPIUI:
         import tkinter as tk
         from tkinter import ttk
         from core.gui_geometry import fit_window_to_screen
+        from core.local_api import MAX_CONCURRENT_AGENTS
         if self._dialog is not None and self._dialog.winfo_exists():
             self._dialog.lift()
             return
         dialog = self._dialog = tk.Toplevel(self.app.root)
         dialog.title("Local model API")
         dialog.transient(self.app.root)
-        fit_window_to_screen(dialog, 650, 565, min_width=540, min_height=515)
+        fit_window_to_screen(dialog, 650, 650, min_width=540, min_height=565)
         frame = ttk.Frame(dialog, padding=16)
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text="Use your loaded model in other apps", font=("Arial", 16, "bold")).pack(anchor="w")
@@ -237,6 +268,17 @@ class LocalAPIUI:
             self._entries.append(entry)
         ttk.Label(frame, text="127.0.0.1 serves this computer. For your LAN, use 0.0.0.0 and set an API key.",
                   wraplength=580).pack(anchor="w", pady=5)
+        if self._agents_var is None:
+            self._agents_var = tk.StringVar(self.app.root, value=str(self.max_concurrent_agents))
+        agents = ttk.Frame(frame)
+        agents.pack(fill="x", pady=(6, 2))
+        ttk.Label(agents, text="Max concurrent agents", width=29).pack(side="left")
+        picker = ttk.Spinbox(agents, from_=1, to=MAX_CONCURRENT_AGENTS, width=6, textvariable=self._agents_var)
+        picker.pack(side="left")
+        self._entries.append(picker)
+        ttk.Label(frame, text="Shared across Studio chat and API requests on this model. Send one request "
+                  "per agent. Single-stream backends take turns.", wraplength=580,
+                  justify="left").pack(anchor="w", pady=3)
         if self._memory_enabled_var is None:
             self._memory_enabled_var = tk.BooleanVar(self.app.root, value=self.memory_limit_defaults["enabled"])
             self._memory_gb_var = tk.StringVar(self.app.root, value=str(self.memory_limit_defaults["limit_gb"]))
@@ -255,7 +297,8 @@ class LocalAPIUI:
         actions.pack(fill="x", pady=10)
         self._start_button = ttk.Button(actions, text="Start server", command=lambda: self.start(
             host=self._host_var.get(), port=self._port_var.get(), api_key=self._key_var.get(),
-            memory_limit_enabled=self._memory_enabled_var.get(), memory_limit_gb=self._memory_gb_var.get()))
+            memory_limit_enabled=self._memory_enabled_var.get(), memory_limit_gb=self._memory_gb_var.get(),
+            max_concurrent_agents=self._agents_var.get()))
         self._start_button.pack(side="left")
         self._stop_button = ttk.Button(actions, text="Stop server", command=self.stop)
         self._stop_button.pack(side="left", padx=6)
@@ -275,7 +318,8 @@ class LocalAPIUI:
         ttk.Label(frame, text="Model ID: smart-ai-studio\nClaude Code base URL: omit /v1 from the URL above.",
                   wraplength=580).pack(anchor="w", pady=5)
         ttk.Label(frame, textvariable=self._status_var, wraplength=580, justify="left").pack(anchor="w", pady=8)
-        ttk.Label(frame, text="API Pro is off by default. Set smartai.pro.enabled to true to opt in; Best Work passes inherit the app setting. Stop the server to use desktop chat or switch models.",
+        ttk.Label(frame, text="API Pro is off by default. Set smartai.pro.enabled to true to opt in. "
+                  "Stop the server to switch models or change limits.",
                   wraplength=580, justify="left").pack(anchor="w", pady=5)
         self._render()
 
@@ -287,10 +331,10 @@ def install_local_api_ui(module=None):
     if getattr(cls, "_local_api_ui_installed", False):
         return
 
-    def guard(method, *, queued=False):
+    def guard(method, *, chat=False, queued=False):
         @functools.wraps(method)
         def guarded(self, *args, **kwargs):
-            if api_serving(self):
+            if api_serving(self) and not (chat and _shares_chat(self)):
                 if queued:
                     self.root.after(250, lambda: guarded(self, *args, **kwargs))
                 else:
@@ -310,7 +354,8 @@ def install_local_api_ui(module=None):
                  "_learning_implementation_changed"):
         method = getattr(cls, name, None)
         if callable(method):
-            setattr(cls, name, guard(method, queued=name == "_run_queued_task"))
+            chat = name in {"_on_send_message", "_on_steer_button_pressed", "_execute_steered_generation", "_run_queued_task"}
+            setattr(cls, name, guard(method, chat=chat, queued=name == "_run_queued_task"))
 
     close = cls._on_close_app
 
@@ -326,7 +371,7 @@ def install_local_api_ui(module=None):
     if callable(sync_watchdog):
         @functools.wraps(sync_watchdog)
         def sync_desktop_watchdog(self, model_info=None, *, force_stop=False):
-            return sync_watchdog(self, model_info, force_stop=force_stop or api_serving(self))
+            return sync_watchdog(self, model_info, force_stop=force_stop or (api_serving(self) and not _shares_chat(self)))
         cls._sync_memory_watchdog = sync_desktop_watchdog
 
     emergency = getattr(cls, "_on_memory_pressure_emergency", None)
@@ -334,7 +379,7 @@ def install_local_api_ui(module=None):
         @functools.wraps(emergency)
         def emergency_after_api(self, *args, **kwargs):
             # A desktop sample already in flight when the listener started belongs to the old policy.
-            if api_serving(self):
+            if api_serving(self) and not _shares_chat(self):
                 return
             return emergency(self, *args, **kwargs)
         cls._on_memory_pressure_emergency = emergency_after_api

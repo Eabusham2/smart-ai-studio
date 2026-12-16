@@ -6,14 +6,14 @@ the selected model's chat template and never enter the Studio conversation DB.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from copy import deepcopy
+from copy import copy, deepcopy
 import inspect
 import json
 import math
 from pathlib import Path
 import threading
 
-from core.local_api import DEFAULT_API_MEMORY_LIMIT_GB, validate_memory_limit
+from core.local_api import DEFAULT_API_MEMORY_LIMIT_GB, validate_concurrency, validate_memory_limit
 from core.local_api_memory import RequestMemoryLimit
 
 
@@ -30,11 +30,12 @@ class FormattedPrompt(str):
 
 class LoadedModelAdapter:
     def __init__(self, engine, *, selected_model=None, busy=None, pro_defaults=None,
-                 memory_limit_defaults=None, owned_processes_provider=None):
+                 memory_limit_defaults=None, owned_processes_provider=None, max_concurrent_agents=1):
         self.engine = engine
         self.selected_model = selected_model or (lambda: {})
         self.busy = busy or (lambda: "")
-        self._request_lock = threading.Lock()
+        self.max_concurrent_agents = validate_concurrency(max_concurrent_agents)
+        self._request_lock = threading.BoundedSemaphore(self.max_concurrent_agents)
         self._last_learning = {"status": "not_run"}
         self.pro_defaults = dict(pro_defaults or {})
         self.memory_limit_defaults = {"enabled": False, "limit_gb": DEFAULT_API_MEMORY_LIMIT_GB,
@@ -236,6 +237,7 @@ class LoadedModelAdapter:
         inference_only = getattr(backend, "runtime", None) == "tensorfold_mlx"
         return {
             "stateless": True, "client_owned_history": True, "client_owned_tools": True,
+            "max_concurrent_agents": self.max_concurrent_agents,
             "context_limit": self._context_limit(backend),
             "sampling_options": ["temperature", "top_p", *sorted(sampling)],
             "sampling_defaults": defaults,
@@ -534,6 +536,35 @@ class LoadedModelAdapter:
             return count
 
     def generate(self, request, cancel_event):
+        from core.generation_sessions import slots_for
+        from core.memory_watchdog import track_context
+        slots = slots_for(self.engine)
+        if self.max_concurrent_agents == 1 and slots.limit is None:
+            with track_context(self.engine, cancel_event):
+                yield from self._generate(request, cancel_event)
+            return
+        # Pro can replace a backend. A learning-mode switch reloads weights.
+        exclusive = (self.max_concurrent_agents == 1 or request.pro.get("enabled")
+                     or request.learning_mode not in (None, "off", self._learning_mode()))
+        pending = []
+        with slots.decoder(self.engine, cancel_event, exclusive) as engine:
+            if engine is self.engine:
+                yield from self._generate(request, cancel_event)
+                return
+            # Never swap backend pointers, memory caps or caches on the resident
+            # engine while another stream is live. Keep the original trainer,
+            # but commit an eligible reply only when all readers have drained.
+            adapter = copy(self)
+            adapter.engine = engine
+            adapter._learning_ready = lambda _: self._learning_ready(self._backend())
+            adapter._learn_completed_reply = lambda _, req, text, thought, event: pending.append((text, thought))
+            yield from adapter._generate(request, cancel_event)
+            self._last_pro, self._last_learning = adapter._last_pro, adapter._last_learning
+        if pending and not cancel_event.is_set():
+            with slots.decoder(self.engine, cancel_event, exclusive=True), self._lease(request, cancel_event) as (backend, event):
+                self._learn_completed_reply(backend, request, *pending[0], event)
+
+    def _generate(self, request, cancel_event):
         from core.generation_metrics import RequestMetrics, observe_generations, valid_count
         from core.local_api import APIError, GenerationChunk
         with self._lease(request, cancel_event) as (backend, cancel_event):
