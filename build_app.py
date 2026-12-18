@@ -2,7 +2,7 @@
 Multi-Platform Native Application & Installer Builder for Smart AI.
 Generates:
 1. macOS: Native SmartAI.app Application Bundle & SmartAI-macOS-arm64.dmg Disk Image Installer
-2. Windows: SmartAI-Windows package with SmartAI.exe (native launcher in release builds), SmartAI.bat, SmartAI.vbs (silent windowed launcher)
+2. Windows: SmartAI-Windows package with SmartAI.bat, SmartAI.vbs (silent windowed launcher)
 3. Linux/Unix: SmartAI.AppDir structure, SmartAI.desktop launcher, AppRun, and SmartAI-Linux-x86_64.tar.gz
 """
 
@@ -10,10 +10,8 @@ import os
 import platform
 import shutil
 import stat
-import re
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 
@@ -23,42 +21,6 @@ _MLX_PACKAGE_FILES = (
     "tools/setup_mlx.py",
     "docs/cross-platform-mlx.md",
 )
-
-
-def _project_version() -> str:
-    """The app version from pyproject.toml, used in bundle metadata."""
-    try:
-        text = Path("pyproject.toml").read_text(encoding="utf-8")
-    except OSError:
-        return "0.0.0"
-    match = re.search(r'^version\s*=\s*"([0-9][0-9A-Za-z.+-]*)"', text, re.M)
-    return match.group(1) if match else "0.0.0"
-
-
-def build_windows_launcher(destination_dir) -> Path:
-    """Compile SmartAI.exe, the native Windows entry point, with CMake.
-
-    Package managers (winget, Chocolatey, Scoop) link to an .exe, not a batch
-    file. The launcher starts SmartAI.bat the same way SmartAI.vbs does.
-    """
-    if platform.system() != "Windows":
-        raise RuntimeError("The native Windows launcher must be built on Windows.")
-    cmake = shutil.which("cmake")
-    if not cmake:
-        raise RuntimeError("Building the Windows launcher requires CMake and a C compiler.")
-    source = Path(__file__).resolve().parent / "packaging" / "windows_launcher"
-    target = Path(destination_dir) / "SmartAI.exe"
-    with tempfile.TemporaryDirectory(prefix="smartai-launcher-", dir=os.getenv("RUNNER_TEMP") or None) as build:
-        subprocess.run([cmake, "-S", str(source), "-B", build], check=True)
-        subprocess.run([cmake, "--build", build, "--config", "Release"], check=True)
-        built = list(Path(build).rglob("SmartAI.exe"))
-        if len(built) != 1:
-            raise RuntimeError("The Windows launcher build did not produce exactly one SmartAI.exe.")
-        shutil.copy2(built[0], target)
-    with open(target, "rb") as handle:
-        if handle.read(2) != b"MZ":
-            raise RuntimeError("The Windows launcher compiler did not produce a native executable.")
-    return target
 
 
 def _embed_runtime(code_dir):
@@ -272,7 +234,7 @@ end run
     <key>CFBundleSignature</key>
     <string>aplt</string>
     <key>CFBundleShortVersionString</key>
-    <string>{_project_version()}</string>
+    <string>2.0.0</string>
     <key>CFBundleVersion</key>
     <string>2</string>
     <key>NSHighResolutionCapable</key>
@@ -386,9 +348,6 @@ def create_windows_bundle(dist_dir: str, app_name: str):
 
     # 1. Create Windows Batch Launcher (SmartAI.bat)
     _embed_runtime(win_dir)
-    # Release builds also get SmartAI.exe, a native launcher for package managers.
-    if os.getenv("SMARTAI_EMBEDDED_RUNTIME") and platform.system() == "Windows":
-        build_windows_launcher(win_dir)
     bat_content = f"""@echo off
 setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"

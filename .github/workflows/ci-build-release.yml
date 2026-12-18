@@ -790,39 +790,25 @@ jobs:
       - name: Determine Release Tag & Title
         id: release_info
         shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Each release is a fixed version: v<version> from pyproject.toml. Package
-          # managers (winget, Chocolatey, Scoop) pin its files by SHA-256, so a
-          # published version is never re-uploaded. Raise the version to release.
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             TAG_NAME="${GITHUB_REF#refs/tags/}"
+            TITLE="Smart AI Studio ${TAG_NAME}"
           else
-            VERSION="$(python -c "import re, pathlib; print(re.search(r'^version\\s*=\\s*\"([^\"]+)\"', pathlib.Path('pyproject.toml').read_text(encoding='utf-8'), re.M).group(1))")"
-            TAG_NAME="v${VERSION}"
-          fi
-          TITLE="Smart AI Studio ${TAG_NAME}"
-          SKIP=false
-          if [[ "$(gh release view "$TAG_NAME" --json isDraft --jq .isDraft 2>/dev/null)" == "false" ]]; then
-            echo "::notice::${TAG_NAME} is already published; raise the version in pyproject.toml to release this commit."
-            SKIP=true
+            TAG_NAME="latest"
+            TITLE="Smart AI Studio — Rolling Release (${GITHUB_SHA::7})"
           fi
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "release_title=${TITLE}" >> "$GITHUB_OUTPUT"
-          echo "skip=${SKIP}" >> "$GITHUB_OUTPUT"
       - name: Download native-OS portable and setup packages
-        if: steps.release_info.outputs.skip != 'true'
         uses: actions/download-artifact@v4
         with:
           pattern: SmartAI-ready-*
           path: dist
           merge-multiple: true
       - name: Verify the canonical portable and setup packages
-        if: steps.release_info.outputs.skip != 'true'
         run: python tools/verify_release_packages.py dist --commit "$GITHUB_SHA"
       - name: Build one Mac installer using the portable app archive
-        if: steps.release_info.outputs.skip != 'true'
         shell: bash
         env:
           RELEASE_TAG: ${{ steps.release_info.outputs.tag_name }}
@@ -836,7 +822,6 @@ jobs:
           unzip -p dist/Install-SmartAI-macOS-Full.zip Install-SmartAI-macOS-Full.command | /bin/bash -n
           python tools/verify_release_packages.py dist --commit "$GITHUB_SHA" --include-installer --manifest release-assets.json
       - name: Prepare GitHub Release for Verified Packages
-        if: steps.release_info.outputs.skip != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -847,7 +832,6 @@ jobs:
             gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --title "$RELEASE_TITLE" --draft --notes "Packaging release assets..."
           fi
       - name: Upload only the verified download set
-        if: steps.release_info.outputs.skip != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -895,7 +879,7 @@ jobs:
           | Your computer | Download | Next step |
           | --- | --- | --- |
           | Apple Silicon Mac | [Install SmartAI]({base}Install-SmartAI-macOS-Full.zip) | Extract the ZIP, then double-click the included installer; fresh installs use your own Applications folder without administrator access, and upgrades reuse the existing location. |
-          | Windows x64 | [Portable app]({base}SmartAI-Windows-x86_64-portable.zip) | Extract the ZIP and run SmartAI.exe. |
+          | Windows x64 | [Portable app]({base}SmartAI-Windows-x86_64-portable.zip) | Extract the ZIP and run SmartAI.bat. |
           | Linux x64 | [Portable app downloader]({base}{linux}) | Run `bash Download-SmartAI-Linux.sh` when provided; it downloads, verifies and joins the full package automatically. |
 
           ### Other installation choices
@@ -911,7 +895,7 @@ jobs:
           Path('smartai-release-notes.md').write_text(textwrap.dedent(notes), encoding='utf-8')
           PYNOTES
       - name: Verify Release Assets and Update Rolling Tag
-        if: success() && steps.release_info.outputs.skip != 'true'
+        if: success()
         uses: actions/github-script@v7
         env:
           RELEASE_TAG: ${{ steps.release_info.outputs.tag_name }}

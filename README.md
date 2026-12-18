@@ -509,7 +509,7 @@ python3 build_app.py
 
 Output packages created in `dist/`:
 * **macOS**: `dist/SmartAI.app` and `dist/SmartAI-macOS-arm64.zip`
-* **Windows**: `dist/SmartAI-Windows.zip` (with `SmartAI.bat` standalone launcher; release builds add `SmartAI.exe`)
+* **Windows**: `dist/SmartAI-Windows.zip` (with `SmartAI.bat` standalone launcher)
 * **Linux**: `dist/SmartAI-Linux-x86_64.tar.gz`
 
 ---

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "smart-ai-studio"
-version = "2.3.0"
+version = "2.0.0"
 description = "Autonomous 1.58-Bit Local AI Desktop Studio with Real-Time Streaming, ChatGPT-Style Canvas, RLVR Sandbox, and EWC Sleep Consolidation"
 readme = "README.md"
 requires-python = ">=3.10"
