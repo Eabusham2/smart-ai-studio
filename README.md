@@ -7,7 +7,7 @@
 # 🧠 Smart AI Studio
 ### Autonomous 1.58-Bit Local AI & Multi-Agent Reasoning Desktop Engine
 
-[![Version: 2.0.0](https://img.shields.io/badge/Release-v2.0.0-blue.svg)](https://github.com/Eabusham2/smart-ai-studio/releases)
+[![Version: 2.3.0](https://img.shields.io/badge/Release-v2.3.0-blue.svg)](https://github.com/Eabusham2/smart-ai-studio/releases)
 [![CI & Multi-Platform Release](https://github.com/Eabusham2/smart-ai-studio/actions/workflows/ci-build-release.yml/badge.svg)](https://github.com/Eabusham2/smart-ai-studio/actions)
 [![License: Commercial Source-Available](https://img.shields.io/badge/License-Commercial_Source--Available-red.svg)](LICENSE)
 [![Platform: macOS | Windows | Linux](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-brightgreen.svg)](#-installation--quickstart)
