@@ -998,63 +998,7 @@ jobs:
           for item in rows:
               subprocess.run(['gh', 'release', 'upload', os.environ['RELEASE_TAG'], str(Path('dist') / item['name']), '--clobber'], check=True)
           PYUPLOAD
-          python - <<'PYNOTES'
-          from pathlib import Path
-          import os
-          base = 'https://github.com/' + os.environ['GITHUB_REPOSITORY'] + '/releases/download/' + os.environ['RELEASE_TAG'] + '/'
-          linux = 'Download-SmartAI-Linux.sh' if Path('dist/Download-SmartAI-Linux.sh').is_file() else 'SmartAI-Linux-x86_64-portable.zip'
-          notes = f'''## Smart AI Studio — Pro media and expanded recurrent depth
-
-          **Pro Branch now supports shared-weight recurrent depth.** The routed branch count also sets the number of internal hidden-state passes for every original candidate, revision, synthesis and model comparison. Existing Best Work text revision passes remain independent. Pro off retains the ordinary generation path, interface and settings; one routed branch retains the original neural graph.
-
-          **This release extends recurrence to local media and more model architectures.** A selected Pro tool carries its routed B into compatible image/video/audio denoisers and perceptual reviews. The selected scheduler, diffusion step count, CFG, seed, adapters, dimensions, duration and output codecs remain unchanged. Each internal network window uses shared weights, and execution receipts must confirm B before the generated artifact is published. Direct single-output media still has one branch and one pass.
-
-          Language support includes Transformers/Torch, MLX (including compatible Bonsai 2.5 layouts), GGUF, Prism, BitNet I2_S and verified TL1/TL2 packing, TensorFold's same-checkpoint MLX handoff and Strata's native Qwen4Exp fork. Expanded adapters handle verified shared KV, static/sliding/hybrid caches, beam reordering and compatible vision encoders. Media adapters cover the repository's supported FLUX.2/Bonsai, SDXL, Qwen Image/Edit/2.1, Z-Image, Wan, CogVideoX, MLX LTX/MiniMax and Stable Audio/MOSS routes, plus verified audio predictors. Unsupported imported layouts receive an explicit capability result; a failed recurrent pass is never silently replayed as successful work.
-
-          Portable and Setup packages contain four verified native language workers plus an independent recurrent-media worker. Ordinary runtimes and the UI remain in place. Linux and Windows Pro workers use CPU; Apple Silicon uses Metal except CPU BitNet. Language worker binaries target macOS 15+, but the **complete current Apple Silicon app packages require macOS 26+** because of their existing bundled Python wheels. Model-free package checks verify relocated workers and app launches; no pretrained generation runs on GitHub. Local numerical fixtures exercise actual model blocks and restoration, but full publisher checkpoints and output quality have not been benchmarked. Additional passes do not guarantee better answers. [Implementation and compatibility guide](https://github.com/{os.environ['GITHUB_REPOSITORY']}/blob/{os.environ['GITHUB_SHA']}/docs/pro-recurrent-depth.md).
-
-          ### Included preset and packaging updates
-
-          **New Qwen Image 2.1 Omni Turbo preset:** the exact ChatR Labs Q4_K_M transformer (4.47 GB) with its 8-step Turbo LoRA at strength 1.0. Install fetches the matching Qwen3-VL encoder, vision projector, Qwen 2.1 VAE and adapter together (12.01 GB total). Generation uses eight Euler steps, CFG 1.0 and the publisher's unstretched, resolution-dependent schedule. Both text-to-image and attached-image editing are supported; PNG/WebP preserve transparency.
-
-          **Preset fixes:** file-based component locations now resolve correctly for loading and cache reuse. The Mac Stable Audio 3 Music and SFX presets now prepare a compatible private MLX Audio 0.6.10 music runtime, preserving the app's chat dependencies; Small audio defaults to eight steps and CFG 1.0. Preset verification covers pinned files, install/load/cache paths, native runtime APIs, adapter compatibility and saved-output handling. Full pretrained generation across every preset and hardware configuration is not certified by these checks.
-
-          The app, Python, dependencies and matching original Bonsai 2 native runtime are now packaged together. Bonsai 2.5 and the local API remain available. Models download only when selected inside the app.
-
-          **Model cache correction:** completed Bonsai 2.5 and CRACK downloads now resolve the same pinned files in the Install/Load button, model loader and Eval subprocess. Existing complete downloads are reused after restarting, including snapshots without a default-branch cache reference. Download Complete is shown only after the app verifies the selected files.
-
-          This update fixes interrupted model downloads, exact media component selection, and installed-model detection after restarting. One model button now handles Install, Cancel, Load and Unload.
-
-          All original media preset slots are restored, including Z-Image Turbo GGUF, Qwen Image Edit Rapid GGUF, Wan 2.2 Remix GGUF, LTX-2.5 MLX and MiniMax-H3 MLX with AfterMidnight. Install fetches their exact required encoders, VAEs and adapters together. Ideogram Instant returns as the original local RealVisXL preset, with the actual backend identified in its name.
-
-          Image, video and audio generation use their real runtimes and validated output files. Generated media opens in large previews with playback, expansion and Save As; generation progress uses real steps and available decoded intermediate previews. Qwen accepts an attached reference image. Failed downloads repair missing or empty selected files while preserving completed components.
-
-          Media download sizes now include the whole pipeline. The MLX video presets require Apple Silicon: LTX-2.5 recommends 32 GB RAM, and MiniMax-H3 with AfterMidnight recommends 96 GB RAM and downloads about 104 GB. These are memory estimates, not 16 GB compatibility promises. Native runtime and codec checks run without predownloading model weights.
-
-          Mac launches and relaunches keep the Smart AI Studio application identity. The installer ZIP preserves its executable permission, and the built-in Bonsai 2.5 MLX presets, including CRACK, retain their exact downloads and MTP settings.
-
-          **Mac portable packaging fix:** completed app bundles are now signed and verified after ZIP extraction and first launch. Runtime links are materialized before signing, and startup and installation preserve the bundle signature. Use a fresh Mac portable download or the full installer for this update so an older updater cannot copy its old installer stamp into the signed app.
-
-          ### Start here
-
-          | Your computer | Download | Next step |
-          | --- | --- | --- |
-          | Apple Silicon Mac | [Install SmartAI]({base}Install-SmartAI-macOS-Full.zip) | Extract the ZIP, then double-click the included installer; fresh installs use your own Applications folder without administrator access, and upgrades reuse the existing location. |
-          | Windows x64 | [Portable app]({base}SmartAI-Windows-x86_64-portable.zip) | Extract the ZIP and run SmartAI.exe. |
-          | Linux x64 | [Portable app downloader]({base}{linux}) | Run `bash Download-SmartAI-Linux.sh` when provided; it downloads, verifies and joins the full package automatically. |
-
-          ### Other installation choices
-
-          - [Mac portable ZIP]({base}SmartAI-macOS-arm64-portable.zip): extract SmartAI.app and open it, or move it to your own Applications folder.
-          - Mac first open: these builds are ad-hoc signed, not Apple-notarized. If macOS blocks a trusted browser-downloaded copy, use the Mac installer above, or move SmartAI.app to `~/Applications` and run `xattr -dr com.apple.quarantine "$HOME/Applications/SmartAI.app"` once before reopening it. This applies only to that app.
-          - Smaller Setup downloads: [Mac]({base}SmartAI-macOS-arm64-Setup.zip), [Windows]({base}SmartAI-Windows-x86_64-Setup.zip), [Linux]({base}SmartAI-Linux-x86_64-Setup.zip). These install private dependencies on first launch.
-          - The Mac installer verifies the app archive, preserves chat/learning data and backs up an existing app. Quit SmartAI before upgrading. `SMARTAI_FULL_TARGET` can select a different installation location.
-          - Release receipts and any Linux parts are used automatically. You do not need separate native ZIPs, checksum files, reassembly scripts or a Mac portable kit.
-          - Existing in-app updates keep the installed package format and preserve downloaded models and user data.
-          '''
-          import textwrap
-          Path('smartai-release-notes.md').write_text(textwrap.dedent(notes), encoding='utf-8')
-          PYNOTES
+          python tools/render_release_notes.py
       - name: Verify Release Assets and Update Rolling Tag
         if: success() && steps.release_info.outputs.skip != 'true'
         uses: actions/github-script@v7
