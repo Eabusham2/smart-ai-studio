@@ -300,6 +300,8 @@ def prepare_awake_request(engine, prompt, history, cancel_event=None):
     """Prepare the bounded text before a caller copies or routes the visible archive."""
     if getattr(engine, "_best_work_inference_read_only", False):
         return prompt, history
+    if getattr(getattr(engine, "controller_backend", None), "runtime", None) in {"eagle4", "qwen4_server"}:
+        return prompt, history
     if isinstance(history, ActiveChatHistory):
         history = history.archive
     service = getattr(engine, "awake_consolidator", None)
@@ -729,6 +731,11 @@ def install_awake_auto_learning(cls) -> None:
         if cancel_before_request(self, cancel_event):
             self._last_stream_pro_meta = None
             return
+        if getattr(getattr(self, "controller_backend", None), "runtime", None) in {"eagle4", "qwen4_server"}:
+            self._last_stream_pro_meta = None
+            yield from original_stream_solve(self, prompt, history=history, temperature=temperature,
+                                             top_p=top_p, cancel_event=cancel_event)
+            return
         try:
             prompt, history = prepare_awake_request(self, prompt, history, cancel_event)
         except InterruptedError:
@@ -848,6 +855,20 @@ def install_awake_auto_learning(cls) -> None:
         temperature: Optional[float] = None,
         progress_callback=None,
     ):
+        if getattr(getattr(self, "controller_backend", None), "runtime", None) in {"eagle4", "qwen4_server"}:
+            if test_cases or force_branch_count not in (None, 1):
+                raise ValueError("The selected server supports single-stream generation only.")
+            stream = original_stream_solve(
+                self, prompt, history=history,
+                temperature=CHAT_N1_TEMPERATURE if temperature is None else temperature,
+                cancel_event=cancel_event,
+            )
+            response = "".join(piece[0] if isinstance(piece, tuple) else piece for piece in stream)
+            if cancel_event is not None and cancel_event.is_set():
+                return "", {"cancelled": True, "verified": False, "branch_count": 0, "raw_branches": []}
+            runtime = self.controller_backend.runtime
+            return response, {"verified": False, "branch_count": 1,
+                              "mode": "EAGLE-4 server" if runtime == "eagle4" else "Qwen4 server"}
         if not getattr(self, "_awake_stream_history_prepared", False):
             try:
                 prompt, history = prepare_awake_request(self, prompt, history, cancel_event)

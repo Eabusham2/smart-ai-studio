@@ -23,6 +23,9 @@ class MLXMTP:
         self.reason = "MTP is not configured."
 
     def configure(self, model, source, info, *, mode="auto", max_draft_tokens=None):
+        if str(mode).strip().lower() in {"eagle4", "eagle-4", "eagle4_gguf"}:
+            from core.eagle4_native_mlx import native_mlx_status
+            raise ValueError(native_mlx_status(info)["message"])
         requested = normalize_speculative_mode(mode)
         if max_draft_tokens is not None and (
                 type(max_draft_tokens) is not int or not 1 <= max_draft_tokens <= 64):

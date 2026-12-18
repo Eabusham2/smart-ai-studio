@@ -230,8 +230,10 @@ class AgentRuntime:
             if any(a.name.casefold() == name.casefold() for a in self._agents.values()):
                 return False, "Name already in use. " + self.roster()
             history = [t.copy() for t in turns if context == "carry" or t.get("role") == "system"]
+            selected = self.models[model]
+            pro = (False, None) if selected.get("eagle4_server") or selected.get("qwen4_server") else self.child_pro
             child = _Agent(f"a{len(self._agents)}", name, model, parent.id, prompt,
-                           parent.authorization_prompt, history, *self.child_pro)
+                           parent.authorization_prompt, history, *pro)
             self._agents[child.id] = child
             self._start(child)
             result = f"Started {name} as {child.id}. " + self.roster()

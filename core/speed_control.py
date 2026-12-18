@@ -156,6 +156,10 @@ def install_speed_control(cls) -> None:
         native = getattr(self, "gguf_backend", None)
         if getattr(native, "runtime", None) == "prism_speculative":
             native.cancel_generation()
+        if getattr(controller, "runtime", None) in {"eagle4", "qwen4_server"}:
+            stop = getattr(controller, "cancel_current_request", None)
+            if callable(stop):
+                stop()
         if getattr(controller, "runtime", None) in {"strata", "tensorfold_mlx"}:
             # A silent native prefill can hold its HTTP read for minutes. Close
             # that transport before waiting for any load/configuration lock.

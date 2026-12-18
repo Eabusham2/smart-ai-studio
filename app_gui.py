@@ -548,6 +548,10 @@ class SmartAIChatbotApp:
         apply_builtin_media_catalog(self.models_config)
         self.models_config.update({key: get_strata_preset(key) for key in STRATA_PRESETS})
         self._load_saved_custom_models()
+        from config.eagle4_preset import EAGLE4_MODEL_ID, eagle4_preset
+        self.models_config[EAGLE4_MODEL_ID] = eagle4_preset()
+        from config.qwen4_models import QWEN4_PRESETS, qwen4_preset
+        self.models_config.update({key: qwen4_preset(key) for key in QWEN4_PRESETS})
         self.active_tab_id = "model_1"
 
         # Remembered top-bar memory-limit control. First-run default is OFF; once
@@ -3712,6 +3716,10 @@ class SmartAIChatbotApp:
         return popup, _update_status
 
     def _model_is_cached(self, info):
+        if info.get("eagle4_server") or info.get("qwen4_server"):
+            # This is a connection, never installed weights. Do not let tab switches
+            # or agents implicitly attach a server as if it were a cached local model.
+            return False
         if info.get("requires_local_validation"):
             # A different cached revision/quantization does not validate this selection.
             return False
@@ -3823,6 +3831,22 @@ class SmartAIChatbotApp:
             self.btn_load_unload.configure(text="Retry unload", command=self._on_toggle_load_unload)
             return
 
+        if target_info.get("eagle4_server"):
+            from core.gui_eagle4 import open_eagle4_settings
+            self.btn_load_unload.configure(text="Disconnect" if self.is_model_loaded else "Connect",
+                                           command=self._on_toggle_load_unload)
+            self.btn_reset_reinstall.configure(text="Configure EAGLE-4 server…",
+                                               command=lambda: open_eagle4_settings(self, APP_PREFS_FILE))
+            show_reset(True)
+            return
+        if target_info.get("qwen4_server"):
+            from core.gui_qwen4 import open_qwen4_settings
+            self.btn_load_unload.configure(text="Disconnect" if self.is_model_loaded else "Connect",
+                                           command=self._on_toggle_load_unload)
+            self.btn_reset_reinstall.configure(text="Configure server…",
+                                               command=lambda: open_qwen4_settings(self, target_info, APP_PREFS_FILE))
+            show_reset(True)
+            return
         if target_info.get("controller_runtime") == "strata":
             unload_pending = bool(getattr(self, "_strata_unload_pending", False))
             self.btn_load_unload.configure(
@@ -4026,6 +4050,22 @@ class SmartAIChatbotApp:
             self._on_download_hf_failed(target_info, target_info["download_unavailable_reason"])
             return
 
+        if target_info.get("eagle4_server"):
+            from core.gui_eagle4 import eagle4_load_info, open_eagle4_settings
+            try:
+                target_info = eagle4_load_info(target_info, APP_PREFS_FILE)
+            except (ValueError, OSError) as error:
+                self.lbl_model_status.configure(text=str(error), fg=self.C["accent_yellow"])
+                open_eagle4_settings(self, APP_PREFS_FILE)
+                return
+        if target_info.get("qwen4_server"):
+            from core.gui_qwen4 import open_qwen4_settings, qwen4_load_info
+            try:
+                target_info = qwen4_load_info(target_info, APP_PREFS_FILE)
+            except (ValueError, OSError) as error:
+                self.lbl_model_status.configure(text=str(error), fg=self.C["accent_yellow"])
+                open_qwen4_settings(self, target_info, APP_PREFS_FILE)
+                return
         if not cached and repo_id and not _skip_download and not is_strata:
             self._on_download_hf_model()
             return
@@ -4116,12 +4156,19 @@ class SmartAIChatbotApp:
                     self.is_model_loaded = True
                     self._loaded_text_can_train = model_type == "text" and load_res.get("trainable") is True
                     self._active_memory_placement = dict(load_res.get("memory_placement") or {})
-                    if model_type == "text":
+                    qwen4_vision = False
+                    if target_info.get("qwen4_server"):
+                        from core.gui_qwen4 import qwen4_image_available
+                        qwen4_vision = qwen4_image_available(self.engine)
+                        self.engine.active_input_modalities = {"text", "image"} if qwen4_vision else {"text"}
+                    elif model_type == "text":
                         self.engine.active_input_modalities = set(
                             target_info.get("input_modalities") or ["text"]
                         )
                     self._sync_memory_watchdog(target_info)
                     label = "Audio Loaded" if model_type == "audio" else "Media Ready" if model_type != "text" else "Loaded"
+                    if target_info.get("eagle4_server") or target_info.get("qwen4_server"):
+                        label = "Connected"
                     self.lbl_model_status.configure(
                         text=f"● {label}: {target_info['short_name']}", fg=self.C["accent_green"]
                     )
@@ -4132,6 +4179,13 @@ class SmartAIChatbotApp:
                     )
                     self._append_ai_message(
                         f"⚡ **{label}**: `{target_info['name']}` is ready."
+                        + (f" Target: {target_info['eagle4_config'].target_model}. "
+                           "Standard text inference only; Pro branches and training stay off for this connection."
+                           if target_info.get("eagle4_server") else "")
+                        + ((" Image input verified. Attach a JPEG, PNG or WebP."
+                            if qwen4_vision else " Image input not verified; text only.")
+                           + " This connection does not run Pro branches or weight training."
+                           if target_info.get("qwen4_server") else "")
                         + (f"\n\n{migration_note}" if migration_note else "")
                         + (f"\n\n{self._active_memory_placement['message']}" if self._active_memory_placement.get("message") else "")
                     )
@@ -4482,7 +4536,15 @@ class SmartAIChatbotApp:
 
         load_text_after_switch = False
         load_audio_after_switch = False
-        if model_type == "text":
+        if target_info.get("eagle4_server"):
+            self.is_model_loaded = False
+            self.lbl_model_status.configure(text="EAGLE-4 server disconnected. Configure, then Connect.",
+                                            fg=self.C["accent_cyan"])
+        elif target_info.get("qwen4_server"):
+            self.is_model_loaded = False
+            self.lbl_model_status.configure(text="Qwen4 server disconnected. Configure, then Connect.",
+                                            fg=self.C["accent_cyan"])
+        elif model_type == "text":
             # Custom model format and exact source are inspected during import.
             # Reuse the loader's worker thread so automatic calibration cannot
             # block Tk, progress updates, or cancellation when switching tabs.
@@ -5163,6 +5225,16 @@ class SmartAIChatbotApp:
         is_learn = low.startswith("/learn") or low.startswith("learn ")
         explicit_media_learn = low.startswith("/learn media ") or low.startswith("learn media ")
 
+        if attached and not is_learn and self.models_config.get(self.active_tab_id, {}).get("qwen4_server"):
+            from core.gui_qwen4 import QWEN4_IMAGE_EXTENSIONS, qwen4_image_available
+            if os.path.splitext(attached)[1].lower() in QWEN4_IMAGE_EXTENSIONS:
+                if not qwen4_image_available(self.engine):
+                    self._append_ai_message("Image input is not verified for this Qwen4 connection.")
+                    return
+                image_source_path = attached
+                self._on_remove_attachment()
+                attached = None
+
         if attached and is_learn and not explicit_media_learn:
             # Do not flatten Learn attachments into prompt text. Pass the real file/folder
             # path to the existing source readers so PDF/DOCX/Parquet/media remain typed.
@@ -5277,8 +5349,33 @@ class SmartAIChatbotApp:
             return post_ui(self, guarded, delay_ms=delay)
         # Preserve historical routing. The GUI only enables/disables Pro;
         # neither a keyword heuristic nor a GUI count overrides the router.
-        use_pro_branches = bool(use_pro_branches)
+        selection = self.models_config.get(origin_tab, {})
+        is_qwen4 = selection.get("qwen4_server")
+        use_pro_branches = bool(use_pro_branches) and not (selection.get("eagle4_server") or is_qwen4)
         try:
+            if is_qwen4 and image_source_path:
+                from core.gui_qwen4 import qwen4_review_image
+                try:
+                    reply = qwen4_review_image(origin_engine, image_source_path, user_prompt, self.cancel_event)
+                except InterruptedError:
+                    if self.cancel_event.is_set():
+                        return
+                    raise
+
+                def show_image_answer():
+                    if self.cancel_event.is_set():
+                        return
+                    self._telemetry_request_pending = False
+                    self._last_context_snapshot = {
+                        "owner": (origin_tab, request_epoch, id(origin_stream), id(origin_engine)),
+                        "prompt_tokens": reply.get("input_tokens"),
+                        "completion_tokens": reply.get("completion_tokens"),
+                    }
+                    self._append_ai_message(reply["review"], thinking_text=reply.get("reasoning") or None)
+                    self._update_telemetry()
+
+                _post(0, show_image_answer)
+                return
             media_command = self.multimodal.handle_command(full_msg)
             if media_command is not None:
                 from core.gui_media import media_artifacts
@@ -5453,6 +5550,10 @@ class SmartAIChatbotApp:
                 )
                 if has_text and active_info.get("inference_only"):
                     _post(0, lambda: self._append_ai_message(
+                        "EAGLE-4 server connections are inference-only. Select a trainable model to update text weights."
+                        if active_info.get("eagle4_server") else
+                        "Qwen4 server connections are inference-only. Select a trainable model to update text weights."
+                        if active_info.get("qwen4_server") else
                         "This Strata model supports text inference only. Select a trainable model to update text weights with Learn."
                     ))
                 elif has_text:
@@ -6097,6 +6198,8 @@ class SmartAIChatbotApp:
             self.agent_runtime.stop()
         self.cancel_event.set()
         controller = getattr(self.engine, "controller_backend", None)
+        if getattr(controller, "runtime", None) in {"eagle4", "qwen4_server"}:
+            controller.cancel_current_request()
         if getattr(controller, "runtime", None) == "tensorfold_mlx" and tensorfold_platform():
             controller.cancel_current_request()
         native = getattr(self.engine, "gguf_backend", None)
@@ -6728,7 +6831,11 @@ assert glyph_res["invariants_passed"] == True
     def _on_open_legacy_sleep_consolidation_panel(self):
         """Opens live sleep consolidation & parameter update monitor."""
         if self.models_config.get(self.active_tab_id, {}).get("inference_only"):
-            messagebox.showinfo("Inference Only", "Select a trainable model to consolidate dialogue into weights. Strata keeps your conversation as text.")
+            messagebox.showinfo("Inference Only", "EAGLE-4 server connections do not train model weights."
+                                if self.models_config[self.active_tab_id].get("eagle4_server") else
+                                "Qwen4 server connections do not train model weights."
+                                if self.models_config[self.active_tab_id].get("qwen4_server") else
+                                "Select a trainable model to consolidate dialogue into weights. Strata keeps your conversation as text.")
             return
         from copy import copy
         tab_id = self.active_tab_id
@@ -6900,7 +7007,11 @@ assert glyph_res["invariants_passed"] == True
     def _on_open_managed_sleep_consolidation_panel(self):
         """Opens live sleep consolidation & parameter update monitor."""
         if self.models_config.get(self.active_tab_id, {}).get("inference_only"):
-            messagebox.showinfo("Inference Only", "Select a trainable model to consolidate dialogue into weights. Strata keeps your conversation as text.")
+            messagebox.showinfo("Inference Only", "EAGLE-4 server connections do not train model weights."
+                                if self.models_config[self.active_tab_id].get("eagle4_server") else
+                                "Qwen4 server connections do not train model weights."
+                                if self.models_config[self.active_tab_id].get("qwen4_server") else
+                                "Select a trainable model to consolidate dialogue into weights. Strata keeps your conversation as text.")
             return
         modal = tk.Toplevel(self.root)
         modal.title("Sleep Consolidation Control Panel (EWC-LoRA)")

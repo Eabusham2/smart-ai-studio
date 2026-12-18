@@ -368,6 +368,9 @@ class PrismSpeculativeReasoningBackend:
             self.cancel_generation()
             raise RuntimeError("Native request cancelled")
 
+    def _child_http_headers(self):
+        return {}
+
     def _request(self, path: str, payload: Optional[Dict[str, Any]] = None,
                  timeout: float = 120.0) -> Dict[str, Any]:
         with self._io_lock:
@@ -376,7 +379,7 @@ class PrismSpeculativeReasoningBackend:
             try:
                 raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8") if payload is not None else None
                 connection.request("POST" if payload is not None else "GET", path, body=raw,
-                                   headers={"Content-Type": "application/json"})
+                                   headers={"Content-Type": "application/json", **self._child_http_headers()})
                 self._remember_socket(connection)
                 response = connection.getresponse()
                 body = response.read(16 * 1024 * 1024 + 1)
@@ -478,7 +481,8 @@ class PrismSpeculativeReasoningBackend:
             try:
                 connection.request("POST", "/completion",
                                    body=json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8"),
-                                   headers={"Content-Type": "application/json", "Accept": "text/event-stream"})
+                                   headers={"Content-Type": "application/json", "Accept": "text/event-stream",
+                                            **self._child_http_headers()})
                 self._remember_socket(connection)
                 response = connection.getresponse()
                 if response.status != 200:

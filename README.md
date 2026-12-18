@@ -7,7 +7,7 @@
 # 🧠 Smart AI Studio
 ### Autonomous 1.58-Bit Local AI & Multi-Agent Reasoning Desktop Engine
 
-[![Version: 2.3.0](https://img.shields.io/badge/Release-v2.3.0-blue.svg)](https://github.com/Eabusham2/smart-ai-studio/releases)
+[![Version: 2.3.1](https://img.shields.io/badge/Release-v2.3.1-blue.svg)](https://github.com/Eabusham2/smart-ai-studio/releases)
 [![CI & Multi-Platform Release](https://github.com/Eabusham2/smart-ai-studio/actions/workflows/ci-build-release.yml/badge.svg)](https://github.com/Eabusham2/smart-ai-studio/actions)
 [![License: Commercial Source-Available](https://img.shields.io/badge/License-Commercial_Source--Available-red.svg)](LICENSE)
 [![Platform: macOS | Windows | Linux](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-brightgreen.svg)](#-installation--quickstart)
@@ -99,6 +99,16 @@ See **[the nine speedups and compatibility guide](docs/ternary-speedups.md)** fo
 defaults, exactness boundaries, released native runtimes and source-only build
 instructions. The tests and native compile gates run without a model; they do
 not claim measured hardware output parity or a throughput gain.
+
+### EAGLE-4 (additional acceleration paths)
+
+The opt-in **eagle4_gguf** mode uses a separately supplied native EAGLE-4 runtime
+and a verified Qwen3.8 target/draft pair. The separate **EAGLE-4 server** entry
+connects to a compatible user-managed SGLang server. Both preserve existing
+model and acceleration defaults; neither attaches an arbitrary drafter to Bonsai
+or adds EAGLE-4 to MLX. See the
+[EAGLE-4 setup and platform boundaries](docs/eagle4-acceleration.md).
+- [Optional Qwen4 35B A3B presets](docs/qwen4-presets.md): stock and abliterated profiles on a shared ternary backbone.
 
 ### Desktop controls, chat and model memory
 

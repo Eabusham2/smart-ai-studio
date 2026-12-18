@@ -11,12 +11,24 @@ output-cap authority.
 from __future__ import annotations
 
 
+def structured_server_prompt(controller, prompt, history):
+    # The server owns its chat template. Never guess or wrap this a second time.
+    messages = [{key: value for key, value in turn.items() if key != "display_thoughts"}
+                for turn in (history or [])]
+    if (not messages or messages[-1].get("role") != "user"
+            or messages[-1].get("content") != prompt):
+        messages.append({"role": "user", "content": prompt})
+    return controller.prepare_chat_prompt(messages)
+
+
 def install(cls) -> None:
     if getattr(cls, "_full_context_hardening_installed", False):
         return
 
     def full_history_prompt(self, prompt, history=None):
         controller = getattr(self, "controller_backend", None)
+        if getattr(controller, "runtime", None) in {"eagle4", "qwen4_server"}:
+            return structured_server_prompt(controller, prompt, history)
         if (getattr(controller, "runtime", None) == "strata"
                 or (getattr(controller, "runtime", None) == "prism_speculative"
                     and getattr(controller, "recurrent_source_runtime", None) == "strata"

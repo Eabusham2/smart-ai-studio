@@ -192,6 +192,10 @@ class ProReasoningEngine:
         Supports multi-engine execution (MLX, GGUF, BitNet, PyTorch) across presets and custom models.
         """
         with self._model_lock:
+            if (model_info or {}).get("qwen4_server") is True:
+                return self._load_qwen4_server(model_name, model_info)
+            if (model_info or {}).get("eagle4_server") is True:
+                return self._load_eagle4_server(model_name, model_info)
             unloaded = self.unload_model()  # Strictly unload previous model first
             if isinstance(unloaded, dict) and unloaded.get("status") == "error":
                 # Retain a Strata owner whose verified processes could not yet be
@@ -304,6 +308,19 @@ class ProReasoningEngine:
                 if target_backend == "auto":
                     target_backend = resolved_backend
 
+            # Only the owner's explicit Studio preference can select or start
+            # cafe-llama.cpp. Never trust executable paths in downloaded model metadata.
+            cafe_options = getattr(self, "lossless_speed_options", {})
+            cafe_requested = (cafe_options.get("enabled", True)
+                              and cafe_options.get("speculative_mode") == "eagle4_gguf")
+            if cafe_requested and (target_backend != "gguf" or info.get("bonsai25_mtp")):
+                if target_backend == "mlx":
+                    from core.eagle4_native_mlx import native_mlx_status
+                    reason = native_mlx_status(info)["message"]
+                else:
+                    reason = "Local EAGLE-4 requires a supported Qwen3.8-27B GGUF, not this model."
+                return {"status": "error", "model": model_name, "backend": target_backend, "error": reason}
+
             # Select the compute runtime for the same MLX checkpoint.
             if target_backend == "mlx" and portable_mlx:
                 from core.cross_platform_mlx import select_mlx_runtime
@@ -342,7 +359,7 @@ class ProReasoningEngine:
             # not as an unfiltered lookup of a repository's default branch.
             pinned = bool(info.get("repo_revision") or info.get("source_revision"))
             exact_manifest = pinned and bool(info.get("download_required_files"))
-            if (self.settings.auto_download or exact_manifest) and controller_runtime != "strata":
+            if not cafe_requested and (self.settings.auto_download or exact_manifest) and controller_runtime != "strata":
                 from core.hf_downloader import resolve_cached_model_path
                 lookup = dict(info)
                 if not lookup.get("repo_id"):
@@ -506,8 +523,13 @@ class ProReasoningEngine:
 
                 # 2. GGUF / Llama.cpp Cross-Platform
                 if target_backend == "gguf":
-                    target_path, resolved_mmproj = resolve_gguf_artifacts(target_path, info)
-                    mmproj_path = resolved_mmproj or mmproj_path
+                    if cafe_requested:
+                        # No repository or directory resolver may fetch or substitute weights.
+                        # CafeEagle4Backend validates the exact file the user selected instead.
+                        mmproj_path = mmproj_path or info.get("mmproj_file") or info.get("mmproj_path")
+                    else:
+                        target_path, resolved_mmproj = resolve_gguf_artifacts(target_path, info)
+                        mmproj_path = resolved_mmproj or mmproj_path
                     self.active_model_path = target_path
                     gguf_cls = (
                         PrismGGUFReasoningBackend
@@ -517,7 +539,16 @@ class ProReasoningEngine:
                     speed_options = getattr(self, "lossless_speed_options", {})
                     native_options = {}
                     server_path = info.get("speculative_server_path") or speed_options.get("speculative_server_path")
-                    if server_path and not info.get("bonsai25_mtp"):
+                    if cafe_requested:
+                        from core.engines.cafe_eagle4 import CafeEagle4Backend
+                        gguf_cls = CafeEagle4Backend
+                        self.active_input_modalities = {"text"}
+                        server_path = cafe_options.get("eagle4_gguf_server_path")
+                        native_options = {
+                            "server_path": server_path, "draft_model_path": cafe_options.get("eagle4_gguf_draft_path"),
+                            "max_draft_tokens": cafe_options.get("max_draft_tokens"),
+                        }
+                    elif server_path and not info.get("bonsai25_mtp"):
                         from core.bundled_native import resolve_runtime_selection
                         from core.engines.prism_speculative_engine import PrismSpeculativeReasoningBackend
                         server_path, receipt_path = resolve_runtime_selection(
@@ -777,9 +808,102 @@ class ProReasoningEngine:
         self.active_input_modalities = {"text"}
         return {"status": "unloaded", "previous_model": old_model}
 
+    def _load_qwen4_server(self, model_name, model_info):
+        """Connect only the explicit catalog preset, without touching the old model on failure."""
+        from config.qwen4_models import QWEN4_PRESETS
+        from core.engines.qwen4_server_engine import Qwen4ServerConfig, Qwen4ServerReasoningBackend
+
+        failure = {"status": "error", "model": model_name, "backend": "qwen4_server"}
+        connection = model_info.get("qwen4_connection")
+        preset = QWEN4_PRESETS.get(model_info.get("key"))
+        if (not preset or not isinstance(connection, Qwen4ServerConfig)
+                or any(getattr(connection, field) != preset[field]
+                       for field in ("checkpoint_filename", "model_id", "projector_filename"))
+                or getattr(connection, "lora_filename", "") != preset.get("lora_filename", "")):
+            return {**failure, "error": "Configure this Qwen4 preset with its matching loopback server."}
+        cancel = getattr(self, "_model_load_cancelled", None)
+        speed_cancel = getattr(self, "_speed_cancel_event", None)
+
+        def cancelled():
+            return (callable(cancel) and cancel()) or (speed_cancel is not None and speed_cancel.is_set())
+
+        if cancelled():
+            return {"status": "cancelled"}
+        remote = Qwen4ServerReasoningBackend(connection)
+        context = getattr(self, "_context_budget_tokens", None)
+        loaded = remote.load_model(cancelled=cancelled, context_tokens=context or None)
+        if cancelled() or not loaded:
+            remote.unload_model()
+            if cancelled():
+                return {"status": "cancelled"}
+            return {**failure, "error": remote.last_error or "Could not verify the Qwen4 server."}
+        try:
+            result = self.unload_model()
+        except BaseException:
+            remote.unload_model()
+            raise
+        if not isinstance(result, dict) or result.get("status") != "unloaded":
+            remote.unload_model()
+            return {**failure, "error": "The current model did not safely unload."}
+        if cancelled():
+            remote.unload_model()
+            return {"status": "cancelled"}
+        self.controller_backend, self.active_backend = remote, "controller"
+        self.active_model_name, self.active_model_path = model_name, "qwen4://server"
+        self.active_input_modalities = {"text", "image"} if remote.supports_media_input("image") else {"text"}
+        return {"status": "loaded", "model": model_name, "backend": "qwen4_server",
+                "path": self.active_model_path, "trainable": False}
+
+    def _load_eagle4_server(self, model_name, model_info):
+        """Verify the explicitly selected endpoint before touching the current model."""
+        from core.eagle4_config import Eagle4Config
+        from core.engines.eagle4_engine import Eagle4ReasoningBackend
+
+        error = {"status": "error", "model": model_name, "backend": "eagle4"}
+        config = model_info.get("eagle4_config")
+        if not isinstance(config, Eagle4Config):
+            return {**error, "error": "Configure the EAGLE-4 server in Speedups first."}
+        cancel = getattr(self, "_model_load_cancelled", None)
+        speed_cancel = getattr(self, "_speed_cancel_event", None)
+
+        def cancelled():
+            return (callable(cancel) and cancel()) or (speed_cancel is not None and speed_cancel.is_set())
+
+        if cancelled():
+            return {"status": "cancelled"}
+        backend = Eagle4ReasoningBackend(config)
+        context = getattr(self, "_context_budget_tokens", None)
+        loaded = backend.load_model(cancelled=cancelled, context_tokens=context or None)
+        if cancelled():
+            backend.unload_model()
+            return {"status": "cancelled"}
+        if not loaded:
+            backend.unload_model()
+            return {**error, "error": backend.last_error or "Cannot verify the EAGLE-4 server."}
+        try:
+            unloaded = self.unload_model()
+        except BaseException:
+            backend.unload_model()
+            raise
+        if isinstance(unloaded, dict) and unloaded.get("status") == "error":
+            backend.unload_model()
+            return {**unloaded, "requested_model": model_name}
+        if cancelled():
+            backend.unload_model()
+            return {"status": "cancelled"}
+        self.controller_backend = backend
+        self.active_backend = "controller"
+        self.active_model_name = model_name
+        self.active_model_path = "eagle4://server"
+        self.active_input_modalities = {"text"}
+        return {"status": "loaded", "model": model_name, "backend": "eagle4",
+                "path": self.active_model_path}
+
     def calculate_token_entropy(self, prompt: str) -> float:
         """Evaluates model next-token Shannon entropy across supported backends."""
         if self.controller_backend and getattr(self.controller_backend, "is_loaded", False):
+            if getattr(self.controller_backend, "runtime", None) in {"eagle4", "qwen4_server"}:
+                raise RuntimeError("The selected server does not expose model entropy.")
             if getattr(self.controller_backend, "runtime", None) == "tensorfold_mlx":
                 raise RuntimeError("This runtime does not expose model entropy. Select an explicit thinking branch count.")
             try:
@@ -816,6 +940,10 @@ class ProReasoningEngine:
 
     def _format_prompt_with_history(self, prompt: str, history: Optional[List[Dict[str, str]]] = None) -> str:
         """Packs previous conversational turns within context window with dynamic RAM pressure scaling."""
+        controller = getattr(self, "controller_backend", None)
+        if getattr(controller, "runtime", None) in {"eagle4", "qwen4_server"}:
+            from core.full_context_hardening import structured_server_prompt
+            return structured_server_prompt(controller, prompt, history)
         max_context_tokens = get_auto_context_window_size()
 
         # Real-time memory pressure guard for context window:
@@ -1089,7 +1217,10 @@ class ProReasoningEngine:
         # 0. Specialized controller streaming
         if self.controller_backend and getattr(self.controller_backend, "is_loaded", False):
             has_yielded = False
-            is_sidecar = getattr(self.controller_backend, "runtime", None) in {"strata", "tensorfold_mlx"}
+            runtime = getattr(self.controller_backend, "runtime", None)
+            if runtime in {"eagle4", "qwen4_server"}:
+                self.controller_backend.context_budget_tokens = getattr(self, "_context_budget_tokens", None)
+            is_sidecar = runtime in {"strata", "tensorfold_mlx", "eagle4", "qwen4_server"}
             cancel_options = {"cancelled": cancel_event.is_set} if is_sidecar and cancel_event is not None else {}
             stream = self.controller_backend.stream_generate_tokens(
                 prompt=formatted_prompt,
