@@ -132,10 +132,22 @@ const context = {repo: {owner: 'test-owner', repo: 'test-repo'}, sha: p.sha,
 const calls = [];
 let moved = false;
 const github = {
-  paginate: async (method, args) => { calls.push(['assets', args]); return p.assets; },
+  paginate: async (method, args) => {
+    if (args.release_id === undefined) {
+      calls.push(['releases', args]);
+      return [{id: 41, tag_name: 'v0.0.1', draft: false}, {id: 42, tag_name: p.tag, draft: true}];
+    }
+    calls.push(['assets', args]);
+    return p.assets;
+  },
   rest: {
     repos: {
-      getReleaseByTag: async args => { calls.push(['release', args]); return {data: {id: 42}}; },
+      getReleaseByTag: async args => {
+        calls.push(['release', args]);
+        if (p.fault === 'draft_release') { const error = new Error('Not Found'); error.status = 404; throw error; }
+        return {data: {id: 42}};
+      },
+      listReleases: function () {},
       listReleaseAssets: function () {},
       deleteReleaseAsset: async args => {
         calls.push(['delete', args]);
@@ -250,3 +262,11 @@ def test_pipeline_bundles_native_artifacts_and_uploads_only_verified_allowlist()
     assert 'build_bonsai2_bundled_zip.py' not in source and 'build_macos_noadmin_portable.py' not in source
     assert "for item in rows:" in source and "str(Path('dist') / item['name'])" in source
     assert 'cancel-in-progress: false' in source
+
+
+def test_new_version_draft_is_found_and_published_at_the_packaged_commit(tmp_path):
+    result = run_release_gate(tmp_path, tag='v9.9.9', fault='draft_release')
+    assert result['error'] is None
+    publish = next(args for method, args in result['calls'] if method == 'publish')
+    assert publish['release_id'] == 42
+    assert publish['target_commitish'] == SHA and publish['draft'] is False

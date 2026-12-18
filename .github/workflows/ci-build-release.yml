@@ -1076,7 +1076,17 @@ jobs:
                 expected.length < 10 || expected.length > 19 || new Set(expected.map(item => item.name)).size !== expected.length) {
               throw new Error('Invalid canonical release asset manifest.');
             }
-            const { data: release } = await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+            let release;
+            try {
+              ({ data: release } = await github.rest.repos.getReleaseByTag({ owner, repo, tag }));
+            } catch (error) {
+              if (error.status !== 404) throw error;
+              // A new version's release is still a draft, and a draft's tag only
+              // exists once it is published, so find it in the release list.
+              const releases = await github.paginate(github.rest.repos.listReleases, { owner, repo, per_page: 100 });
+              release = releases.find(item => item.tag_name === tag && item.draft);
+              if (!release) throw new Error(`No release or draft found for ${tag}.`);
+            }
             const assets = await github.paginate(github.rest.repos.listReleaseAssets, {
               owner, repo, release_id: release.id, per_page: 100,
             });
@@ -1122,7 +1132,8 @@ jobs:
               const { data: ref } = await github.rest.git.getRef({ owner, repo, ref: 'tags/latest' });
               if (ref.object.type !== 'commit' || ref.object.sha !== context.sha) throw new Error('Rolling tag did not move to the verified source.');
             }
+            // Publishing creates a new version's tag, so point it at the packaged commit.
             await github.rest.repos.updateRelease({ owner, repo, release_id: release.id,
               name: process.env.RELEASE_TITLE, body: await fs.readFile('smartai-release-notes.md', 'utf8'),
-              draft: false, make_latest: 'true' });
+              target_commitish: context.sha, draft: false, make_latest: 'true' });
             core.notice(`Published ${expected.length} verified downloads at ${context.sha}.`);
