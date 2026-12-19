@@ -310,7 +310,7 @@ The merged revision passed all six platform/Python CI lanes and real MLX CPU and
 Metal learning tests. These include smaller packed Bonsai/CRACK layouts; full 27B
 recall, throughput and peak memory have not been measured in these runs.
 [Completed validation and release record](docs/validation/test-time-learning.md#merged-revision-and-published-release-pr-17)
-· [Downloads](https://github.com/Eabusham2/smart-ai-studio/releases/tag/latest)
+· [Downloads](https://github.com/Eabusham2/smart-ai-studio/releases/latest)
 · [Research coverage and offline-training exclusions](docs/ttt-research-coverage.md)
 
 ## 🤖 Model Matrix & Architectures
@@ -459,13 +459,13 @@ smoke check.
 
 ### Choose your download
 
-[Open the current release](https://github.com/Eabusham2/smart-ai-studio/releases/tag/latest).
+[Open the current release](https://github.com/Eabusham2/smart-ai-studio/releases/latest).
 
 | Computer | Full app with dependencies | Smaller Setup download |
 | --- | --- | --- |
-| Apple Silicon Mac | [Mac installer](https://github.com/Eabusham2/smart-ai-studio/releases/download/latest/Install-SmartAI-macOS-Full.zip), or [portable ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/download/latest/SmartAI-macOS-arm64-portable.zip) | [Mac Setup ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/download/latest/SmartAI-macOS-arm64-Setup.zip) |
-| Windows x64 | [Windows portable ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/download/latest/SmartAI-Windows-x86_64-portable.zip) | [Windows Setup ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/download/latest/SmartAI-Windows-x86_64-Setup.zip) |
-| Linux x64 | [Linux portable downloader](https://github.com/Eabusham2/smart-ai-studio/releases/download/latest/Download-SmartAI-Linux.sh) | [Linux Setup ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/download/latest/SmartAI-Linux-x86_64-Setup.zip) |
+| Apple Silicon Mac | [Mac installer](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/Install-SmartAI-macOS-Full.zip), or [portable ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-macOS-arm64-portable.zip) | [Mac Setup ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-macOS-arm64-Setup.zip) |
+| Windows x64 | [Windows portable ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-Windows-x86_64-portable.zip) | [Windows Setup ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-Windows-x86_64-Setup.zip) |
+| Linux x64 | [Linux portable downloader](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/Download-SmartAI-Linux.sh) | [Linux Setup ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-Linux-x86_64-Setup.zip) |
 
 **Mac:** Quit SmartAI, download the installer ZIP, extract it, then double-click
 the included `Install-SmartAI-macOS-Full.command`. The ZIP preserves the permission
