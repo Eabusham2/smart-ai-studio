@@ -78,6 +78,11 @@ def bonsai_model_info(*, crack: bool = False, is_apple_silicon: bool = True) -> 
     if is_apple_silicon:
         info["download_required_files"] = list(MLX_REQUIRED_FILES)
         info["download_allow_patterns"] = list(MLX_REQUIRED_FILES)
+    else:
+        # Override the MLX registry manifest when selecting the GGUF artifact.
+        # The pinned GGUF and projector resolver derives their exact files.
+        info["download_required_files"] = None
+        info["download_allow_patterns"] = None
     return info
 
 

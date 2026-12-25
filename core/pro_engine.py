@@ -244,10 +244,12 @@ class ProReasoningEngine:
                             use_mlx = backend == "mlx" or (backend != "gguf" and apple)
                         selected_preset = bonsai_model_info(crack=preset_id == "model_2", is_apple_silicon=use_mlx)
                         target_path = model_path or info.get("model_path") or info.get("path") or info.get("repo_id") or selected_preset["repo_id"]
-                        info = {**preset, **selected_preset, **info}
+                        from core.hf_downloader import merge_model_artifact_selection
+                        info = merge_model_artifact_selection(merge_model_artifact_selection(preset, selected_preset), info)
                     else:
                         target_path = model_path or info.get("model_path") or info.get("path") or preset.get("default_repo_id", self.settings.mlx_model_path)
-                        info = {**preset, **info}
+                        from core.hf_downloader import merge_model_artifact_selection
+                        info = merge_model_artifact_selection(preset, info)
                     mmproj_path = preset.get("mmproj")
                     if info.get("input_modalities"):
                         self.active_input_modalities = {

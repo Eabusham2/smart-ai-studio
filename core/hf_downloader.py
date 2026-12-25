@@ -205,7 +205,7 @@ def resolve_cached_snapshot(repo_id: str, revision=None, *, allow_patterns=None,
         for index, cache_root in enumerate(cache_roots or [None]):
             try:
                 snapshot = snapshot_download(**options, **({"cache_dir": cache_root} if index else {}))
-                if _local_selection_present(snapshot, required_files):
+                if cached_snapshot_matches_selection(snapshot, repo_id, revision) and _local_selection_present(snapshot, required_files):
                     return os.path.abspath(snapshot)
             except Exception:
                 continue
@@ -214,11 +214,64 @@ def resolve_cached_snapshot(repo_id: str, revision=None, *, allow_patterns=None,
     return None
 
 
+def cached_snapshot_matches_selection(path, repo_id=None, revision=None) -> bool:
+    """A Hub snapshot path must belong to the selected repository and commit.
+
+    Ordinary explicitly selected local folders are not Hub snapshots and retain
+    their existing validation semantics. Do not resolve symlinks to blob paths:
+    the repository and revision are represented by the logical snapshot path.
+    """
+    expected_repo = ("models--" + str(repo_id).replace("/", "--")).casefold() if repo_id else None
+    pinned = isinstance(revision, str) and re.fullmatch(r"[0-9a-fA-F]{40}", revision)
+    parts = os.path.abspath(str(path)).replace(os.sep, "/").split("/")
+    for index, part in enumerate(parts):
+        if (part == "snapshots" and index > 0 and parts[index - 1].startswith("models--")
+                and index + 1 < len(parts)):
+            if expected_repo and parts[index - 1].casefold() != expected_repo:
+                return False
+            if pinned and parts[index + 1].casefold() != revision.casefold():
+                return False
+    return True
+
+
+# Fields are tied to a selected source, commit or quantization, not a display
+# name. Keep defaults and UI metadata, but never inherit another source's
+# manifest, cached path, projector or component receipts.
+_SOURCE_ARTIFACT_FIELDS = {
+    "repo_revision", "source_revision", "download_required_files", "download_allow_patterns",
+    "download_components", "download_bytes", "download_primary_bytes", "path", "model_path",
+    "component_paths", "component_files", "gguf_file", "gguf_files", "gguf_sha256",
+    "gguf_preference", "mmproj_file", "mmproj_repo_id", "mmproj_repo_revision",
+    "mmproj_path", "mtp_file", "mtp_sha256",
+}
+_QUANT_ARTIFACT_FIELDS = {
+    "gguf_file", "gguf_files", "gguf_sha256", "gguf_preference",
+    "download_required_files", "download_allow_patterns", "path", "model_path",
+    "component_paths", "component_files",
+}
+
+
+def merge_model_artifact_selection(preset, selected):
+    """Overlay source-specific metadata atomically when its identity changes."""
+    base, incoming = dict(preset or {}), dict(selected or {})
+    old_repo = base.get("repo_id") or base.get("default_repo_id")
+    old_revision = base.get("repo_revision") or base.get("source_revision")
+    new_revision = incoming.get("repo_revision") or incoming.get("source_revision")
+    repo_changed = bool(old_repo and incoming.get("repo_id") and incoming["repo_id"] != old_repo)
+    revision_changed = bool(new_revision and old_revision and new_revision != old_revision)
+    if repo_changed or revision_changed:
+        for field in _SOURCE_ARTIFACT_FIELDS:
+            base.pop(field, None)
+    elif "gguf_file" in incoming and incoming["gguf_file"] != base.get("gguf_file"):
+        for field in _QUANT_ARTIFACT_FIELDS:
+            base.pop(field, None)
+    return {**base, **incoming}
+
+
 def resolve_cached_model_path(model_info: Dict[str, Any], explicit_path=None) -> Optional[str]:
     """Return the complete selected local model for UI, Eval, and loading."""
     info = model_info or {}
     revision = info.get("repo_revision") or info.get("source_revision")
-    pinned = isinstance(revision, str) and len(revision) == 40 and all(c in "0123456789abcdefABCDEF" for c in revision)
     required = info.get("download_required_files")
     if required is None and info.get("gguf_file"):
         required = list(info.get("gguf_files") or [info["gguf_file"]])
@@ -229,14 +282,13 @@ def resolve_cached_model_path(model_info: Dict[str, Any], explicit_path=None) ->
             continue
         expanded = os.path.abspath(os.path.expanduser(str(candidate)))
         if os.path.exists(expanded):
-            parts = expanded.replace(os.sep, "/").split("/")
-            # A stale recorded Hub cache path cannot override a newly selected
-            # commit. Explicit custom folders retain their normal semantics.
-            if pinned and any(part == "snapshots" and index > 0 and parts[index - 1].startswith("models--")
-                                and index + 1 < len(parts) and parts[index + 1].lower() != revision.lower()
-                                for index, part in enumerate(parts)):
+            if not cached_snapshot_matches_selection(expanded, info.get("repo_id"), revision):
                 continue
-            return expanded if _local_selection_present(expanded, required) else None
+            if _local_selection_present(expanded, required):
+                return expanded
+            # Stale or incomplete saved hints must not block resolution of a
+            # complete exact snapshot in the current cache.
+            continue
     repo_id = info.get("repo_id") or explicit_path or info.get("model_path")
     return resolve_cached_snapshot(repo_id, revision,
                                    allow_patterns=info.get("download_allow_patterns"),

@@ -98,3 +98,17 @@ def test_real_accelerator_context_learning(request):
     assert drift > 0
     assert metadata["ewc_used"] and metadata["optimizer_steps"] > 0
     assert {p.device.type for p in lora_parameters(backend.model).values()} == {device}
+
+
+def test_windows_gpu_probe_handles_missing_and_real_stdout(monkeypatch):
+    from unittest.mock import Mock
+    monkeypatch.setattr(gpu.platform, "system", lambda: "Windows")
+    gpu.display_vendors.cache_clear()
+    try:
+        monkeypatch.setattr(gpu.subprocess, "run", Mock())
+        assert gpu.display_vendors() == set()
+        gpu.display_vendors.cache_clear()
+        monkeypatch.setattr(gpu.subprocess, "run", lambda *a, **k: NS(stdout="PCI\\VEN_8086&DEV_1234"))
+        assert gpu.display_vendors() == {"intel"}
+    finally:
+        gpu.display_vendors.cache_clear()

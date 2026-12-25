@@ -4197,7 +4197,7 @@ class SmartAIChatbotApp:
                 else:
                     self.is_model_loaded = False
                     self._sync_memory_watchdog(force_stop=True)
-                    error = str(load_res.get("error") or "Model could not be loaded.")
+                    error = str(load_res.get("error") or load_res.get("message") or "Model could not be loaded.")
                     self.lbl_model_status.configure(
                         text=f"⚠ Load Failed ({target_info['short_name']})", fg=self.C["accent_red"]
                     )

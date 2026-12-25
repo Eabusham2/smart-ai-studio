@@ -93,10 +93,15 @@ register_runtime_family("bonsai2_hadamard", _bonsai2_runtime)
 def resolve_local_snapshot(identifier: str, revision: Optional[str] = None, *,
                            allow_patterns=None, required_files=None) -> str:
     """Resolve a local path or selected Hub snapshot without networking."""
-    from core.hf_downloader import _local_selection_present, resolve_cached_snapshot
+    from core.hf_downloader import _local_selection_present, cached_snapshot_matches_selection, resolve_cached_snapshot
     value = os.path.abspath(os.path.expanduser(identifier)) if os.path.exists(os.path.expanduser(identifier)) else identifier
     if os.path.exists(value):
-        return value if required_files is None or _local_selection_present(value, required_files) else identifier
+        if not cached_snapshot_matches_selection(value, revision=revision):
+            raise RuntimeError("Cached snapshot revision differs from the selected model.")
+        if required_files is not None and not _local_selection_present(value, required_files):
+            names = ", ".join(str(name) for name in list(required_files)[:5])
+            raise RuntimeError(f"Selected local snapshot is missing required artifact files: {names}.")
+        return value
     return resolve_cached_snapshot(identifier, revision, allow_patterns=allow_patterns,
                                    required_files=required_files) or identifier
 
@@ -113,9 +118,20 @@ def resolve_gguf_artifacts(identifier: str, model_info: Optional[Dict[str, Any]]
     patterns = info.get("download_allow_patterns")
     if patterns is None:
         patterns = required or None
-    root = resolve_local_snapshot(identifier, info.get("repo_revision") or info.get("source_revision"),
-                                   allow_patterns=patterns,
-                                   required_files=required or None)
+    from core.hf_downloader import cached_snapshot_matches_selection
+    revision = info.get("repo_revision") or info.get("source_revision")
+    if os.path.exists(os.path.expanduser(identifier)) and not cached_snapshot_matches_selection(
+            identifier, info.get("repo_id"), revision):
+        if not info.get("repo_id"):
+            raise RuntimeError("Cached GGUF snapshot does not match the selection.")
+        identifier = info["repo_id"]
+    # Explicit GGUF paths support unique legacy basenames and provide more
+    # precise file/shard/projector errors below. Hub cache lookups still use
+    # the complete exact manifest.
+    local_identifier = os.path.exists(os.path.expanduser(identifier))
+    root = (resolve_local_snapshot(identifier, revision) if local_identifier else
+            resolve_local_snapshot(identifier, revision, allow_patterns=patterns,
+                                   required_files=required or None))
 
     def exact_artifact(directory, relative_name):
         relative = PurePosixPath(relative_name)
@@ -153,9 +169,9 @@ def resolve_gguf_artifacts(identifier: str, model_info: Optional[Dict[str, Any]]
                     "Refusing to substitute another quant."
                 )
             model_file = selected
-            for required in info.get("gguf_files") or ():
-                if exact_artifact(root, required) is None:
-                    raise RuntimeError(f"Selected GGUF shard is missing: {required}")
+            for shard in info.get("gguf_files") or ():
+                if exact_artifact(root, shard) is None:
+                    raise RuntimeError(f"Selected GGUF shard is missing: {shard}")
         else:
             projectors = [
                 p for p in ggufs
@@ -202,6 +218,18 @@ def resolve_gguf_artifacts(identifier: str, model_info: Optional[Dict[str, Any]]
         if projectors:
             mmproj = max(projectors, key=lambda p: p.stat().st_size)
 
+    # Validate every extra file, not merely the selected GGUF. Direct files
+    # can be nested inside a snapshot; recover the selection root without
+    # following the Hub's blob symlinks.
+    selected_root = Path(root) if os.path.isdir(root) else Path(root).parent
+    if os.path.isfile(root) and explicit_model:
+        relative = PurePosixPath(explicit_model)
+        if Path(root).as_posix().endswith("/" + relative.as_posix()):
+            selected_root = Path(root).parents[len(relative.parts) - 1]
+    for filename in required:
+        found = exact_artifact(selected_root, filename)
+        if found is None or found.stat().st_size <= 0:
+            raise RuntimeError(f"Selected GGUF snapshot is missing required artifact files: {filename}.")
     return str(model_file), str(mmproj) if mmproj else None
 
 

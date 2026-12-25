@@ -281,3 +281,42 @@ def test_snapshot_lookup_uses_exact_model_and_projector_revisions(monkeypatch, t
                       {"allow_patterns": selected, "required_files": selected}),
                      (info["mmproj_repo_id"], info["mmproj_repo_revision"],
                       {"allow_patterns": [info["mmproj_file"]], "required_files": [info["mmproj_file"]]})]
+
+
+@pytest.mark.parametrize("crack", [False, True])
+@pytest.mark.parametrize("apple", [False, True])
+def test_registry_overlay_preserves_each_bonsai_format_cache(tmp_path, monkeypatch, crack, apple):
+    from config.settings import MODEL_PRESETS
+    from core.hf_downloader import merge_model_artifact_selection, resolve_cached_model_path
+    from core.controller_runtime import resolve_gguf_artifacts
+    from core import hf_transfer
+    selected = bonsai_model_info(crack=crack, is_apple_silicon=apple)
+    preset = MODEL_PRESETS["model_2" if crack else "model_1"]
+    merged = merge_model_artifact_selection(preset, selected)
+    paths = {}
+    model = tmp_path / ("models--" + selected["repo_id"].replace("/", "--")) / "snapshots" / selected["repo_revision"]
+    model.mkdir(parents=True)
+    files = selected.get("download_required_files") or [selected["gguf_file"]]
+    for name in files:
+        target = model / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"fixture")
+    paths[selected["repo_id"]] = model
+    if not apple:
+        projector = tmp_path / ("models--" + selected["mmproj_repo_id"].replace("/", "--")) / "snapshots" / selected["mmproj_repo_revision"]
+        projector.mkdir(parents=True, exist_ok=True)
+        (projector / selected["mmproj_file"]).write_bytes(b"fixture")
+        paths[selected["mmproj_repo_id"]] = projector
+        assert not merged.get("download_required_files")
+    def snapshot(**kwargs):
+        assert kwargs["local_files_only"] is True
+        return str(paths[kwargs["repo_id"]])
+    monkeypatch.setattr(hf_transfer, "snapshot_download", snapshot)
+    assert resolve_cached_model_path(merged, explicit_path=selected["repo_id"]) == str(model)
+    if not apple:
+        weights, mmproj = resolve_gguf_artifacts(str(model), merged)
+        assert Path(weights) == model / selected["gguf_file"]
+        assert Path(mmproj) == projector / selected["mmproj_file"]
+        (projector / selected["mmproj_file"]).unlink()
+        with pytest.raises(RuntimeError, match="projector|missing required artifact files.*mmproj"):
+            resolve_gguf_artifacts(str(model), merged)

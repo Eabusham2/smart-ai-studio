@@ -63,8 +63,9 @@ def display_vendors():
                  "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty PNPDeviceID"],
                 text=True, capture_output=True, check=True, timeout=8,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            output = result.stdout if isinstance(result.stdout, str) else ""
             for key, vendor in pci.items():
-                if "VEN_" + key.upper() in result.stdout.upper():
+                if "VEN_" + key.upper() in output.upper():
                     vendors.add(vendor)
         except (OSError, subprocess.SubprocessError):
             pass

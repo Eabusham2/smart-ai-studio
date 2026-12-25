@@ -603,6 +603,10 @@ jobs:
         with:
           version: '1.4.309.0'
           cache: false
+      - name: Install matching SPIRV-Headers CMake package
+        if: runner.os == 'Windows' && matrix.kind != 'bitnet'
+        shell: bash
+        run: python tools/provision_spirv_headers.py
       - name: Compile pinned shared-weight graph without loading a model
         shell: bash
         env:
@@ -669,6 +673,10 @@ jobs:
         with:
           version: '1.4.309.0'
           cache: false
+      - name: Install matching SPIRV-Headers CMake package
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python tools/provision_spirv_headers.py
       - name: Compile pinned denoiser graph without model weights
         shell: bash
         env:
@@ -844,12 +852,22 @@ jobs:
       - name: Install Linux GUI libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y xvfb libx11-6 libxext6 libxrender1 libxft2 libgl1
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Install Windows GPU package build tools
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python -m pip install 'cmake>=3.28,<4' ninja
       - name: Provision Vulkan SDK for native GPU packages
         if: runner.os != 'macOS'
         uses: humbletim/install-vulkan-sdk@30ba978f977e81b72d091fc8888feb1fb26f9aff # v1.2
         with:
           version: '1.4.309.0'
           cache: false
+      - name: Install matching SPIRV-Headers CMake package
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python tools/provision_spirv_headers.py
       - name: Build bundled runtime and test relocated first launch
         shell: bash
         env:
