@@ -356,6 +356,13 @@ try {
 '''
 
 
+def _windows_helper_flags():
+    # PowerShell must actually execute its waiting handshake and retain
+    # redirected stdio. DETACHED_PROCESS can silently exit on Windows desktops.
+    # CREATE_NO_WINDOW keeps it console-free without severing that behavior.
+    return subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+
+
 def schedule_install(install_root: Path, staged_root: Path, code_relative: str, *,
                      gui_pid: int | None = None, bootstrap_pid: int | None = None):
     """Launch a detached helper; the caller must then use normal app shutdown.
@@ -407,7 +414,7 @@ def schedule_install(install_root: Path, staged_root: Path, code_relative: str, 
             powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
             command = [str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                        "-File", str(helper), "-PlanPath", str(manifest)]
-            options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS}
+            options = {"creationflags": _windows_helper_flags()}
         else:
             helper = transaction / "install.sh"
             helper.write_text(_shell_script(plan), encoding="utf-8")

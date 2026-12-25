@@ -409,6 +409,31 @@ class InstallerTests(unittest.TestCase):
             installer.cleanup_committed_update(manifest)
         self.assertTrue((backup / "preloaded_models/model/weights.bin").exists())
 
+    def test_windows_helper_flags_keep_console_hidden_without_detach(self):
+        # DETACHED_PROCESS can return zero before executing PowerShell on a
+        # real Windows desktop. CREATE_NO_WINDOW retains normal stdio.
+        with mock.patch.object(installer.subprocess, "CREATE_NEW_PROCESS_GROUP", 512, create=True), \
+             mock.patch.object(installer.subprocess, "CREATE_NO_WINDOW", 134217728, create=True), \
+             mock.patch.object(installer.subprocess, "DETACHED_PROCESS", 8, create=True):
+            self.assertEqual(installer._windows_helper_flags(), 134217728 | 512)
+
+    @unittest.skipUnless(os.name == "nt", "Native Windows scheduler handshake")
+    def test_windows_native_scheduler_starts_waiting_before_shutdown(self):
+        self.package(self.install)
+        self.package(self.stage, commit="b")
+        self.user_files(self.install)
+        blocker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: blocker.poll() is None and blocker.kill())
+        process = installer.schedule_install(self.install, self.stage, ".", gui_pid=blocker.pid)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        self.wait_status(process, "waiting")
+        process.terminate()
+        process.wait(timeout=10)
+        self.assertEqual((self.install / "package.txt").read_text(), "a")
+        self.assertEqual((self.stage / "package.txt").read_text(), "b")
+        self.assertFalse(process.smartai_update_backup.exists())
+        self.assertEqual((self.install / "data/memory.db").read_bytes(), b"personal memory")
+
     def test_windows_helper_loads_data_as_json_and_uses_os_process(self):
         # This is structural coverage, not a claim of native Windows execution.
         # It protects against interpreting paths as PowerShell expressions and
