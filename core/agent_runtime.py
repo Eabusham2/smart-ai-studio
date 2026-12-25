@@ -149,19 +149,21 @@ class AgentRuntime:
             return "main" in self._active
 
     def _running(self):
-        return len(self._active) - int("main" in self._active)
+        return len(self._active)
 
     def set_limit(self, limit):
         if type(limit) is not int or limit < 1:
             raise ValueError("Concurrent agents must be at least one.")
         with self._lock:
+            if limit < self._running():
+                raise ValueError("The limit cannot be lower than the number of running agents.")
             self.limit = limit
         self._changed()
 
     def roster(self):
         with self._lock:
             rows = [f"{a.id}: {a.name} ({a.status})" for a in self._agents.values()]
-            return f"{self._running()}/{self.limit} subagents running (main excluded). " + "; ".join(rows)
+            return f"{self._running()}/{self.limit} agents running (main included). " + "; ".join(rows)
 
     def snapshot(self):
         with self._lock:
@@ -343,6 +345,8 @@ class AgentRuntime:
         with self._lock:
             if "main" in self._active:
                 raise RuntimeError("A main chat turn is already running.")
+            if self._running() >= self.limit:
+                raise RuntimeError("No available agent slot. " + self.roster())
             self.controller = controller
             self.main_model = controller.app.active_tab_id
             self.models = {key: info for key, info in controller.app.models_config.items()
@@ -461,7 +465,7 @@ class AgentRuntime:
                         raise
                 if main:
                     with self._lock:
-                        if not agent.pending and self._running() == 0:
+                        if not agent.pending and self._running() == 1:
                             break
                 raw = "".join(parts) if main else answer["content"]
                 visible = "".join(text for thought, text in completed_display_segments(raw) if not thought)

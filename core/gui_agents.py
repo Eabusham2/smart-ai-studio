@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import threading
 import tkinter as tk
-from tkinter import simpledialog, ttk
+from tkinter import messagebox, simpledialog, ttk
 
 from core.agent_runtime import AgentRuntime
 from core.responsive_toolbar import install_wrapping_controls
@@ -29,11 +29,14 @@ class AgentPanel:
         self.limit_button.pack(side="left")
 
     def set_limit(self):
-        value = simpledialog.askinteger("Agent limit", "Maximum concurrent subagents:",
+        value = simpledialog.askinteger("Agent limit", "Maximum concurrent agents:",
                                         initialvalue=self.runtime.snapshot()["limit"], minvalue=1,
                                         parent=self.app.root)
         if value is not None:
-            self.runtime.set_limit(value)
+            try:
+                self.runtime.set_limit(value)
+            except ValueError as exc:
+                messagebox.showwarning("Agent limit", str(exc), parent=self.app.root)
             self.refresh()
 
     def mount(self):

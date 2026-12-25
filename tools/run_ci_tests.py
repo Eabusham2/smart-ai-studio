@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REGRESSION = (
     "test_gui_media_playback.py",
     "test_desktop_app.py",
+    "test_agent_runtime_limits.py",
     "test_best_work_tournament.py",
     "test_best_work_synthesis.py",
     "test_best_work_boundary.py",

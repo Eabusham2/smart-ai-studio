@@ -13,6 +13,7 @@ def test_default_gate_selects_regressions_without_collecting_the_entire_suite():
     assert 20 <= len(selected) <= 60
     assert all((ROOT / path).is_file() for path in selected)
     assert "tests/unit/test_desktop_app.py" in selected
+    assert "tests/unit/test_agent_runtime_limits.py" in selected
     assert "tests/unit/test_best_work_tournament.py" in selected
     assert "tests/unit/test_recurrent_depth_routing.py" in selected
     assert "tests/unit/test_recurrent_depth_packaging.py" in selected
