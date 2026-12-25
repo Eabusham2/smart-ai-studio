@@ -16,6 +16,8 @@ def _widgets(widget):
 
 
 def test_selection_and_reasoning_preferences_survive_restart(tmp_path, monkeypatch):
+    # Mock model sessions never load MLX weights or generation streams.
+    monkeypatch.setattr("core.mlx_thread_owner._bind_mlx_generation_streams", lambda: None)
     path = tmp_path / 'app_preferences.json'
     path.write_text(json.dumps({'memory_limit': {'enabled': False, 'custom': True, 'limit_gb': 14.5},
                                 'lossless_speedups': {'speculative_mode': 'none'},

@@ -20,7 +20,7 @@ from core.speculative_runtime import SpeculativePlan
 def fixture_backend(monkeypatch, tmp_path):
     backend = Bonsai25ReasoningBackend(str(tmp_path / 'model.gguf'), str(tmp_path / 'llama-server'))
     backend._plan = SpeculativePlan('auto', 'mtp', 'target_digest', None, 2)
-    backend._native_help = '--batch-size --ubatch-size --flash-attn --cache-prompt --cache-reuse --cache-ram'
+    backend._native_help = '--batch-size --ubatch-size --flash-attn --cache-prompt --cache-reuse --cache-ram --spec-draft-p-min'
     backend._tune_devices = ['Vulkan0: Intel Arc']
     backend._profile_fingerprint = 'measured-runtime-fingerprint'
     backend._execution_profile = tune.baseline_profile(backend)
@@ -46,7 +46,7 @@ def fixture_backend(monkeypatch, tmp_path):
 def test_retune_measures_and_caches_only_repeatably_improved_matching_output(monkeypatch, tmp_path):
     backend, launched, store = fixture_backend(monkeypatch, tmp_path)
     baseline = tune.baseline_profile(backend)
-    candidate = {**baseline, 'bonsai_draft': 4}
+    candidate = {**baseline, 'bonsai_draft': 5}
     monkeypatch.setattr(tune, 'candidates', lambda *_: [candidate])
     calls = []
 
@@ -76,7 +76,7 @@ def test_retune_measures_and_caches_only_repeatably_improved_matching_output(mon
     tune.apply_cached_profile(fresh)
     assert fresh._execution_profile == candidate and not launched
     command = fresh._build_command(8123)
-    assert command[command.index('--spec-draft-n-max') + 1] == '4'
+    assert command[command.index('--spec-draft-n-max') + 1] == '5'
     assert command[command.index('-m') + 1] == fresh.model_path
     assert command[command.index('-c') + 1] == str(fresh.n_ctx)
     assert command[command.index('--cache-type-k') + 1] == 'f16'
@@ -87,7 +87,7 @@ def test_retune_measures_and_caches_only_repeatably_improved_matching_output(mon
 def test_greedy_output_difference_rejects_faster_result(monkeypatch, tmp_path):
     backend, launched, _ = fixture_backend(monkeypatch, tmp_path)
     baseline = tune.baseline_profile(backend)
-    candidate = {**baseline, 'bonsai_draft': 4}
+    candidate = {**baseline, 'bonsai_draft': 5}
     monkeypatch.setattr(tune, 'candidates', lambda *_: [candidate])
     monkeypatch.setattr(tune, '_measure', lambda owner, stopped: (
         SpeedSample(128, 24, .5 if owner._execution_profile == candidate else 1,
@@ -102,7 +102,7 @@ def test_greedy_output_difference_rejects_faster_result(monkeypatch, tmp_path):
 def test_cancel_restores_previous_profile_and_does_not_cache_partial(monkeypatch, tmp_path):
     backend, launched, store = fixture_backend(monkeypatch, tmp_path)
     initial = tune.baseline_profile(backend)
-    candidate = {**initial, 'bonsai_draft': 4}
+    candidate = {**initial, 'bonsai_draft': 5}
     cancelled = threading.Event()
     monkeypatch.setattr(tune, 'candidates', lambda *_: [candidate])
 
@@ -123,6 +123,7 @@ def test_manual_draft_length_fixed_and_unsupported_flags_not_tried(monkeypatch, 
     backend.max_draft_tokens = 7
     initial = tune.baseline_profile(backend)
     assert all(value['bonsai_draft'] == 7 for value in tune.candidates(backend, initial))
+    assert any(value.get('bonsai_draft_pmin_pct') == 11 for value in tune.candidates(backend, initial))
     assert any(value['bonsai_batch'] == 1024 and value['bonsai_ubatch'] == 256 for value in tune.candidates(backend, initial))
     backend._native_help = ''
     assert tune.candidates(backend, initial) == []
@@ -179,7 +180,7 @@ def test_real_native_counter_event_reports_full_logical_prompt_ttft_and_acceptan
 def _budget_fixture(monkeypatch, tmp_path, *, budget, candidate_rate=2.0, timeout_second=False):
     backend, launched, store = fixture_backend(monkeypatch, tmp_path)
     initial = tune.baseline_profile(backend)
-    choices = [{**initial, 'bonsai_draft': 1}, {**initial, 'bonsai_draft': 4},
+    choices = [{**initial, 'bonsai_draft': 1}, {**initial, 'bonsai_draft': 5},
                {**initial, 'bonsai_batch': 256, 'bonsai_ubatch': 256}]
     monkeypatch.setattr(tune, 'candidates', lambda *_: choices)
     now = [0.0]
@@ -350,3 +351,16 @@ def test_cold_retry_still_empty_is_not_repeated(monkeypatch, tmp_path):
     assert list(backend.stream_generate_tokens('same prompt')) == []
     assert [payload['cache_prompt'] for payload in requests] == [True, False]
     assert not backend._prefix_reusable
+
+
+def test_bonsai25_shared_default_and_tunable_probability(monkeypatch, tmp_path):
+    backend, _, _ = fixture_backend(monkeypatch, tmp_path)
+    baseline = tune.baseline_profile(backend)
+    assert baseline['bonsai_draft'] == 4
+    assert baseline['bonsai_draft_pmin_pct'] == 1
+    choices = tune.candidates(backend, baseline)
+    assert {row['bonsai_draft'] for row in choices} >= {1, 2, 3, 4, 5, 6, 8}
+    backend._execution_profile = {**baseline, 'bonsai_draft_pmin_pct': 26}
+    command = backend._build_command(9000)
+    assert command[command.index('--spec-draft-n-max') + 1] == '4'
+    assert command[command.index('--spec-draft-p-min') + 1] == '0.25'

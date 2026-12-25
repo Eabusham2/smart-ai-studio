@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 
 _KNOB_LIMITS = {"n_threads": 1024, "n_threads_batch": 1024, "prefill_step_size": 8192,
                 "bonsai_batch": 2048, "bonsai_ubatch": 512, "bonsai_draft": 64,
-                "bonsai_flash": 3}
+                "bonsai_flash": 3, "bonsai_draft_pmin_pct": 101}
 _SCHEMA = 1
 _MAX_CACHE_BYTES = 1024 * 1024
 _MAX_PROFILES = 64

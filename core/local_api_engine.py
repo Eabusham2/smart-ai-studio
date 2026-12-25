@@ -121,11 +121,9 @@ class LoadedModelAdapter:
         # The two built-in Bonsai 2.5 presets share the publisher's Qwen3.8
         # sampling recommendations; these override generic llama.cpp defaults.
         if info.get("bonsai25_mtp"):
-            defaults.update(temperature=1.0 if thinking else .7, top_p=.95 if thinking else .8)
-            defaults.update({k: v for k, v in {
-                "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0,
-                "presence_penalty": 0.0 if thinking else 1.5, "frequency_penalty": 0.0,
-            }.items() if k in supported})
+            from core.bonsai_sampling import publisher_defaults
+            defaults.update({key: value for key, value in publisher_defaults(thinking).items()
+                             if key in {"temperature", "top_p"} or key in supported})
         return defaults
 
     def _learn_completed_reply(self, backend, request, raw, starts_thinking, cancel_event):

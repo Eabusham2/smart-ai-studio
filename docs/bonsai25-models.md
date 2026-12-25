@@ -29,8 +29,9 @@ make it compatible.
 
 **MLX:** the publisher's `vision_artifact` loader preserves the multimodal model
 and processor. Its `mtp_artifact` loader attaches the verified head to that same
-resident target. Studio uses `draft_kind="mtp"`; the default draft block is two
-positions (one proposal plus the target's bonus token). MLX work, including the
+resident target. Studio uses `draft_kind="mtp"`; the shared default draft block is five
+positions (four proposals plus the target's bonus token). Overrides remain available,
+and actual optimal depth depends on each device. MLX work, including the
 split mlx-vlm generation modules, stays on the existing owner thread.
 
 MTP is enabled by **auto** or **mtp** in Speedups. Selecting **none** turns MTP off
@@ -53,7 +54,13 @@ or converting them.
 Studio downloads the matching executable archive on first load, verifies its
 size and SHA-256, then caches it. It does not compile a runtime or fetch another
 model for each request. Apple runtimes use Metal; automatic Windows/Linux
-selection uses CUDA when detected, otherwise CPU. Advanced users can choose a
+selection uses CUDA when detected, verified SYCL for supported Intel-only
+x64 GPUs (Linux requires matching oneAPI runtime/driver libraries), Vulkan on
+compatible GPUs otherwise, and CPU on unsupported systems. AUTO can fall back
+from SYCL to Vulkan without changing model or context; explicit variants do
+not silently fall back. The Windows SYCL overlay and CPU base are individually
+pinned and the cached receipt verifies the server and SYCL backend. Advanced
+users can choose a
 published variant with `SMARTAI_BONSAI_NATIVE_VARIANT` or a verified cached server
 with `SMARTAI_BONSAI_SERVER`.
 
@@ -63,7 +70,13 @@ Pro/Best Work workflow. It does not expose a full target vocabulary entropy;
 **Native branches** remains the explicit branch-count control. Native inference
 does not train the GGUF weights.
 
-Bonsai 2.5 accepts **auto**, **mtp** and **none**. The older Bonsai 2 DFlash2 head
+Bonsai 2.5 accepts **auto**, **mtp** and **none**. The common starting MTP
+depth is four drafts, with zero draft probability cutoff on GGUF; Retune compares
+other lengths and cutoffs without changing target weights or KV precision. The
+desktop uses publisher sampling for ordinary turns: thinking temperature 1.0,
+top-p .95; instruct temperature .7, top-p .8 and presence penalty 1.5; both use
+top-k 20, min-p 0 and repetition penalty 1.0. Pro search and explicitly supplied
+API sampling remain independent. The older Bonsai 2 DFlash2 head
 and prompt-lookup configuration belong to the separate original PQ2_0 runtime;
 they cannot be combined with the new 2.5 packs. The older runtime and nine
 speedup controls remain available for their supported artifacts. Read

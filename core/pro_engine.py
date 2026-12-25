@@ -1206,6 +1206,7 @@ class ProReasoningEngine:
                 and not getattr(self.gguf_backend, "is_loaded", False)):
             raise RuntimeError("Load the selected native runtime before generating text.")
         formatted_prompt = self._format_prompt_with_history(prompt, history)
+        from core.bonsai_sampling import scoped_sampling_kwargs
 
         def _boundary_options(owner):
             import inspect
@@ -1252,7 +1253,8 @@ class ProReasoningEngine:
             has_yielded = False
             stream = self.mlx_backend.stream_generate_tokens(
                 prompt=formatted_prompt, max_tokens=self.settings.max_new_tokens,
-                temperature=temperature, top_p=top_p
+                temperature=temperature, top_p=top_p,
+                **scoped_sampling_kwargs(self.mlx_backend),
             )
             try:
                 for token in stream:
@@ -1278,6 +1280,7 @@ class ProReasoningEngine:
                 top_p=top_p,
                 **cancel_options,
                 **_boundary_options(self.gguf_backend),
+                **scoped_sampling_kwargs(self.gguf_backend),
             )
             try:
                 for token in stream:
@@ -1355,6 +1358,7 @@ class ProReasoningEngine:
             raise RuntimeError(f"Load the {name} model before generating text.")
         formatted_prompt = self._format_prompt_with_history(prompt, history)
         ladder = temperatures if temperatures is not None else get_ladder_temperatures(branch_count)
+        from core.bonsai_sampling import scoped_sampling_kwargs, scoped_top_p
 
         def _progress_kwargs(backend):
             if progress_callback is None:
@@ -1421,7 +1425,8 @@ class ProReasoningEngine:
                 branch_count=branch_count,
                 max_tokens=self.settings.max_new_tokens,
                 temperature=ladder if len(ladder) == branch_count else self.settings.search_temperature,
-                top_p=self.settings.search_top_p,
+                top_p=scoped_top_p(self.mlx_backend, self.settings.search_top_p),
+                **scoped_sampling_kwargs(self.mlx_backend),
                 **_progress_kwargs(self.mlx_backend),
                 **_tool_stop_kwargs(self.mlx_backend),
                 **_cancel_kwargs(self.mlx_backend),
@@ -1440,7 +1445,8 @@ class ProReasoningEngine:
                 branch_count=branch_count,
                 max_tokens=self.settings.max_new_tokens,
                 temperature=ladder if len(ladder) == branch_count else self.settings.search_temperature,
-                top_p=self.settings.search_top_p,
+                top_p=scoped_top_p(self.gguf_backend, self.settings.search_top_p),
+                **scoped_sampling_kwargs(self.gguf_backend),
                 **cancel_options,
                 **_progress_kwargs(self.gguf_backend),
                 **_tool_stop_kwargs(self.gguf_backend),
@@ -1648,7 +1654,17 @@ class ProReasoningEngine:
         best_work_selector = getattr(self, "_best_work_select_candidates", None)
         # Path 1: Instant Single-Pass Mode
         if branch_count == 1 and not has_tests and not callable(best_work_selector):
-            candidates = self.generate_parallel_branches(prompt, branch_count=1, history=history, temperatures=temp_ladder, **branch_options)
+            from core.bonsai_sampling import active_bonsai_owner, desktop_defaults, desktop_single_sampling
+            profile = (desktop_defaults(self, self._format_prompt_with_history(prompt, history))
+                       if active_bonsai_owner(self) is not None else None)
+            if profile is not None:
+                if temperature is not None:
+                    profile["temperature"] = temperature
+                temp_ladder = [profile["temperature"]]
+                winning_temp = temp_ladder[0]
+            with desktop_single_sampling(profile):
+                candidates = self.generate_parallel_branches(prompt, branch_count=1, history=history,
+                                                             temperatures=temp_ladder, **branch_options)
             if generation_cancelled():
                 return cancelled_result(candidates)
             if not candidates:

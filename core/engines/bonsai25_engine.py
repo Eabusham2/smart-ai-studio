@@ -8,11 +8,14 @@ assumed. The strict Bonsai 2 / DFlash launch settings remain unchanged.
 from __future__ import annotations
 
 from dataclasses import replace
+import logging
 import subprocess
+import threading
 import time
 
-from config.bonsai_models import GGUF_MTP_HASHES, MMPROJ_SHA256
-from core.bonsai_native_runtime import ensure_bonsai_server
+from config.bonsai_models import (GGUF_MTP_HASHES, MMPROJ_SHA256,
+                                  BONSAI25_DEFAULT_DRAFT_TOKENS, BONSAI25_DEFAULT_DRAFT_PMIN_PERCENT)
+from core.bonsai_native_runtime import ensure_bonsai_server, is_managed_auto_sycl_server
 from core.engines.gguf_engine import GGUFReasoningBackend
 from core.engines.prism_speculative_engine import PrismSpeculativeReasoningBackend, _NativeModelProxy
 from core.speculative_runtime import SpeculativePlan, sha256_file
@@ -68,6 +71,9 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         self._profile_startup_pending = False
         self._profile_fingerprint = None
         self._last_native_load_seconds = None
+        self._startup_retryable = False
+        self._load_cancel_request = None
+        self._cleanup_thread = None
         self._last_cache_prompt_requested = False
         defaults = {"top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0}
         defaults.update(kwargs.pop("sampling_defaults", {}) or {})
@@ -101,37 +107,80 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
             raise RuntimeError("This llama-server does not expose the required Bonsai 2.5 MTP flags")
         mode = "none" if self.mode == "none" else "mtp"
         self._plan = SpeculativePlan(self.mode, mode, target_hash, None,
-                                     (self.max_draft_tokens or 2) if mode == "mtp" else 0,
+                                     (self.max_draft_tokens or BONSAI25_DEFAULT_DRAFT_TOKENS) if mode == "mtp" else 0,
                                      runtime_contract=PUBLISHER_CONTRACT)
         return {"status": "ready", "plan": self._plan.as_dict(), "model_loaded": False,
                 "message": "Pinned Bonsai 2.5 weights and MTP-capable runtime verified; hardware output and speed are unmeasured."}
 
-    def _load_selected_model(self, cancelled):
-        if self._managed_server:
-            try:
-                self.server_path = ensure_bonsai_server(
-                    lambda: self._cancelled.is_set() or self._external_cancelled(cancelled))
-            except Exception as exc:
-                self.last_error = str(exc)
-                return False
+    def _reset_native_profile(self, *, use_cache):
         from core.bonsai_speed_tuning import baseline_profile
         self._prefix_reusable = False
         self._cached_profile = None
         self._profile_fingerprint = None
         self._execution_profile = baseline_profile(self)
-        self._profile_startup_pending = self._auto_profile_enabled
-        loaded = super()._load_selected_model(cancelled)
-        if not loaded and self._cached_profile and not self._external_cancelled(cancelled):
-            # A verified cache entry can become infeasible under new live memory
-            # pressure. Retry the ordinary launch once, never swap artifacts.
-            self._cached_profile = None
-            self._execution_profile = baseline_profile(self)
-            self._profile_startup_pending = False
-            self._cancelled.clear()
-            loaded = super()._load_selected_model(cancelled)
-        if loaded:
-            self._install_proxy()
-        return loaded
+        self._profile_startup_pending = use_cache and self._auto_profile_enabled
+        self._native_help = ""
+        self._plan = None
+        self._last_cache_prompt_requested = False
+        self._startup_retryable = False
+        self._tune_devices = None
+        self._last_native_load_seconds = None
+
+    def _load_selected_model(self, cancelled):
+        # A failed startup cleans up via unload_model(), which sets the normal
+        # generation cancellation event. Track real external cancellation
+        # independently so internal cleanup cannot authorize or prevent retries.
+        request_cancel = threading.Event()
+        self._load_cancel_request = request_cancel
+
+        def was_cancelled():
+            return request_cancel.is_set() or self._external_cancelled(cancelled)
+
+        def install_cancelled():
+            return self._cancelled.is_set() or was_cancelled()
+
+        try:
+            if self._managed_server:
+                try:
+                    self.server_path = ensure_bonsai_server(install_cancelled)
+                except Exception as exc:
+                    self.last_error = str(exc)
+                    return False
+            self._reset_native_profile(use_cache=True)
+            loaded = super()._load_selected_model(was_cancelled)
+            if not loaded and self._startup_retryable and self._cached_profile and not was_cancelled():
+                # A cached profile may become infeasible under live memory
+                # pressure. Retry the baseline once, never swap artifacts.
+                self._reset_native_profile(use_cache=False)
+                self._cancelled.clear()
+                loaded = super()._load_selected_model(was_cancelled)
+            if (not loaded and self._startup_retryable and not was_cancelled()
+                    and self._managed_server and is_managed_auto_sycl_server(self.server_path)):
+                sycl_error = self.last_error
+                # Same model/context/artifacts, one alternate runtime on AUTO
+                # only. Failed preflight, explicit settings and cancellation
+                # never enter this branch. The preceding attempt is unloaded.
+                logging.getLogger(__name__).warning("Bonsai AUTO SYCL startup failed; retrying Vulkan: %s", sycl_error)
+                self._reset_native_profile(use_cache=True)
+                self._cancelled.clear()
+                try:
+                    self.server_path = ensure_bonsai_server(install_cancelled, prefer_sycl=False)
+                except Exception as exc:
+                    self.last_error = f"SYCL startup failed: {sycl_error}; Vulkan preparation failed: {exc}"
+                    return False
+                loaded = super()._load_selected_model(was_cancelled)
+                if not loaded and not was_cancelled():
+                    self.last_error = f"SYCL startup failed: {sycl_error}; Vulkan startup failed: {self.last_error}"
+            if loaded and was_cancelled():
+                self.unload_model()
+                self.last_error = "Native model loading cancelled"
+                return False
+            if loaded:
+                self.last_error = ""
+                self._install_proxy()
+            return loaded
+        finally:
+            self._load_cancel_request = None
 
     def _install_proxy(self):
         self.model = self.tokenizer = _BonsaiModelProxy(self)
@@ -139,7 +188,14 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
 
     def _start_verified_server(self, cancelled_now, *, startup_timeout=180.0):
         started = time.monotonic()
-        result = super()._start_verified_server(cancelled_now, startup_timeout=startup_timeout)
+        self._startup_retryable = False
+        try:
+            result = super()._start_verified_server(cancelled_now, startup_timeout=startup_timeout)
+        except Exception:
+            # Capture actual cancellation before the superclass unload marks
+            # its generation cancel event during failed-startup cleanup.
+            self._startup_retryable = not cancelled_now()
+            raise
         self._last_native_load_seconds = max(0.0, time.monotonic() - started)
         return result
 
@@ -180,6 +236,9 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
             command += ["--cache-ram", "0"]  # avoid copying the owned single-slot KV cache into extra RAM
         if self._plan and self._plan.active_mode == "mtp":
             command += ["--spec-draft-n-min", "0"]
+            if "--spec-draft-p-min" in command:
+                encoded = profile.get("bonsai_draft_pmin_pct", BONSAI25_DEFAULT_DRAFT_PMIN_PERCENT + 1)
+                command[command.index("--spec-draft-p-min") + 1] = format((encoded - 1) / 100, ".2g")
         if self.mmproj_path:
             command += ["--mmproj", self.mmproj_path]
         return command
@@ -267,7 +326,18 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
 
     def cancel_generation(self):
         self._prefix_reusable = False
+        request = self._load_cancel_request
+        if request is not None and self._cleanup_thread != threading.get_ident():
+            request.set()
         return super().cancel_generation()
+
+    def _unload_locked(self):
+        previous = self._cleanup_thread
+        self._cleanup_thread = threading.get_ident()
+        try:
+            return super()._unload_locked()
+        finally:
+            self._cleanup_thread = previous
 
     def prepare_request(self):
         """Reset a completed cancellation before template/tokenizer API calls."""

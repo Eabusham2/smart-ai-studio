@@ -1,0 +1,240 @@
+"""Pinned SYCL runtime selection, installation and device attestation."""
+import hashlib
+import io
+import json
+import tarfile
+import zipfile
+from types import SimpleNamespace
+from pathlib import Path
+
+import pytest
+
+from core import bonsai_native_runtime as runtime
+import accelerator_runtime
+
+
+@pytest.fixture
+def machine(monkeypatch):
+    monkeypatch.setattr(runtime.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(runtime.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(accelerator_runtime, "display_vendors", lambda: {"intel"})
+    monkeypatch.setattr(runtime.shutil, "which", lambda _: None)
+    monkeypatch.delenv("SMARTAI_BONSAI_NATIVE_VARIANT", raising=False)
+    monkeypatch.delenv("SMARTAI_BONSAI_SERVER", raising=False)
+
+
+def test_pinned_archive_identity():
+    win = runtime.ARTIFACTS["bin-win-sycl-x64.zip"]
+    linux = runtime.ARTIFACTS["bin-ubuntu-sycl-fp16-x64.tar.gz"]
+    assert win["size"] == 106974642
+    assert win["sha256"] == "63583ed2233c4a7af34fe08706d40845eb89e5cb7e9c83584ddbcc4821a703b1"
+    assert linux["size"] == 52447032
+    assert linux["sha256"] == "daab875760c67238f79c5e02d84490ecb38c66079e43699dc4f1f5ecf1c0dafa"
+
+
+def test_windows_intel_only_auto(machine, monkeypatch):
+    assert runtime.runtime_variant() == "bin-win-sycl-x64.zip"
+    assert runtime.runtime_variant(prefer_sycl=False) == "bin-win-vulkan-x64.zip"
+    monkeypatch.setattr(accelerator_runtime, "display_vendors", lambda: {"intel", "nvidia"})
+    assert runtime.runtime_variant() == "bin-win-cuda-12.4-x64.zip"
+    monkeypatch.setattr(accelerator_runtime, "display_vendors", lambda: {"intel", "amd"})
+    assert runtime.runtime_variant() == "bin-win-vulkan-x64.zip"
+    monkeypatch.setenv("SMARTAI_BONSAI_NATIVE_VARIANT", "sycl")
+    assert runtime.runtime_variant() == "bin-win-sycl-x64.zip"
+    monkeypatch.setenv("SMARTAI_BONSAI_NATIVE_VARIANT", "vulkan")
+    assert runtime.runtime_variant() == "bin-win-vulkan-x64.zip"
+
+
+def test_linux_auto_requires_loader_hint(machine, monkeypatch, tmp_path):
+    monkeypatch.setattr(runtime.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(runtime.ctypes.util, "find_library", lambda _: None)
+    monkeypatch.setenv("LD_LIBRARY_PATH", str(tmp_path))
+    assert runtime.runtime_variant() == "bin-ubuntu-vulkan-x64.tar.gz"
+    (tmp_path / "libsycl.so.8").touch()
+    assert runtime.runtime_variant() == "bin-ubuntu-sycl-fp16-x64.tar.gz"
+    monkeypatch.setattr(runtime.platform, "machine", lambda: "arm64")
+    assert runtime.runtime_variant() == "bin-ubuntu-vulkan-arm64.tar.gz"
+    monkeypatch.setenv("SMARTAI_BONSAI_NATIVE_VARIANT", "sycl")
+    with pytest.raises(RuntimeError, match="no sycl build"):
+        runtime.runtime_variant()
+    monkeypatch.setattr(runtime.platform, "system", lambda: "Darwin")
+    with pytest.raises(RuntimeError, match="Windows/Linux"):
+        runtime.runtime_variant()
+
+
+def test_probe_real_device_line_not_cpu(machine, monkeypatch):
+    outputs = iter([
+        SimpleNamespace(returncode=0, stdout="Available devices:\n  SYCL0: Intel(R) Arc(TM) 140V GPU (16GB) (18376 MiB, 6334 MiB free)", stderr=""),
+        SimpleNamespace(returncode=0, stdout="  SYCL0: Intel CPU (64GB)", stderr=""),
+        SimpleNamespace(returncode=1, stdout="", stderr="oneAPI loader absent"),
+    ])
+    calls = []
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        return next(outputs)
+    monkeypatch.setattr(runtime.subprocess, "run", run)
+    runtime._probe_sycl("/native/llama-server.exe", None)
+    assert calls[0][0][-1] == "--list-devices"
+    assert calls[0][1]["env"]["PATH"].split(runtime.os.pathsep)[0] == "/native"
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="no verified Intel GPU"):
+            runtime._probe_sycl("/native/llama-server.exe", None)
+
+
+def test_auto_fallback_and_explicit_failure(machine, monkeypatch):
+    keys = []
+    monkeypatch.setattr(runtime, "_ensure_pinned_server", lambda key, _: keys.append(key) or key)
+    def fail(*_):
+        raise RuntimeError("Missing driver")
+    monkeypatch.setattr(runtime, "_probe_sycl", fail)
+    assert runtime.ensure_bonsai_server() == "bin-win-vulkan-x64.zip"
+    assert keys == ["bin-win-sycl-x64.zip", "bin-win-vulkan-x64.zip"]
+    monkeypatch.setenv("SMARTAI_BONSAI_NATIVE_VARIANT", "sycl")
+    with pytest.raises(RuntimeError, match="Missing driver"):
+        runtime.ensure_bonsai_server()
+    assert keys[-1] == "bin-win-sycl-x64.zip"
+
+
+def test_cancel_not_fallback(machine, monkeypatch):
+    monkeypatch.setattr(runtime, "_ensure_pinned_server", lambda key, _: key)
+    def fail(*_):
+        raise RuntimeError("Cancelled")
+    monkeypatch.setattr(runtime, "_probe_sycl", fail)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        runtime.ensure_bonsai_server(lambda: True)
+
+
+def archive_fixture(monkeypatch, key, files):
+    artifact = runtime.ARTIFACTS[key]
+    out = io.BytesIO()
+    if key.endswith(".zip"):
+        with zipfile.ZipFile(out, "w") as z:
+            for name, data in files.items():
+                z.writestr(name, data)
+    else:
+        with tarfile.open(fileobj=out, mode="w:gz") as t:
+            for name, data in files.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                member.mode = 0o755
+                t.addfile(member, io.BytesIO(data))
+    raw = out.getvalue()
+    monkeypatch.setitem(runtime.ARTIFACTS, key, {
+        "file": artifact["file"], "size": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest()})
+    return artifact["file"], raw
+
+
+def install_fixture(monkeypatch, tmp_path, fixtures):
+    monkeypatch.setattr(runtime, "get_portable_data_dir", lambda: str(tmp_path))
+    mapping = dict(archive_fixture(monkeypatch, key, files) for key, files in fixtures.items())
+    downloaded = []
+    def download(artifact, path, cancelled):
+        downloaded.append(artifact["file"])
+        path.write_bytes(mapping[artifact["file"]])
+    monkeypatch.setattr(runtime, "_download", download)
+    monkeypatch.setattr(runtime, "_probe_sycl", lambda *_: None)
+    return downloaded
+
+
+def test_windows_overlay_verified_cached_and_tamper_detected(machine, monkeypatch, tmp_path):
+    monkeypatch.setenv("SMARTAI_BONSAI_NATIVE_VARIANT", "sycl")
+    downloaded = install_fixture(monkeypatch, tmp_path, {
+        "bin-win-cpu-x64.zip": {"base/llama-server.exe": b"base server",
+                                "base/ggml-base.dll": b"common library"},
+        "bin-win-sycl-x64.zip": {"ggml-sycl.dll": b"verified sycl",
+                                 "sycl8.dll": b"oneapi"} })
+    server = Path(runtime.ensure_bonsai_server())
+    assert server.read_bytes() == b"base server"
+    assert (server.parent / "ggml-base.dll").read_bytes() == b"common library"
+    assert (server.parent / "sycl8.dll").read_bytes() == b"oneapi"
+    receipt = server.parent.parent / "studio-runtime.json"
+    record = json.loads(receipt.read_text())
+    assert record["overlay_base_release"] == runtime.RELEASE
+    assert record["overlay_base_sha256"] == runtime.ARTIFACTS["bin-win-cpu-x64.zip"]["sha256"]
+    assert record["sycl_backend_sha256"] == hashlib.sha256(b"verified sycl").hexdigest()
+    assert Path(runtime.ensure_bonsai_server()) == server
+    assert len(downloaded) == 2
+    (server.parent / "ggml-sycl.dll").write_bytes(b"tampered")
+    with pytest.raises(RuntimeError, match="backend/overlay verification failed"):
+        runtime.ensure_bonsai_server()
+
+
+def test_linux_install_and_receipt(machine, monkeypatch, tmp_path):
+    monkeypatch.setattr(runtime.platform, "system", lambda: "Linux")
+    monkeypatch.setenv("SMARTAI_BONSAI_NATIVE_VARIANT", "sycl")
+    downloaded = install_fixture(monkeypatch, tmp_path, {
+        "bin-ubuntu-sycl-fp16-x64.tar.gz": {
+            "bin/llama-server": b"linux server", "bin/libggml-sycl.so": b"sycl library"}})
+    server = Path(runtime.ensure_bonsai_server())
+    assert Path(runtime.ensure_bonsai_server()) == server
+    assert len(downloaded) == 1
+    record = json.loads((server.parent.parent / "studio-runtime.json").read_text())
+    assert "overlay_base_sha256" not in record
+    assert record["sycl_backend_sha256"] == hashlib.sha256(b"sycl library").hexdigest()
+
+
+def test_only_owned_auto_sycl_allows_alternate_launch(machine, monkeypatch, tmp_path):
+    monkeypatch.setattr(runtime, "get_portable_data_dir", lambda: str(tmp_path))
+    server = tmp_path / "bonsai_native" / runtime.RELEASE / "bin-win-sycl-x64" / "llama-server.exe"
+    assert runtime.is_managed_auto_sycl_server(server)
+    assert not runtime.is_managed_auto_sycl_server(tmp_path / "another.exe")
+    monkeypatch.setenv("SMARTAI_BONSAI_NATIVE_VARIANT", "sycl")
+    assert not runtime.is_managed_auto_sycl_server(server)
+    monkeypatch.setenv("SMARTAI_BONSAI_NATIVE_VARIANT", "auto")
+    monkeypatch.setenv("SMARTAI_BONSAI_SERVER", str(server))
+    assert not runtime.is_managed_auto_sycl_server(server)
+
+
+@pytest.mark.parametrize("scenario", ["fallback", "cancel", "preflight", "explicit", "both_fail"])
+def test_actual_load_failure_fallback(machine, monkeypatch, tmp_path, scenario):
+    from core.engines import bonsai25_engine as module
+    from core.engines.prism_speculative_engine import PrismSpeculativeReasoningBackend
+    monkeypatch.setattr(runtime, "get_portable_data_dir", lambda: str(tmp_path))
+    base = tmp_path / "bonsai_native" / runtime.RELEASE
+    sycl = base / "bin-win-sycl-x64" / "llama-server.exe"
+    vulkan = base / "bin-win-vulkan-x64" / "llama-server.exe"
+    installations = []
+    starts = []
+    def ensure(cancelled, *, prefer_sycl=None):
+        assert not cancelled()
+        installations.append(prefer_sycl)
+        return str(vulkan if prefer_sycl is False else sycl)
+    monkeypatch.setattr(module, "ensure_bonsai_server", ensure)
+    if scenario == "explicit":
+        monkeypatch.setenv("SMARTAI_BONSAI_NATIVE_VARIANT", "sycl")
+    def preflight(self, cancelled):
+        assert not cancelled()
+        if scenario == "preflight":
+            raise ValueError("Wrong model checksum")
+    monkeypatch.setattr(module.Bonsai25ReasoningBackend, "preflight", preflight)
+    def start(self, cancelled_now, **kwargs):
+        starts.append(self.server_path)
+        if self.server_path == str(sycl):
+            if scenario == "cancel":
+                self.cancel_generation()  # genuine direct cancellation
+            raise RuntimeError("SYCL start failed")
+        if scenario == "both_fail":
+            raise RuntimeError("Vulkan start failed")
+        assert not cancelled_now()
+        # Actual runtime ownership is covered by superclass tests; this
+        # model-free fixture checks the error/cleanup/retry path end-to-end.
+        self.is_loaded = True
+        return True
+    monkeypatch.setattr(PrismSpeculativeReasoningBackend, "_start_verified_server", start)
+    backend = module.Bonsai25ReasoningBackend(str(tmp_path / "target.gguf"))
+    loaded = backend.load_model()
+    expected_fallback = scenario in {"fallback", "both_fail"}
+    assert installations == ([None, False] if expected_fallback else [None])
+    assert starts == ([] if scenario == "preflight" else [str(sycl), str(vulkan)] if expected_fallback else [str(sycl)])
+    assert loaded == (scenario == "fallback")
+    assert backend._load_cancel_request is None
+    if loaded:
+        assert backend.last_error == ""
+        assert backend.model is backend.tokenizer
+        assert backend.server_path == str(vulkan)
+    else:
+        assert not backend.is_loaded
+        if scenario == "both_fail":
+            assert "SYCL startup failed" in backend.last_error and "Vulkan startup failed" in backend.last_error
+    backend.unload_model()

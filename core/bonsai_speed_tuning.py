@@ -19,7 +19,9 @@ import time
 from core.native_speed import tuning_memory_ok
 from core.speed_tuning import SpeedProfileStore, SpeedResult, SpeedSample, SpeedTuningStopped, speed_fingerprint
 
-_VERSION = 'bonsai-native-v2'
+from config.bonsai_models import BONSAI25_DEFAULT_DRAFT_TOKENS, BONSAI25_DEFAULT_DRAFT_PMIN_PERCENT
+
+_VERSION = 'bonsai-native-v3'
 _TOKENS = 24
 _PROMPT = ('Explain the procedure for checking and totaling this synthetic inventory. '
            'Continue with at least twelve numbered steps.\n' + ''.join(
@@ -30,7 +32,8 @@ _PROMPT = ('Explain the procedure for checking and totaling this synthetic inven
 def baseline_profile(backend):
     result = {'bonsai_batch': 512, 'bonsai_ubatch': 512}
     if backend.mode in {'auto', 'mtp'}:
-        result['bonsai_draft'] = backend.max_draft_tokens or 2
+        result['bonsai_draft'] = backend.max_draft_tokens or BONSAI25_DEFAULT_DRAFT_TOKENS
+        result['bonsai_draft_pmin_pct'] = BONSAI25_DEFAULT_DRAFT_PMIN_PERCENT + 1
     result['bonsai_flash'] = 1  # publisher default: auto; no override
     return result
 
@@ -77,7 +80,8 @@ def _fingerprint(backend):
                    'native_environment': {key: os.environ.get(key) for key in
                     ('SMARTAI_BONSAI_NATIVE_VARIANT', 'GGML_VK_VISIBLE_DEVICES',
                      'CUDA_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES',
-                     'ONEAPI_DEVICE_SELECTOR')},
+                     'ONEAPI_DEVICE_SELECTOR', 'GGML_SYCL_DISABLE_XMX', 'GGML_SYCL_PTQ1_T2',
+                     'GGML_SYCL_FA_DEC_DPAS', 'LLAMA_MTP_PREFILL_LEAN', 'LLAMA_MTP_KV_ONLY')},
                    })
         return backend._profile_fingerprint
     except (OSError, ValueError, RuntimeError, TypeError):
@@ -95,8 +99,12 @@ def candidates(backend, original):
     # Change one setting at a time. No additional model, cache precision change,
     # GPU layer increase, or larger physical batch than the existing 512.
     if 'bonsai_draft' in original and backend.max_draft_tokens is None:
-        for length in (1, 4):
+        for length in (3, 5, 2, 6, 1, 8, 4):
             result.append({**original, 'bonsai_draft': length})
+    if 'bonsai_draft_pmin_pct' in original and '--spec-draft-p-min' in backend._native_help:
+        # Encode percentage + 1 so the general profile schema remains positive-integer-only.
+        for percentage in (0, 10, 25):
+            result.append({**original, 'bonsai_draft_pmin_pct': percentage + 1})
     if '--batch-size' in backend._native_help and '--ubatch-size' in backend._native_help:
         # Bound physical microbatches to baseline or below. Logical batch size
         # can be larger on a detected accelerator without a larger ubatch.
@@ -112,7 +120,7 @@ def candidates(backend, original):
     for item in result:
         if item != original and item not in unique:
             unique.append(item)
-    return unique[:5]
+    return unique[:12]
 
 
 def _allowed(backend, profile):

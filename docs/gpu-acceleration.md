@@ -25,8 +25,13 @@ reported as errors rather than substituting weights.
 Advanced overrides:
 - `SMARTAI_TORCH_CHANNEL=default|xpu|cu126|rocm7.2` (default automatic; ROCm
   7.2 only on supported Linux installations).
-- `SMARTAI_BONSAI_NATIVE_VARIANT=auto|cpu|cuda|vulkan|rocm` for the exact
-  published runtime.
+- `SMARTAI_BONSAI_NATIVE_VARIANT=auto|cpu|cuda|vulkan|rocm|sycl` for the exact
+  published runtime. AUTO prefers SYCL on Intel-only Windows x64 GPUs and
+  Linux x64 where the matching oneAPI runtime libraries are visible. Both
+  require a real Intel GPU from native device enumeration. AUTO retries Vulkan
+  if SYCL cannot initialize or start loading the selected model; an explicit
+  SYCL choice reports failure. Linux requires compatible Intel GPU drivers
+  and oneAPI runtime (publisher SDK 2025.3.3); Studio does not install them.
 - `SMARTAI_AUDIO_DEVICE=auto|cpu|cuda|xpu|mps` for the isolated audio worker.
 - `SMARTAI_GGUF_MEDIA_DIR` or `SMARTAI_RECURRENT_MEDIA_DIR` selects an
   explicitly supplied compatible, verified native runtime.

@@ -75,7 +75,7 @@ def test_verified_sidecar_is_loaded_and_passed_to_native_mtp_api(tmp_path, monke
     options = mtp.generation_kwargs()
     assert options["draft_model"]["target"] is target
     assert options["draft_kind"] == "mtp"
-    assert options["draft_block_size"] == 2
+    assert options["draft_block_size"] == 5
     mtp.configure(target, pack, info, mode="mtp", max_draft_tokens=3)
     assert mtp.generation_kwargs()["draft_block_size"] == 4
     assert mtp.telemetry()["speedup"] is None
@@ -141,7 +141,9 @@ def test_mlx_speed_configuration_ignores_saved_native_draft_path():
     assert result["speculation"]["mode"] == "mtp"
 
 
-def test_formatted_api_prompt_is_preserved_with_its_output_limit():
+def test_formatted_api_prompt_is_preserved_with_its_output_limit(monkeypatch):
+    # This model-free contract verifies prompt identity, not installed MLX stream initialization.
+    monkeypatch.setattr("core.mlx_thread_owner._bind_mlx_generation_streams", lambda: None)
     from core.mlx_engine import MLXReasoningBackend
     class Formatted(str):
         _smartai_formatted_chat = True
@@ -177,6 +179,7 @@ def test_native_target_verified_mtp_launch_preserves_selected_model_projector_an
     assert command[command.index("-m") + 1] == backend.model_path
     assert command[command.index("--mmproj") + 1] == backend.mmproj_path
     assert command[command.index("--spec-type") + 1] == "draft-mtp"
+    assert command[command.index("--spec-draft-n-max") + 1] == "4"
     assert command[command.index("-c") + 1] == "32768"
     assert command[command.index("-np") + 1] == "1"
     assert backend.get_speculative_telemetry()["runtime_contract"] == PUBLISHER_CONTRACT
