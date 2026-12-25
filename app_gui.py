@@ -42,6 +42,7 @@ from core.memory_watchdog import SystemMemoryWatchdog
 from core.learning_sources import inspect_learning_source
 from core.platform import get_auto_context_window_size
 from core.gui_geometry import fit_window_to_screen
+from core.gui_session_preferences import load_session_preferences, remember_session_preferences
 from core.pro_engine import ProReasoningEngine, parse_reasoning_and_response
 from core.tools import AgentToolRegistry
 from memory.db import EpisodicMemoryDB
@@ -552,7 +553,15 @@ class SmartAIChatbotApp:
         self.models_config[EAGLE4_MODEL_ID] = eagle4_preset()
         from config.qwen4_models import QWEN4_PRESETS, qwen4_preset
         self.models_config.update({key: qwen4_preset(key) for key in QWEN4_PRESETS})
-        self.active_tab_id = "model_1"
+        # Restore after all built-in and custom model IDs are registered, before
+        # binding memory, menus, and chat. Nothing is loaded on startup.
+        self._session_preferences_path = APP_PREFS_FILE
+        self._session_preferences = load_session_preferences(
+            self._session_preferences_path, self.models_config,
+            default_passes=self.settings.best_work_passes,
+        )
+        self.active_tab_id = self._session_preferences["active_model"]
+        self.settings.best_work_passes = self._session_preferences["best_work_passes"]
 
         # Remembered top-bar memory-limit control. First-run default is OFF; once
         # the user changes it, the persisted preference remains authoritative.
@@ -1665,9 +1674,10 @@ class SmartAIChatbotApp:
         self.btn_branch_vis.pack(side="left", padx=2)
 
         # Single user control; the original entropy router chooses N=1/8/16.
-        self.pro_branches_var = tk.BooleanVar(value=True)
+        self.pro_branches_var = tk.BooleanVar(value=self._session_preferences["pro_branches"])
         self.chk_pro_branches = tk.Checkbutton(
             right_box, text="Pro branches", variable=self.pro_branches_var,
+            command=lambda: remember_session_preferences(self, pro_branches=bool(self.pro_branches_var.get())),
             font=_FONT_TINY_BOLD, bg=self.C["bg_hud"], fg=self.C["btn_fg"],
             activebackground=self.C["bg_hud"], activeforeground=self.C["btn_fg"],
             selectcolor=self.C["btn_bg"], highlightthickness=0, bd=0,
@@ -4501,6 +4511,7 @@ class SmartAIChatbotApp:
         if getattr(self, "agent_panel", None):
             self.agent_panel.reset()
         self.active_tab_id = target_tab_id
+        remember_session_preferences(self, active_model=target_tab_id)
         self._generation_epoch = getattr(self, "_generation_epoch", 0) + 1
         self._chat_follow_tail = True
         update_queue = getattr(self, "_update_queue_ui", None)
@@ -6448,6 +6459,7 @@ assert glyph_res["invariants_passed"] == True
                 return
             self.settings.best_work_passes = value
             self.engine.settings.best_work_passes = value
+            remember_session_preferences(self, best_work_passes=value)
             pass_status.configure(text=f"Next Best Work request: {value} pass(es).")
 
         ttk.Button(pass_controls, text="Apply passes", command=_apply_passes).pack(side="left", padx=(0, 8))

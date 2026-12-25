@@ -6,6 +6,7 @@ import threading
 import tkinter as tk
 import pytest
 
+import app_gui
 from app_gui import SmartAIChatbotApp
 from config.settings import Settings
 
@@ -22,6 +23,7 @@ def _cancel_ui_callbacks(root):
 @pytest.mark.parametrize('starts_with_pro', [False, True])
 def test_selected_handoff_is_painted_once_and_all_thinking_sections_render(tmp_path, monkeypatch, starts_with_pro):
     monkeypatch.setenv('SMARTAI_DATA_DIR', str(tmp_path))
+    monkeypatch.setattr(app_gui, 'APP_PREFS_FILE', str(tmp_path / 'preferences.json'))
     try:
         root = tk.Tk()
     except tk.TclError:
@@ -140,6 +142,7 @@ def test_steer_waits_for_the_owned_worker_before_clearing_cancel():
 @pytest.fixture
 def work_app(tmp_path, monkeypatch):
     monkeypatch.setenv('SMARTAI_DATA_DIR', str(tmp_path))
+    monkeypatch.setattr(app_gui, 'APP_PREFS_FILE', str(tmp_path / 'preferences.json'))
     try:
         root = tk.Tk()
     except tk.TclError:

@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
 from core.agent_runtime import AgentRuntime
+from core.gui_session_preferences import remember_session_preferences
 from core.responsive_toolbar import install_wrapping_controls
 
 
@@ -13,15 +14,17 @@ class AgentPanel:
     def __init__(self, app, ui):
         self.app, self.ui = app, ui
         self.changed = threading.Event()  # Worker notifications never enter Tk.
-        self.runtime = AgentRuntime(limit=4, on_change=self.changed.set)
-        self.pro, self.passes = None, None
+        prefs = getattr(app, "_session_preferences", {})
+        self.runtime = AgentRuntime(limit=prefs.get("agent_limit", 4), on_change=self.changed.set)
+        self.pro = prefs.get("subagent_pro")
+        self.passes = prefs.get("subagent_passes")
         self.target = "main"
         self.drafts = {}
         self.roster = self.rows = ()
         self.next_refresh = 0.0
 
     def toolbar(self, parent):
-        self.count = tk.Button(parent, text="Agents 0/4", font=self.ui._FONT_TINY_BOLD,
+        self.count = tk.Button(parent, text=f"Agents 0/{self.runtime.limit}", font=self.ui._FONT_TINY_BOLD,
                                command=self.toggle, fg=self.app.C["accent_cyan"])
         self.count.pack(side="left")
         self.limit_button = tk.Button(parent, text="Set limit…", font=self.ui._FONT_TINY_BOLD,
@@ -35,6 +38,7 @@ class AgentPanel:
         if value is not None:
             try:
                 self.runtime.set_limit(value)
+                remember_session_preferences(self.app, agent_limit=value)
             except ValueError as exc:
                 messagebox.showwarning("Agent limit", str(exc), parent=self.app.root)
             self.refresh()
@@ -227,12 +231,14 @@ class AgentPanel:
         enabled = tk.BooleanVar(row, value=self.pro is not False)
         passes = tk.StringVar(row, value=str(self.passes or self.app.settings.best_work_passes))
 
-        def update(*_):
+        def update(*_, persist=True):
             self.pro = None if inherit.get() else enabled.get()
             pro.configure(state="disabled" if inherit.get() else "normal")
             number.configure(state="normal" if self.pro else "disabled")
             if self.pro and passes.get().isdecimal() and len(passes.get()) <= 3 and int(passes.get()) > 0:
                 self.passes = int(passes.get())
+            if persist:
+                remember_session_preferences(self.app, subagent_pro=self.pro, subagent_passes=self.passes)
 
         ttk.Checkbutton(row, text="Subagents use main Pro settings", variable=inherit, command=update).pack(side="left")
         pro = ttk.Checkbutton(row, text="Subagent Pro", variable=enabled, command=update)
@@ -243,5 +249,5 @@ class AgentPanel:
         number.pack(side="left")
         number.bind("<FocusOut>", lambda _: passes.set(str(self.passes or self.app.settings.best_work_passes)))
         passes.trace_add("write", update)
-        update()
+        update(persist=False)
         install_wrapping_controls(row)

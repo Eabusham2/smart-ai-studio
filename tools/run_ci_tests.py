@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REGRESSION = (
     "test_gui_media_playback.py",
     "test_desktop_app.py",
+    "test_gui_session_preferences.py",
     "test_agent_runtime_limits.py",
     "test_best_work_tournament.py",
     "test_best_work_synthesis.py",
@@ -109,6 +110,7 @@ def selected_tests(suite, full=False):
 def verify_desktop_report(report):
     cases = list(ET.parse(report).iter("testcase"))
     names = ("test_chatbot_ui_initialization", "test_dual_model_tab_switching",
+             "test_selection_and_reasoning_preferences_survive_restart",
              "test_large_media_preview_expands_and_saves_original",
              "test_generated_video_plays_seeks_and_closes_decoder",
              "test_media_transcript_uses_real_preview_without_tool_dialogue")
