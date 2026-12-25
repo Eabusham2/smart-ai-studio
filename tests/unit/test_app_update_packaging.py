@@ -21,6 +21,34 @@ COMMIT = 'a' * 40
 
 
 class UpdatePackagingTests(unittest.TestCase):
+    def test_windows_media_build_uses_short_shared_runner_scratch(self):
+        # The shader generator's ExternalProject adds a deep CMakeScratch
+        # hierarchy. Keep its source/build tree outside the package workspace.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = root / 't'
+            runner.mkdir()
+            package = root / ('deep-workspace-' * 6)
+            code = package / 'app'
+            code.mkdir(parents=True)
+            calls = []
+            def compile_media(destination, *, backend, work_dir):
+                calls.append((destination, backend, work_dir))
+                self.assertTrue(work_dir.is_dir())
+                self.assertEqual(work_dir.parent, runner)
+                self.assertLessEqual(len(work_dir.name), 12)
+                self.assertFalse(work_dir.is_relative_to(package))
+            with patch.dict(os.environ, {'RUNNER_TEMP': str(runner),
+                                         'SMARTAI_REQUIRE_GPU_BUILD': '1'}), \
+                 patch('tools.build_gguf_media_runtime.build_gguf_media_runtime',
+                       side_effect=compile_media):
+                builder.package_gguf_media_runtime(code, 'Windows-x86_64', package)
+            self.assertEqual([x[1] for x in calls], ['cpu', 'vulkan'])
+            self.assertEqual(calls[0][2], calls[1][2])
+            self.assertEqual([x[0] for x in calls],
+                             [code / 'runtime/gguf-media', code / 'runtime/gguf-media-gpu'])
+            self.assertFalse(calls[0][2].exists())
+
     def test_rolling_and_version_tags_keep_full_source_identity(self):
         examples = [
             ({'GITHUB_REF': 'refs/heads/master', 'GITHUB_REF_NAME': 'master'}, 'latest'),

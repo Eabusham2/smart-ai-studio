@@ -369,13 +369,36 @@ print('RESTORED_MLX_VIDEO_SMOKE passed; native code only, no pretrained model we
         subprocess.run([python, '-c', script], cwd=code, env=env, check=True, timeout=1800)
 
 
+def package_gguf_media_runtime(code, target, build):
+    from tools.build_gguf_media_runtime import build_gguf_media_runtime
+
+    non_macos = not target.startswith('macOS')
+
+    def compile_media(work_dir):
+        build_gguf_media_runtime(code / 'runtime/gguf-media',
+                                backend='cpu' if non_macos else 'metal',
+                                work_dir=work_dir)
+        if non_macos and os.getenv('SMARTAI_REQUIRE_GPU_BUILD') == '1':
+            build_gguf_media_runtime(code / 'runtime/gguf-media-gpu', backend='vulkan',
+                                    work_dir=work_dir)
+
+    if target.startswith('Windows'):
+        # MSVC/NMake manifest linking has a legacy path limit. ggml Vulkan's
+        # nested shader generator adds ~180 characters to the build root.
+        # Use a short, private scratch tree outside the deep package path;
+        # share the verified source between CPU and Vulkan and clean it up.
+        with tempfile.TemporaryDirectory(prefix='sd-', dir=os.getenv('RUNNER_TEMP') or None) as work:
+            compile_media(Path(work).absolute())
+    else:
+        compile_media(build / 'gguf-media-build')
+
+
 def package(target, output, *, prepare_only=False):
     from bootstrap_runtime import pip_install, fingerprint, python_path
     from tools.bundled_native import embed_native_runtime
     from tools.bundled_recurrent_depth import embed_recurrent_depth
     from tools.bundled_recurrent_media import embed_recurrent_media
     from tools.portable_download import write_linux_downloader
-    from tools.build_gguf_media_runtime import build_gguf_media_runtime
     import build_app
     if target!=target_name():raise RuntimeError('Packages must be built on their matching native OS/architecture')
     identity = release_identity()
@@ -408,12 +431,7 @@ def package(target, output, *, prepare_only=False):
     # Release CI provisions a modern Vulkan SDK; a requested GPU build must
     # succeed instead of silently shipping only CPU. Mac uses native Metal.
     non_macos = not target.startswith('macOS')
-    build_gguf_media_runtime(code / 'runtime/gguf-media',
-                            backend='cpu' if non_macos else 'metal',
-                            work_dir=build / 'gguf-media-build')
-    if non_macos and os.getenv('SMARTAI_REQUIRE_GPU_BUILD') == '1':
-        build_gguf_media_runtime(code / 'runtime/gguf-media-gpu', backend='vulkan',
-                                work_dir=build / 'gguf-media-build')
+    package_gguf_media_runtime(code, target, build)
     runtime=code/'runtime/python'
     # Every declared app dependency is installed; no models or inference.
     if target.startswith('macOS'):
