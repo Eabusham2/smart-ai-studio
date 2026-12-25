@@ -307,37 +307,42 @@ class PrismSpeculativeReasoningBackend:
                 ) or ""
             if cancelled_now():
                 raise RuntimeError("Native model loading cancelled")
-            port = self._free_port()
-            command = self._build_command(port)
-            environment = self._runtime_env()
-            if cancelled_now():
-                raise RuntimeError("Native model loading cancelled")
-            self._process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                             env=environment)
-            self._port = port
-            deadline = time.monotonic() + 180.0
-            while time.monotonic() < deadline and not cancelled_now():
-                if self._process.poll() is not None:
-                    raise RuntimeError("The native server exited before becoming ready")
-                try:
-                    result = self._request("/health", timeout=1.0)
-                    if result.get("status") != "ok":
-                        raise RuntimeError("The native server is still loading")
-                    if cancelled_now():
-                        raise RuntimeError("Native model loading cancelled")
-                    if self.training_base_model_id:
-                        self._lora_api_verified = self._verify_served_adapter()
-                    self.model = self.tokenizer = _NativeModelProxy(self)
-                    self.is_loaded = True
-                    return True
-                except (OSError, RuntimeError, http.client.HTTPException):
-                    self._cancelled.wait(0.1)
-            raise RuntimeError("Native server startup was cancelled or timed out")
+            self._start_verified_server(cancelled_now)
+            return True
         except Exception as exc:
             self.last_error = str(exc)
             self.unload_model()
             return False
+
+    def _start_verified_server(self, cancelled_now, *, startup_timeout=180.0):
+        """Start one already-verified target. Caller owns cleanup and cancellation."""
+        port = self._free_port()
+        command = self._build_command(port)
+        environment = self._runtime_env()
+        if cancelled_now():
+            raise RuntimeError("Native model loading cancelled")
+        self._process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         env=environment)
+        self._port = port
+        deadline = time.monotonic() + startup_timeout
+        while time.monotonic() < deadline and not cancelled_now():
+            if self._process.poll() is not None:
+                raise RuntimeError("The native server exited before becoming ready")
+            try:
+                result = self._request("/health", timeout=1.0)
+                if result.get("status") != "ok":
+                    raise RuntimeError("The native server is still loading")
+                if cancelled_now():
+                    raise RuntimeError("Native model loading cancelled")
+                if self.training_base_model_id:
+                    self._lora_api_verified = self._verify_served_adapter()
+                self.model = self.tokenizer = _NativeModelProxy(self)
+                self.is_loaded = True
+                return True
+            except (OSError, RuntimeError, http.client.HTTPException):
+                self._cancelled.wait(0.1)
+        raise RuntimeError("Native server startup was cancelled or timed out")
 
     def _connect(self, timeout: float) -> http.client.HTTPConnection:
         if self._port is None or self._cancelled.is_set():
@@ -620,7 +625,10 @@ class PrismSpeculativeReasoningBackend:
 
     def _record_generation(self, item: Dict[str, Any]) -> None:
         timings = item.get("timings") if isinstance(item.get("timings"), dict) else {}
-        prompt_tokens = item.get("tokens_evaluated", timings.get("prompt_n"))
+        prompt_tokens = item.get("tokens_evaluated")
+        if type(prompt_tokens) is not int:
+            evaluated, cached = timings.get("prompt_n"), timings.get("cache_n", 0)
+            prompt_tokens = evaluated + cached if type(evaluated) is int and type(cached) is int else None
         completion_tokens = item.get("tokens_predicted", timings.get("predicted_n"))
         usage = None
         if all(type(value) is int and value >= 0 for value in (prompt_tokens, completion_tokens)):

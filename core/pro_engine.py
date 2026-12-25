@@ -580,6 +580,8 @@ class ProReasoningEngine:
                             "mode": speed_options.get("speculative_mode", "auto")
                             if speed_options.get("enabled", True) else "none",
                             "max_draft_tokens": speed_options.get("max_draft_tokens"),
+                            "auto_profile_enabled": getattr(self, "auto_speed_enabled", True),
+                            "prompt_reuse": speed_options.get("enabled", True) and speed_options.get("prompt_reuse", True),
                         }
                     self.gguf_backend = gguf_cls(
                         model_path=target_path,

@@ -23,7 +23,18 @@ def response_footer(snapshot, *, pro=False):
     token_text = f"{tokens:,}" if tokens is not None else "unavailable"
     rate_text = f"{float(tps):.1f} tok/s decode" if measured_rate(tps) else "TPS unavailable"
     suffix = " · across Pro branches" if pro else ""
-    return f"⚡ Generated tokens: {token_text} · {rate_text}{suffix}"
+    text = f"⚡ Generated tokens: {token_text} · {rate_text}{suffix}"
+    ttft = data.get("ttft_s")
+    if measured_rate(ttft):
+        text += f" · TTFT {ttft:.2f}s"
+    proposed, accepted = data.get("draft_tokens_proposed"), data.get("draft_tokens_accepted")
+    if measured_int(proposed) and measured_int(accepted) and accepted <= proposed:
+        text += (f" · Draft accepted {accepted}/{proposed} ({100*accepted/proposed:.1f}%)" if proposed
+                 else " · No draft tokens proposed")
+    cached = data.get("cached_prompt_tokens")
+    if measured_int(cached):
+        text += f" · {'Last invocation ' if data.get('invocations', 0) > 1 else ''}cached prompt {cached:,}"
+    return text
 
 
 def context_label(prompt_tokens, limit, *, completion_tokens=None, live=False, multiple_invocations=False):

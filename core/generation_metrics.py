@@ -57,6 +57,8 @@ class TokenMeter:
         self.prompt_tokens = prompt_tokens if valid_count(prompt_tokens) else None
         self._prompt_from_inputs = valid_count(prompt_tokens)
         self.reported_rate = None
+        self.draft_tokens_proposed = self.draft_tokens_accepted = None
+        self.cached_prompt_tokens = None
         self.id = uuid.uuid4().hex
         self.closed = False
         self.callback = _observer.get()
@@ -68,7 +70,8 @@ class TokenMeter:
         self._publish()
 
     def observe(self, *, count=None, delta=None, rate=None, text=False,
-                prompt_tokens=None, prompt_from_inputs=False):
+                prompt_tokens=None, prompt_from_inputs=False, draft_proposed=None,
+                draft_accepted=None, cached_prompt_tokens=None):
         now = self.clock()
         old = self.tokens
         if valid_count(prompt_tokens) and (prompt_from_inputs or not self._prompt_from_inputs):
@@ -87,6 +90,10 @@ class TokenMeter:
             self.last = now
         if valid_rate(rate):
             self.reported_rate = float(rate)
+        if valid_count(draft_proposed) and valid_count(draft_accepted) and draft_accepted <= draft_proposed:
+            self.draft_tokens_proposed, self.draft_tokens_accepted = draft_proposed, draft_accepted
+        if valid_count(cached_prompt_tokens) and (self.prompt_tokens is None or cached_prompt_tokens <= self.prompt_tokens):
+            self.cached_prompt_tokens = cached_prompt_tokens
         self._publish()
 
     def snapshot(self):
@@ -103,6 +110,9 @@ class TokenMeter:
             "decode_tps": decode, "decode_seconds": seconds,
             "decode_intervals": None if self.tokens is None else max(0, self.tokens - self.first_count),
             "wall_s": max(0.0, self.clock() - self.started), "finished": self.closed,
+            "draft_tokens_proposed": self.draft_tokens_proposed,
+            "draft_tokens_accepted": self.draft_tokens_accepted,
+            "cached_prompt_tokens": self.cached_prompt_tokens,
         }
 
     def _publish(self):
@@ -145,8 +155,16 @@ class RequestMetrics:
         # own real invocation; aggregate branch cost is kept separately below.
         live = samples[-1] if samples else {}
         first = [s["first_token_at"] for s in samples if s.get("first_token_at") is not None]
+        drafts = [s for s in samples if valid_count(s.get("draft_tokens_proposed"))
+                  and valid_count(s.get("draft_tokens_accepted"))
+                  and s["draft_tokens_accepted"] <= s["draft_tokens_proposed"]]
+        proposed = sum(s["draft_tokens_proposed"] for s in drafts) if drafts else None
+        accepted = sum(s["draft_tokens_accepted"] for s in drafts) if drafts else None
         return {
             "tokens": tokens,
+            "draft_tokens_proposed": proposed, "draft_tokens_accepted": accepted,
+            "draft_acceptance_rate_percent": 100.0 * accepted / proposed if proposed else None,
+            "cached_prompt_tokens": live.get("cached_prompt_tokens"),
             "decode_tps": intervals / decode_s if complete and intervals and decode_s > 0 else live.get("decode_tps"),
             "wall_tps": tokens / max(1e-9, self.clock() - self.started) if tokens is not None else None,
             "ttft_s": min(first) - self.started if first else None,
@@ -228,8 +246,20 @@ def observe_server_event(meter, event):
     count = event.get("tokens_predicted", timing.get("predicted_n", usage.get("completion_tokens")))
     tokens = event.get("tokens")
     delta = len(tokens) if isinstance(tokens, list) and all(type(t) is int for t in tokens) else None
+    cache_count = timing.get("cache_n")
+    if not valid_count(cache_count):
+        details = usage.get("prompt_tokens_details")
+        cache_count = details.get("cached_tokens") if isinstance(details, dict) else None
+    # prompt_n alone is evaluated NEW tokens on this publisher runtime.
+    # Preserve a locally tokenized full input, or add exact native cache count
+    # only when the server did not supply an authoritative logical total.
+    logical_prompt = usage.get("prompt_tokens", event.get("tokens_evaluated"))
+    if not valid_count(logical_prompt) and valid_count(timing.get("prompt_n")):
+        logical_prompt = timing["prompt_n"] + (cache_count if valid_count(cache_count) else 0)
     meter.observe(count=count if valid_count(count) else None,
                   delta=delta if not valid_count(count) else None,
                   rate=timing.get("predicted_per_second"),
                   text=bool(event.get("content") or event.get("text")),
-                  prompt_tokens=usage.get("prompt_tokens", event.get("tokens_evaluated", timing.get("prompt_n"))))
+                  prompt_tokens=logical_prompt,
+                  draft_proposed=timing.get("draft_n"), draft_accepted=timing.get("draft_n_accepted"),
+                  cached_prompt_tokens=cache_count)

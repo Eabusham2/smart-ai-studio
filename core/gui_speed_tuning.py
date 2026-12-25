@@ -279,6 +279,13 @@ def install_gui_speed_tuning(module=None) -> None:
                     self._speed_ui_running = False
                     self.auto_speed_var.set(True)
                     if isinstance(value, dict):
+                        if value.get("model_loaded") is False and getattr(self, "is_model_loaded", False):
+                            self.is_model_loaded = False
+                            self._sync_memory_watchdog(force_stop=True)
+                            self._update_model_action_buttons()
+                            self._update_input_lock_state()
+                            if hasattr(self, "lbl_model_status"):
+                                self.lbl_model_status.configure(text="○ Model unloaded during Retune", fg=self.C["accent_yellow"])
                         _status(self, format_speed_status(value))
                         if value.get("status") not in {"busy", "cancelled", "failed", "error"}:
                             _save_preference(self)

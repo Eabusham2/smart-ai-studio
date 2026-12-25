@@ -7,7 +7,7 @@
 # 🧠 Smart AI Studio
 ### Autonomous 1.58-Bit Local AI & Multi-Agent Reasoning Desktop Engine
 
-[![Version: 2.3.4](https://img.shields.io/badge/Release-v2.3.4-blue.svg)](https://github.com/Eabusham2/smart-ai-studio/releases)
+[![Version: 2.3.5](https://img.shields.io/badge/Release-v2.3.5-blue.svg)](https://github.com/Eabusham2/smart-ai-studio/releases)
 [![CI & Multi-Platform Release](https://github.com/Eabusham2/smart-ai-studio/actions/workflows/ci-build-release.yml/badge.svg)](https://github.com/Eabusham2/smart-ai-studio/actions)
 [![License: Commercial Source-Available](https://img.shields.io/badge/License-Commercial_Source--Available-red.svg)](LICENSE)
 [![Platform: macOS | Windows | Linux](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-brightgreen.svg)](#-installation--quickstart)
@@ -206,7 +206,10 @@ plus runtime/app data. Custom models have their own preparation requirements.
 
 **Auto speed** and **Retune** separately compare conservative execution settings
 on supported loaded MLX and llama.cpp models, accepting repeatable gains only
-with the same calibration tokens. Strata's **Check placement** reports its
+with the same calibration tokens. Bonsai 2.5 uses an explicit bounded **Retune**
+for native MTP length, batch and attention flags; matching measured profiles are
+restored without repeated startup benchmarks. Its exact-prefix reuse setting
+and chat TTFT/draft-acceptance counters report native behavior. Strata's **Check placement** reports its
 configuration; it does not run the upstream quick/thorough tuner or claim a
 measured gain. Strata and unsupported offloaded Transformers placements remain
 inference only. Supported resident CPU, MPS and CUDA placements can use the

@@ -5892,6 +5892,11 @@ class SmartAIChatbotApp:
                         value = f"⚡ {prefix}{rate:.1f} tok/s decode"
                         if count is not None:
                             value += f" · {count} generated tokens"
+                        if valid_rate(snap.get("ttft_s")):
+                            value += f" · TTFT {snap['ttft_s']:.2f}s"
+                        proposed, accepted = snap.get("draft_tokens_proposed"), snap.get("draft_tokens_accepted")
+                        if type(proposed) is int and proposed > 0 and type(accepted) is int and 0 <= accepted <= proposed:
+                            value += f" · Draft {accepted}/{proposed} ({100*accepted/proposed:.1f}%)"
                     elif snap.get("ttft_s") is not None:
                         value = f"⚡ {prefix}First token {snap['ttft_s']:.2f}s · measuring decode"
                     else:

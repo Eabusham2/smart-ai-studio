@@ -120,6 +120,9 @@ def apply_loaded_options(engine, options=None):
         telemetry = backend.get_speculative_telemetry()
         mode = telemetry.get("mode", "none")
         configured = ["native_" + mode] if mode in {"lookup", "mtp", "dflash2", "eagle4_gguf"} else []
+        prefix = getattr(backend, "configure_native_prompt_reuse", None)
+        if callable(prefix) and prefix(selected["enabled"] and selected["prompt_reuse"]):
+            configured.append("prompt_reuse")
         return {"status": "configured", "message": "Native target verification is configured.",
                 "configured_speedups": configured, "benchmark_required": False, "backend": telemetry}
     return {"status": "pending", "message": "Speed options saved for a compatible model load."}
