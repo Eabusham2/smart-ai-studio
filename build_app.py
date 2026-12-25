@@ -241,7 +241,7 @@ end run
     os.makedirs(app_code_dir, exist_ok=True)
 
     # 2. Copy application source trees & icons
-    for item in ["app_gui.py", "main.py", "master_4000_eval_suite.py", "run_studio_complete.py", "config", "core", "memory", "consolidation", "eval", "tools/prepare_speculative_runtime.py", *_RECURRENT_PACKAGE_FILES, "docs/ternary-speedups.md", "docs/bonsai25-models.md", "docs/local-model-api.md", "docs/eagle4-acceleration.md", "docs/qwen4-presets.md", "app_icon.png", "AppIcon.icns", "requirements.txt", "pyproject.toml"]:
+    for item in ["app_gui.py", "main.py", "master_4000_eval_suite.py", "run_studio_complete.py", "config", "core", "memory", "consolidation", "eval", "accelerator_runtime.py", "tools/prepare_speculative_runtime.py", *_RECURRENT_PACKAGE_FILES, "docs/ternary-speedups.md", "docs/bonsai25-models.md", "docs/local-model-api.md", "docs/eagle4-acceleration.md", "docs/qwen4-presets.md", "app_icon.png", "AppIcon.icns", "requirements.txt", "pyproject.toml"]:
         src = os.path.abspath(item)
         dst = os.path.join(app_code_dir, item)
         if os.path.isdir(src):
@@ -388,7 +388,7 @@ def create_windows_bundle(dist_dir: str, app_name: str):
     os.makedirs(win_dir, exist_ok=True)
 
     # Copy application source trees
-    for item in ["app_gui.py", "main.py", "master_4000_eval_suite.py", "run_studio_complete.py", "config", "core", "memory", "consolidation", "eval", "tools/prepare_speculative_runtime.py", *_MLX_PACKAGE_FILES, *_RECURRENT_PACKAGE_FILES, "docs/ternary-speedups.md", "docs/bonsai25-models.md", "docs/local-model-api.md", "docs/eagle4-acceleration.md", "docs/qwen4-presets.md", "app_icon.png", "requirements.txt", "pyproject.toml"]:
+    for item in ["app_gui.py", "main.py", "master_4000_eval_suite.py", "run_studio_complete.py", "config", "core", "memory", "consolidation", "eval", "accelerator_runtime.py", "tools/prepare_speculative_runtime.py", *_MLX_PACKAGE_FILES, *_RECURRENT_PACKAGE_FILES, "docs/ternary-speedups.md", "docs/bonsai25-models.md", "docs/local-model-api.md", "docs/eagle4-acceleration.md", "docs/qwen4-presets.md", "app_icon.png", "requirements.txt", "pyproject.toml"]:
         src = os.path.abspath(item)
         dst = os.path.join(win_dir, item)
         if os.path.isdir(src):
@@ -461,11 +461,13 @@ exit /b %ERRORLEVEL%
     vbs_content = f"""Set WshShell = CreateObject("WScript.Shell")
 Set FSO = CreateObject("Scripting.FileSystemObject")
 Root = FSO.GetParentFolderName(WScript.ScriptFullName)
-Ready = WshShell.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\\SmartAI\\python\\.smartai-deps-ready"
-WindowStyle = 0
-If Not FSO.FileExists(Ready) Then WindowStyle = 1
-If FSO.FileExists(Root & "\\runtime\\python\\.smartai-deps-ready") Then WindowStyle = 0
-WshShell.Run Chr(34) & Root & "\\SmartAI.bat" & Chr(34), WindowStyle, False
+If FSO.FileExists(Root & "\\SmartAI.exe") Then
+    WshShell.Run Chr(34) & Root & "\\SmartAI.exe" & Chr(34), 0, False
+ElseIf FSO.FileExists(Root & "\\runtime\\python\\python.exe") Then
+    WshShell.Run Chr(34) & Root & "\\runtime\\python\\python.exe" & Chr(34) & " " & Chr(34) & Root & "\\bootstrap_runtime.py" & Chr(34) & " --gui-launch", 0, False
+Else
+    MsgBox "Open SmartAI.bat once to prepare this source installation.", 48, "Smart AI Studio"
+End If
 """
     with open(os.path.join(win_dir, f"{app_name}.vbs"), "w") as f:
         f.write(vbs_content)
@@ -496,7 +498,7 @@ def create_linux_bundle(dist_dir: str, app_name: str):
     os.makedirs(usr_bin, exist_ok=True)
 
     # Copy application code into AppDir
-    for item in ["app_gui.py", "main.py", "master_4000_eval_suite.py", "run_studio_complete.py", "config", "core", "memory", "consolidation", "eval", "tools/prepare_speculative_runtime.py", *_MLX_PACKAGE_FILES, *_RECURRENT_PACKAGE_FILES, "docs/ternary-speedups.md", "docs/bonsai25-models.md", "docs/local-model-api.md", "docs/eagle4-acceleration.md", "docs/qwen4-presets.md", "app_icon.png", "requirements.txt", "pyproject.toml"]:
+    for item in ["app_gui.py", "main.py", "master_4000_eval_suite.py", "run_studio_complete.py", "config", "core", "memory", "consolidation", "eval", "accelerator_runtime.py", "tools/prepare_speculative_runtime.py", *_MLX_PACKAGE_FILES, *_RECURRENT_PACKAGE_FILES, "docs/ternary-speedups.md", "docs/bonsai25-models.md", "docs/local-model-api.md", "docs/eagle4-acceleration.md", "docs/qwen4-presets.md", "app_icon.png", "requirements.txt", "pyproject.toml"]:
         src = os.path.abspath(item)
         dst = os.path.join(usr_bin, item)
         if os.path.isdir(src):

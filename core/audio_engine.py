@@ -67,10 +67,8 @@ class AudioGenerationEngine:
             pass
         try:
             import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            from core.training_memory import clear_available_mps_cache
-            clear_available_mps_cache(torch)
+            from accelerator_runtime import clear_torch_caches
+            clear_torch_caches(torch)
         except Exception:
             pass
         return {"status": "unloaded"}
@@ -171,8 +169,9 @@ class AudioGenerationEngine:
                     import torch
                     from stable_audio_3.loading_utils import load_diffusion_cond
                     model_config = self._local_audio_config(source)
-                    device = "cuda" if torch.cuda.is_available() else "mps" if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available() else "cpu"
-                    half = torch.cuda.is_available()
+                    from accelerator_runtime import torch_device
+                    device = torch_device(torch)
+                    half = device in {"cuda", "xpu"}
                     model = run_hf_operation(lambda: load_diffusion_cond(
                         model_config, str(Path(source) / "model.safetensors"), device=device, model_half=half,
                     ))
@@ -213,7 +212,8 @@ class AudioGenerationEngine:
                     model.load_state_dict(load_ckpt_state_dict(str(Path(source) / "model.safetensors")))
                 else:
                     model, model_config = run_hf_operation(lambda: get_pretrained_model(repo_id))
-                device = "cuda" if torch.cuda.is_available() else "cpu"
+                from accelerator_runtime import torch_device
+                device = torch_device(torch)
                 model = model.to(device)
                 self.model = (model, model_config, device)
                 self.backend = "stable_audio_tools"
@@ -232,8 +232,9 @@ class AudioGenerationEngine:
             try:
                 import torch
                 from moss_soundeffect_v2 import MossSoundEffectPipeline
-                device = "cuda" if torch.cuda.is_available() else "mps" if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available() else "cpu"
-                dtype = torch.bfloat16 if device in ("cuda", "mps") else torch.float32
+                from accelerator_runtime import torch_device
+                device = torch_device(torch)
+                dtype = torch.bfloat16 if device in ("cuda", "xpu", "mps") else torch.float32
                 source = selected_source()
                 self.model = run_hf_operation(lambda: MossSoundEffectPipeline.from_pretrained(
                     source,
@@ -255,7 +256,8 @@ class AudioGenerationEngine:
         try:
             import torch
             from transformers import pipeline
-            device = 0 if torch.cuda.is_available() else -1
+            from accelerator_runtime import torch_device
+            device = torch_device(torch)
             source = selected_source()
             self.model = run_hf_operation(lambda: pipeline("text-to-audio", model=source, device=device))
             self.backend = "transformers_text_to_audio"

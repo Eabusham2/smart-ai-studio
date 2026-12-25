@@ -29,7 +29,7 @@ class LegacyCompletionTrainer:
         for name, param in model.named_parameters():
             if not param.requires_grad or name not in before:
                 continue
-            delta = param.detach().float().cpu() - before[name]
+            delta = param.detach().float() - before[name].float().to(device=param.device)
             total += float((delta * delta).sum().item())
             touched += int(param.numel())
         return math.sqrt(max(total, 0.0)), touched

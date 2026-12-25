@@ -1,11 +1,8 @@
-/* SmartAI.exe: a native Windows entry point for the packaged app.
- *
- * It does exactly what SmartAI.vbs does, without Windows Script Host: start
- * SmartAI.bat from the app folder, hidden once the private Python environment
- * is ready and visible on a first launch that still has to prepare it. Package
- * managers (winget, Chocolatey, Scoop) need an .exe to link to, and a link or
- * shim may live in another folder, so the app folder is taken from the real
- * path of this executable, not from the path it was started through.
+/* SmartAI.exe: native, console-free Windows entry point.
+ * Start the packaged Python bootstrap directly, never cmd.exe or a batch file.
+ * Bootstrap performs private dependency setup silently and reports failures in
+ * a native dialog with a local log. SmartAI.bat is still available for manual
+ * troubleshooting. Resolve winget aliases to the actual executable folder.
  */
 #define WIN32_LEAN_AND_MEAN
 #ifndef UNICODE
@@ -23,6 +20,7 @@
 static wchar_t module_path[LONG_PATH];
 static wchar_t app_dir[LONG_PATH];
 static wchar_t probe[LONG_PATH];
+static wchar_t python_path[LONG_PATH];
 static wchar_t command[LONG_PATH];
 
 static int fail(const wchar_t *message) {
@@ -60,28 +58,16 @@ static int resolve_app_dir(void) {
     return 1;
 }
 
-/* Same rule as SmartAI.vbs: hidden when either private environment is ready. */
-static int environment_ready(void) {
-    if (swprintf(probe, LONG_PATH, L"%ls\\runtime\\python\\.smartai-deps-ready", app_dir) < 0) return 0;
-    if (file_exists(probe)) return 1;
-    DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", probe, LONG_PATH);
-    if (length == 0 || length >= LONG_PATH) return 0;
-    if (wcscat_s(probe, LONG_PATH, L"\\SmartAI\\python\\.smartai-deps-ready") != 0) return 0;
-    return file_exists(probe);
-}
-
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR arguments, int show) {
-    (void)instance; (void)previous; (void)arguments; (void)show;
+    (void)instance; (void)previous; (void)show;
     if (!resolve_app_dir()) return fail(L"Could not find the Smart AI Studio folder.");
-    if (swprintf(probe, LONG_PATH, L"%ls\\SmartAI.bat", app_dir) < 0 || !file_exists(probe))
-        return fail(L"SmartAI.bat is missing next to SmartAI.exe. Extract the complete app again.");
-
-    wchar_t cmd_exe[MAX_PATH];
-    UINT system_length = GetSystemDirectoryW(cmd_exe, MAX_PATH);
-    if (system_length == 0 || system_length >= MAX_PATH - 9 || wcscat_s(cmd_exe, MAX_PATH, L"\\cmd.exe") != 0)
-        return fail(L"Could not find cmd.exe.");
-    /* /s strips only the outer quotes, so a folder with spaces stays one path. */
-    if (swprintf(command, LONG_PATH, L"\"%ls\" /d /s /c \"\"%ls\"\"", cmd_exe, probe) < 0)
+    if (swprintf(python_path, LONG_PATH, L"%ls\\runtime\\python\\python.exe", app_dir) < 0 ||
+        !file_exists(python_path))
+        return fail(L"The packaged Python runtime is missing. Extract the complete Smart AI Studio package.");
+    if (swprintf(probe, LONG_PATH, L"%ls\\bootstrap_runtime.py", app_dir) < 0 || !file_exists(probe))
+        return fail(L"The Smart AI Studio bootstrap is missing. Extract the complete app again.");
+    if (swprintf(command, LONG_PATH, L"\"%ls\" \"%ls\" --gui-launch %ls",
+                 python_path, probe, arguments ? arguments : L"") < 0)
         return fail(L"The Smart AI Studio folder path is too long.");
 
     STARTUPINFOW startup;
@@ -90,10 +76,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR arguments, int
     ZeroMemory(&process, sizeof(process));
     startup.cb = sizeof(startup);
     startup.dwFlags = STARTF_USESHOWWINDOW;
-    startup.wShowWindow = environment_ready() ? SW_HIDE : SW_SHOWNORMAL;
-    if (!CreateProcessW(cmd_exe, command, NULL, NULL, FALSE, CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT,
+    startup.wShowWindow = SW_HIDE;
+    if (!CreateProcessW(python_path, command, NULL, NULL, FALSE,
+                        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
                         NULL, app_dir, &startup, &process))
-        return fail(L"Windows could not start SmartAI.bat.");
+        return fail(L"Windows could not start Smart AI Studio.");
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     return 0;

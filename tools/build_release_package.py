@@ -400,13 +400,20 @@ def package(target, output, *, prepare_only=False):
     bundled_native = embed_native_runtime(code, target)
     embed_recurrent_depth(code, target)
     embed_recurrent_media(code, target)
+    if not target.startswith("macOS") and os.getenv("SMARTAI_REQUIRE_GPU_BUILD") == "1":
+        embed_recurrent_media(code, target, gpu=True)
     # A matching native build avoids new-OS-only publisher binaries and keeps
     # compilers off users' machines. The same files ship in portable and Setup.
-    # Ubuntu 22's SDK predates required Vulkan structures. A deliberate CPU
-    # build preserves this package's OS floor; Metal stays native on Mac.
+    # Always retain the original portable CPU bundle on Windows/Linux.
+    # Release CI provisions a modern Vulkan SDK; a requested GPU build must
+    # succeed instead of silently shipping only CPU. Mac uses native Metal.
+    non_macos = not target.startswith('macOS')
     build_gguf_media_runtime(code / 'runtime/gguf-media',
-                            backend='cpu' if target.startswith('Linux') else 'auto',
+                            backend='cpu' if non_macos else 'metal',
                             work_dir=build / 'gguf-media-build')
+    if non_macos and os.getenv('SMARTAI_REQUIRE_GPU_BUILD') == '1':
+        build_gguf_media_runtime(code / 'runtime/gguf-media-gpu', backend='vulkan',
+                                work_dir=build / 'gguf-media-build')
     runtime=code/'runtime/python'
     # Every declared app dependency is installed; no models or inference.
     if target.startswith('macOS'):
@@ -434,6 +441,33 @@ def package(target, output, *, prepare_only=False):
         str(python_path(runtime)), '-c',
         'from importlib.metadata import version; print(version("llama-cpp-python"))'
     ], text=True).strip()
+    if non_macos and os.getenv('SMARTAI_REQUIRE_GPU_BUILD') == '1':
+        # Separate installable distributions avoid loading a Vulkan-linked
+        # DLL on a machine that has no Vulkan driver. Both use the exact same
+        # llama-cpp-python version as the existing CPU runtime.
+        for directory, gpu in ((code/'wheelhouse', False), (code/'wheelhouse-gpu', True)):
+            directory.mkdir()
+            if gpu:
+                env = dict(os.environ, CMAKE_ARGS='-DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF')
+                cmd = [str(python_path(runtime)), '-m', 'pip', 'wheel', '--no-cache-dir',
+                       '--no-deps', '--no-binary=llama-cpp-python', '--wheel-dir', str(directory),
+                       'llama-cpp-python==' + native_version]
+            else:
+                env = dict(os.environ)
+                cmd = [str(python_path(runtime)), '-m', 'pip', 'download', '--no-cache-dir',
+                       '--no-deps', '--only-binary=:all:', '--extra-index-url',
+                       'https://abetlen.github.io/llama-cpp-python/whl/cpu',
+                       '--dest', str(directory), 'llama-cpp-python==' + native_version]
+            subprocess.run(cmd, env=env, check=True)
+            wheels = list(directory.glob('llama_cpp_python-*.whl'))
+            if len(wheels) != 1:
+                raise RuntimeError('Expected one verified native wheel in ' + str(directory))
+            with zipfile.ZipFile(wheels[0]) as wheel:
+                if wheel.testzip():
+                    raise RuntimeError('Native wheel failed ZIP integrity')
+            (directory/'manifest.json').write_text(json.dumps({'files': [
+                {'name': wheels[0].name, 'sha256': sha(wheels[0]), 'size': wheels[0].stat().st_size}
+            ]}, indent=2) + '\n', encoding='utf-8')
     lock=portable_dependency_lock(lock, native_version)
     (code/'requirements.lock.txt').write_text(lock,encoding='utf-8')
     (code/'runtime/python/.smartai-deps-ready').write_text(fingerprint(code)+'\n',encoding='utf-8')

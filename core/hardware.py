@@ -38,6 +38,7 @@ class SystemHardwareProfile:
     cuda_vram_gb: float = 0.0
     cuda_device_name: str = ""
     has_rocm: bool = False
+    has_xpu: bool = False
     cpu_features: Dict[str, bool] = field(default_factory=dict)
     recommended_backend: str = "torch"
     recommended_device: str = "cpu"
@@ -54,6 +55,7 @@ class SystemHardwareProfile:
             "cuda_vram_gb": round(self.cuda_vram_gb, 2),
             "cuda_device_name": self.cuda_device_name,
             "has_rocm": self.has_rocm,
+            "has_xpu": self.has_xpu,
             "cpu_features": self.cpu_features,
             "recommended_backend": self.recommended_backend,
             "recommended_device": self.recommended_device
@@ -156,6 +158,13 @@ def detect_system_hardware() -> SystemHardwareProfile:
     except Exception:
         pass
 
+    has_xpu = False
+    try:
+        import torch
+        has_xpu = bool(getattr(torch, "xpu", None) and torch.xpu.is_available())
+    except (ImportError, OSError, RuntimeError):
+        pass
+
     cpu_features = _detect_cpu_features()
 
     # 5. Determine Recommended Backend & Device
@@ -165,6 +174,9 @@ def detect_system_hardware() -> SystemHardwareProfile:
     elif has_cuda and cuda_vram_gb >= 4.0:
         recommended_backend = "gguf"
         recommended_device = "cuda"
+    elif has_xpu:
+        recommended_backend = "torch"
+        recommended_device = "xpu"
     elif cpu_features.get("neon") or cpu_features.get("avx2"):
         recommended_backend = "bitnet"
         recommended_device = "cpu"
@@ -183,6 +195,7 @@ def detect_system_hardware() -> SystemHardwareProfile:
         cuda_vram_gb=cuda_vram_gb,
         cuda_device_name=cuda_device_name,
         has_rocm=has_rocm,
+        has_xpu=has_xpu,
         cpu_features=cpu_features,
         recommended_backend=recommended_backend,
         recommended_device=recommended_device
@@ -204,6 +217,9 @@ def resolve_optimal_backend(model_type: str = "ternary") -> Tuple[str, str]:
     # 2. Discrete NVIDIA CUDA GPU
     if hw.has_cuda and hw.cuda_vram_gb >= 3.5:
         return "gguf", "cuda"
+
+    if hw.has_xpu:
+        return "torch", "xpu"
 
     # 3. CPU execution: BitNet 1.58-bit kernel for ternary models, GGUF for general models
     if "ternary" in model_type.lower() or "bitnet" in model_type.lower() or "1.58" in model_type.lower():

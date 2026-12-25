@@ -55,7 +55,7 @@ class FisherEstimator:
                     truncation=True,
                     max_length=512
                 )
-                if self.device in ("cuda", "mps"):
+                if self.device in ("cuda", "xpu", "mps"):
                     inputs = {k: v.to(self.device) for k, v in inputs.items() if hasattr(v, "to")}
 
                 model.zero_grad()

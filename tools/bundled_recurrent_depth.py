@@ -32,11 +32,15 @@ def embed_recurrent_depth(code, target, *, source=None):
     for kind in KINDS:
         device = "cpu" if kind == "bitnet" else TARGETS[target]
         parent = source / kind
-        if parent.is_symlink() or not parent.is_dir() or {p.name for p in parent.iterdir()} != {device}:
+        variants = {device}
+        if kind != "bitnet" and device == "cpu" and os.getenv("SMARTAI_REQUIRE_GPU_BUILD") == "1":
+            variants.add("vulkan")
+        if parent.is_symlink() or not parent.is_dir() or {p.name for p in parent.iterdir()} != variants:
             raise ValueError("Unexpected Pro worker layout for " + kind)
-        worker = parent / device
-        validate_worker(worker, kind, device)
-        expected.append((kind, device))
+        for variant in sorted(variants):
+            worker = parent / variant
+            validate_worker(worker, kind, variant)
+            expected.append((kind, variant))
     destination = code / "runtime/native/recurrent-depth"
     if destination.exists():
         raise RuntimeError("The Pro worker destination must be new")

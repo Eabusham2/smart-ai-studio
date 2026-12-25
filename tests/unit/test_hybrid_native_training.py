@@ -256,10 +256,10 @@ def test_hybrid_gguf_budget_can_use_verified_xpu_without_requiring_legacy_projec
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(torch, "xpu", SimpleNamespace(is_available=lambda: True, device_count=lambda: 1,
                                                     mem_get_info=lambda _: (3 * 1024**3, 4 * 1024**3)))
-    monkeypatch.setattr("core.transformers_placement.transformers_memory_limits", lambda *args: {"cpu": 2 * 1024**3})
+    monkeypatch.setattr("core.transformers_placement.transformers_memory_limits", lambda *args: {"cpu": 2 * 1024**3, "xpu:0": 2 * 1024**3})
     monkeypatch.setattr(trainer, "_training_backend_available", lambda: True)
     seen = []
     monkeypatch.setattr(gguf_lora_trainer, "_check_parent_nf4", lambda _, device: seen.append(device))
     assert trainer._training_placement(tmp_path, hybrid=True) == ("xpu:0", "nf4")
     assert not trainer._legacy_training and seen == ["xpu:0"]
-    assert trainer._training_placement(tmp_path, hybrid=False) == ("cpu", "resident")
+    assert trainer._training_placement(tmp_path, hybrid=False) == ("xpu:0", "resident")

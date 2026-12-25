@@ -132,6 +132,9 @@ def release_training_memory(backend: Any = None) -> Dict[str, float]:
                 pass
         try:
             clear_available_mps_cache(torch)
+            xpu = getattr(torch, "xpu", None)
+            if xpu is not None and xpu.is_available():
+                xpu.empty_cache()
         except Exception:
             pass
     except Exception:

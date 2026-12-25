@@ -59,6 +59,8 @@ REGRESSION = (
     "test_macos_full_installer.py",
     "test_macos_dependency_bundle.py",
     "test_dependency_bootstrap_contract.py",
+    "test_accelerator_runtime.py",
+    "test_windows_launcher.py",
     "test_original_user_behaviors.py",
     "test_persistent_context_memory.py",
     "test_ci_selection.py",

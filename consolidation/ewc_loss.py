@@ -36,12 +36,12 @@ class EWCLossCalculator:
 
                     # Convert to tensor if passed as list
                     p_tensor = torch.as_tensor(param, device=self.device, dtype=torch.float32) if not isinstance(param, torch.Tensor) else param
-                    f_tensor = torch.as_tensor(f_diag, device=self.device, dtype=torch.float32) if not isinstance(f_diag, torch.Tensor) else f_diag
-                    a_tensor = torch.as_tensor(theta_anchor, device=self.device, dtype=torch.float32) if not isinstance(theta_anchor, torch.Tensor) else theta_anchor
+                    f_tensor = torch.as_tensor(f_diag, device=p_tensor.device, dtype=torch.float32)
+                    a_tensor = torch.as_tensor(theta_anchor, device=p_tensor.device, dtype=torch.float32)
 
                     if f_tensor.shape == p_tensor.shape and a_tensor.shape == p_tensor.shape:
                         diff_sq = (p_tensor - a_tensor) ** 2
-                        penalty = penalty + (f_tensor * diff_sq).sum()
+                        penalty = penalty + (f_tensor * diff_sq).sum().to(penalty.device)
 
             return (self.lambda_ewc / 2.0) * penalty
 

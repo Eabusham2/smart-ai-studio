@@ -47,7 +47,8 @@ def test_first_launch_installers_generated_for_all_formats(tmp_path, monkeypatch
     assert "-m pip install -r" in bat
     assert ".smartai-deps-ready" in bat
     assert "SMARTAI_REQ_HASH" in bat
-    assert "WindowStyle = 1" in vbs and "FileExists(Ready)" in vbs
+    assert "SmartAI.exe" in vbs and "--gui-launch" in vbs
+    assert "WindowStyle = 1" not in vbs and "FileExists(Ready)" not in vbs
 
     linux = dist / "SmartAI-Linux" / "SmartAI.AppDir" / "AppRun"
     source = linux.read_text(encoding='utf-8')

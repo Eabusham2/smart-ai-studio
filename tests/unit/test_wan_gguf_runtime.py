@@ -54,6 +54,7 @@ def _stub_native(monkeypatch, run):
 
     monkeypatch.setitem(sys.modules, "core.gguf_image_runtime", types.SimpleNamespace(
         ensure_gguf_media_runtime=prepare,
+        native_backend_arguments=lambda executable: [],
         run_gguf_media_command=run,
         owned_process_ids=lambda: [123],
     ))

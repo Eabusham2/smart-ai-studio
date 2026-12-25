@@ -8,9 +8,27 @@ from tools.native_depth.build_media_worker import ABI, build_key, validate_worke
 
 def ensure_runtime(cancel_event=None):
     _check_cancelled(cancel_event)
-    directory = Path(os.environ.get("SMARTAI_RECURRENT_MEDIA_DIR") or
-                     Path(__file__).resolve().parents[1] / "runtime/native/recurrent-media")
-    return validate_worker(directory, probe=False)
+    from core.gguf_image_runtime import probe_sd_cpp_runtime, hardware_gpu_names, _ACCELERATOR_BY_EXECUTABLE, GGUFMediaCancelled
+    root = Path(__file__).resolve().parents[1] / "runtime/native"
+    explicit = os.environ.get("SMARTAI_RECURRENT_MEDIA_DIR")
+    directory = Path(explicit) if explicit else root / "recurrent-media"
+    gpu = root / "recurrent-media-gpu"
+    for candidate in ([gpu, directory] if not explicit and gpu.is_dir() else [directory]):
+        exe = validate_worker(candidate, probe=False)
+        try:
+            names = hardware_gpu_names(probe_sd_cpp_runtime(exe, cancel_event=cancel_event))
+        except GGUFMediaCancelled:
+            raise
+        except (RuntimeError, OSError):
+            if candidate == gpu:
+                continue
+            raise
+        if candidate == gpu and not names:
+            continue
+        if names:
+            _ACCELERATOR_BY_EXECUTABLE[str(Path(exe).absolute())] = names[0]
+        return exe
+    raise RuntimeError("No usable recurrent media runtime")
 
 
 def configure(command, passes, work):

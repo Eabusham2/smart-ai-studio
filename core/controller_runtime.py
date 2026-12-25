@@ -376,7 +376,7 @@ class UniversalControllerBackend:
         import torch
         import transformers
         from core.transformers_placement import (
-            describe_transformers_placement, estimate_transformers_kv_bytes, transformers_memory_limits,
+            describe_transformers_placement, estimate_transformers_kv_bytes, transformers_memory_limits, accelerate_memory_limits,
         )
         from config.paths import get_portable_data_dir
         import hashlib
@@ -430,7 +430,7 @@ class UniversalControllerBackend:
                     source,
                     torch_dtype=dtype,
                     device_map="auto",
-                    max_memory=budgets,
+                    max_memory=accelerate_memory_limits(budgets),
                     offload_folder=self._offload_directory,
                     offload_state_dict=True,
                     low_cpu_mem_usage=True,
@@ -467,7 +467,7 @@ class UniversalControllerBackend:
                 model = PeftModel.from_pretrained(
                     model, self.adapter_path,
                     is_trainable=not self.memory_placement["inference_only"],
-                    device_map="auto", max_memory=budgets,
+                    device_map="auto", max_memory=accelerate_memory_limits(budgets),
                     offload_folder=self._offload_directory,
                 )
             except Exception as exc:

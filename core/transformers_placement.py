@@ -79,6 +79,23 @@ def transformers_memory_limits(
                 budgets[index] = gpu_budget
         return budgets
 
+    xpu = getattr(torch_module, "xpu", None)
+    if xpu is not None and xpu.is_available():
+        # Intel iGPUs share system RAM. Treat every XPU conservatively as
+        # shared until a discrete-memory topology can be attested.
+        remaining = host_budget
+        for index in range(int(xpu.device_count())):
+            try:
+                free, total = xpu.mem_get_info(index)
+                usable = min(int(free) - max(GIB, int(total * .10)) - kv_reserve, int(remaining * .75))
+            except (AttributeError, OSError, RuntimeError):
+                continue
+            if usable >= GIB // 4:
+                budgets[f"xpu:{index}"] = usable
+                remaining -= usable
+        budgets["cpu"] = remaining
+        return budgets
+
     mps = getattr(getattr(torch_module, "backends", None), "mps", None)
     if mps is not None and callable(getattr(mps, "is_available", None)) and mps.is_available():
         # Metal and CPU allocations share the same physical pool. Separate
@@ -88,16 +105,28 @@ def transformers_memory_limits(
     return budgets
 
 
-def _device_name(value: Any) -> str:
+def accelerate_memory_limits(budgets):
+    """Accelerate accepts integer GPU/XPU indices, not 'xpu:0' keys."""
+    return {int(key.split(":", 1)[1]) if isinstance(key, str) and key.startswith("xpu:") else key: value
+            for key, value in budgets.items()}
+
+
+def _device_name(value: Any, accelerator=None) -> str:
     if isinstance(value, int):
-        return f"cuda:{value}"
+        if accelerator is None:
+            import sys
+            from accelerator_runtime import torch_device
+            torch = sys.modules.get("torch")
+            accelerator = torch_device(torch) if torch is not None else "cuda"
+        return f"{'xpu' if accelerator == 'xpu' else 'cuda'}:{value}"
     return str(value).lower()
 
 
 def describe_transformers_placement(model: Any, budgets: Mapping | None = None) -> dict:
     """Report actual dispatch rather than claiming a disk tier from requested flags."""
     raw = getattr(model, "hf_device_map", None)
-    mapping = {str(key): _device_name(value) for key, value in raw.items()} if isinstance(raw, Mapping) else {}
+    accelerator = "xpu" if any(str(key).startswith("xpu:") for key in (budgets or {})) else None
+    mapping = {str(key): _device_name(value, accelerator) for key, value in raw.items()} if isinstance(raw, Mapping) else {}
     devices = set(mapping.values())
     if not devices:
         device = getattr(model, "device", None)
@@ -116,7 +145,7 @@ def describe_transformers_placement(model: Any, budgets: Mapping | None = None) 
             break
     if len(devices) > 1 and not offloaded:
         resident = {_device_name(p.device) for p in model.parameters()} if callable(getattr(model, "parameters", None)) else set()
-        offloaded = resident != devices or not all(device.startswith("cuda:") for device in devices)
+        offloaded = resident != devices or not (all(device.startswith("cuda:") for device in devices) or all(device.startswith("xpu:") for device in devices))
 
     message = "Automatic checkpoint placement: " + (", ".join(sorted(devices)) or "runtime did not report its devices") + "."
     if "disk" in devices:
@@ -151,5 +180,5 @@ def transformers_input_device(model: Any) -> Any:
     if isinstance(mapping, Mapping):
         for candidate in mapping.values():
             if _device_name(candidate) not in {"disk", "meta", "cpu"}:
-                return candidate
+                return _device_name(candidate) if isinstance(candidate, int) and _device_name(candidate).startswith("xpu:") else candidate
     return "cpu"

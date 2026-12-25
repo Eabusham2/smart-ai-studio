@@ -568,7 +568,7 @@ jobs:
     needs: preflight
     if: needs.preflight.outputs.reuse_green != 'true'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
@@ -597,6 +597,12 @@ jobs:
       - name: Install build tools
         shell: bash
         run: python -m pip install 'cmake>=3.28,<4' ninja
+      - name: Provision Vulkan SDK for Pro GPU worker
+        if: runner.os != 'macOS' && matrix.kind != 'bitnet'
+        uses: humbletim/install-vulkan-sdk@30ba978f977e81b72d091fc8888feb1fb26f9aff # v1.2
+        with:
+          version: '1.4.309.0'
+          cache: false
       - name: Compile pinned shared-weight graph without loading a model
         shell: bash
         env:
@@ -615,6 +621,11 @@ jobs:
           python tools/native_depth/build_worker.py \
             --kind '${{ matrix.kind }}' --device "$device" \
             --output "recurrent-release/${{ matrix.kind }}/$device" --jobs 2
+          if [ '${{ runner.os }}' != 'macOS' ] && [ '${{ matrix.kind }}' != 'bitnet' ]; then
+            python tools/native_depth/build_worker.py \
+              --kind '${{ matrix.kind }}' --device vulkan \
+              --output "recurrent-release/${{ matrix.kind }}/vulkan" --jobs 2
+          fi
       - name: Preserve validated worker, dependencies and source licenses
         uses: actions/upload-artifact@v4
         with:
@@ -628,7 +639,7 @@ jobs:
     needs: preflight
     if: needs.preflight.outputs.reuse_green != 'true'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
@@ -652,6 +663,12 @@ jobs:
       - name: Install build tools
         shell: bash
         run: python -m pip install 'cmake>=3.28,<4' ninja
+      - name: Provision Vulkan SDK for Pro GPU worker
+        if: runner.os != 'macOS'
+        uses: humbletim/install-vulkan-sdk@30ba978f977e81b72d091fc8888feb1fb26f9aff # v1.2
+        with:
+          version: '1.4.309.0'
+          cache: false
       - name: Compile pinned denoiser graph without model weights
         shell: bash
         env:
@@ -662,6 +679,18 @@ jobs:
         run: |
           python -m tools.native_depth.build_media_worker \
             --destination recurrent-media-release --backend '${{ matrix.backend }}' --jobs 2
+          if [ '${{ runner.os }}' != 'macOS' ]; then
+            python -m tools.native_depth.build_media_worker \
+              --destination recurrent-media-gpu-release --backend vulkan --jobs 2
+          fi
+      - name: Preserve validated GPU media worker
+        if: runner.os != 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartAI-recurrent-media-gpu-${{ matrix.target }}
+          path: recurrent-media-gpu-release/
+          if-no-files-found: error
+          retention-days: 30
       - name: Preserve validated media worker and dependencies
         uses: actions/upload-artifact@v4
         with:
@@ -798,6 +827,14 @@ jobs:
           path: recurrent-media-downloads
           run-id: ${{ needs.preflight.outputs.verified_run_id || github.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch verified Pro GPU media worker for this platform
+        if: runner.os != 'macOS'
+        uses: actions/download-artifact@v4
+        with:
+          name: SmartAI-recurrent-media-gpu-${{ matrix.target }}
+          path: recurrent-media-gpu-downloads
+          run-id: ${{ needs.preflight.outputs.verified_run_id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Verify the no-admin installer on macOS
         if: runner.os == 'macOS'
         shell: bash
@@ -807,13 +844,21 @@ jobs:
       - name: Install Linux GUI libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y xvfb libx11-6 libxext6 libxrender1 libxft2 libgl1
+      - name: Provision Vulkan SDK for native GPU packages
+        if: runner.os != 'macOS'
+        uses: humbletim/install-vulkan-sdk@30ba978f977e81b72d091fc8888feb1fb26f9aff # v1.2
+        with:
+          version: '1.4.309.0'
+          cache: false
       - name: Build bundled runtime and test relocated first launch
         shell: bash
         env:
+          SMARTAI_REQUIRE_GPU_BUILD: "1"
           SMARTAI_MODEL_BUNDLE_RELEASE: "1"
           SMARTAI_NATIVE_RUNTIME_DIR: ${{ github.workspace }}/native-runtime-downloads
           SMARTAI_RECURRENT_RUNTIME_DIR: ${{ github.workspace }}/recurrent-runtime-downloads
           SMARTAI_RECURRENT_MEDIA_DIR: ${{ github.workspace }}/recurrent-media-downloads
+          SMARTAI_RECURRENT_MEDIA_GPU_DIR: ${{ github.workspace }}/recurrent-media-gpu-downloads
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
           RUN_REAL_WEIGHTS_EVAL: "0"

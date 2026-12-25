@@ -48,11 +48,17 @@ def _device(backend, kind):
         return "cpu"
     if platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
         return "metal"
-    if shutil.which("nvidia-smi"):
-        return "cuda"
-    if shutil.which("rocminfo"):
-        return "hip"
-    return "cpu"
+    from accelerator_runtime import display_vendors
+    vendors = display_vendors()
+    # Bundled Vulkan workers serve Intel, NVIDIA and AMD without requiring
+    # a developer toolchain. Preserve an explicitly built native CUDA/HIP
+    # worker as the preferred accelerator when available.
+    preferred = "cuda" if shutil.which("nvidia-smi") else "hip" if shutil.which("rocminfo") else None
+    if preferred and (_CODE / "runtime/native/recurrent-depth" / kind / preferred).is_dir():
+        return preferred
+    if vendors:
+        return "vulkan"
+    return preferred or "cpu"
 
 
 def _server(kind, device, cancelled):
@@ -73,7 +79,20 @@ def _server(kind, device, cancelled):
         for root in (_CODE / "native", _CODE / "runtime" / "native"):
             path = root / "recurrent-depth" / kind / candidate / filename
             if path.is_file():
-                return validate_worker(path.parent, kind, candidate), ("cpu" if device == "cpu" else candidate)
+                worker = validate_worker(path.parent, kind, candidate)
+                if candidate == "vulkan":
+                    try:
+                        probe = subprocess.run([str(worker), "--list-devices"], cwd=worker.parent,
+                                               capture_output=True, text=True, timeout=30,
+                                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                        output = (probe.stdout or "") + (probe.stderr or "")
+                        lines = [line for line in output.splitlines() if re.match(r"^\s*Vulkan\d+[:\s]", line, re.I)
+                                 and not re.search(r"llvmpipe|lavapipe|swiftshader|software rasterizer", line, re.I)]
+                        if probe.returncode or not lines:
+                            continue
+                    except (OSError, subprocess.SubprocessError):
+                        continue
+                return worker, ("cpu" if device == "cpu" else candidate)
     from config.paths import get_portable_data_dir
     output = Path(get_portable_data_dir()) / "recurrent-depth" / build_key(kind, device)
     while not _BUILD_LOCK.acquire(timeout=0.1):

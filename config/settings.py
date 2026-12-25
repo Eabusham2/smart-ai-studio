@@ -28,28 +28,12 @@ def detect_system_platform() -> str:
 
 def detect_optimal_device() -> str:
     """Detects best available compute hardware across platforms."""
-    if os.environ.get("CUDA_VISIBLE_DEVICES"):
-        return "cuda"
     try:
         import torch
-        if torch.cuda.is_available():
-            return "cuda"
-        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            return "mps"
-    except Exception:
-        pass
-
-    system = platform.system()
-    if system == "Darwin" and platform.machine() == "arm64":
-        return "mps"
-    if system in {"Linux", "Windows"}:
-        try:
-            import mlx.core as mx
-            if mx.default_device() == mx.gpu:
-                return "cuda"
-        except (ImportError, OSError, RuntimeError):
-            pass
-    return "cpu"
+        from accelerator_runtime import torch_device
+        return torch_device(torch)
+    except (ImportError, OSError, RuntimeError):
+        return "cpu"
 
 
 def detect_optimal_backend() -> str:
@@ -86,7 +70,7 @@ try:
         # Platform & Backend
         os_platform: str = Field(default_factory=detect_system_platform, description="Detected OS platform")
         backend: str = Field(default_factory=detect_optimal_backend, description="Inference engine backend: mlx, torch")
-        device: str = Field(default_factory=detect_optimal_device, description="Compute device: cuda, mps, cpu")
+        device: str = Field(default_factory=detect_optimal_device, description="Compute device: cuda (including ROCm), xpu, mps, cpu")
         live_mode: bool = Field(default=True, description="Enable live neural model execution")
         use_mock: bool = Field(default=False, description="Enable mock mode for testing without GPU/neural weights")
         small_model: bool = Field(default=False, description="Use lightweight local model fallback")

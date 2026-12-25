@@ -259,6 +259,9 @@ class MediaController:
             if torch.cuda.is_available():
                 free, _total = torch.cuda.mem_get_info()
                 room = min(room, free / (1024 ** 3) - 0.75)
+            elif getattr(torch, "xpu", None) and torch.xpu.is_available():
+                free, _total = torch.xpu.mem_get_info()
+                room = min(room, free / (1024 ** 3) - 0.75)
         except ImportError:
             pass
         return room >= needed_gb

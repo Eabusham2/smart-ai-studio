@@ -34,6 +34,7 @@ RECEIPT_NAME = "smartai-gguf-media.json"
 _PROCESSES = {}
 _PROCESS_LOCK = threading.Lock()
 _PROBED = set()
+_ACCELERATOR_BY_EXECUTABLE = {}
 _STEP = re.compile(r"(?:step\s*[:=]?\s*|\|\s*)(\d+)\s*/\s*(\d+)", re.IGNORECASE)
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
@@ -225,23 +226,66 @@ def probe_sd_cpp_runtime(executable, *, cancel_event=None):
             raise RuntimeError(f"The native media executable is missing required support: {flag}")
     devices = run_gguf_media_command([executable, "--list-devices"], cancel_event=cancel_event,
                                      label="Native media device probe", timeout=60)
-    if not re.search(r"^(?:CPU|Metal|Vulkan|CUDA)[^\r\n]*\t", devices, re.IGNORECASE | re.MULTILINE):
+    if not re.search(r"^(?:CPU|Metal|Vulkan|CUDA|HIP|SYCL)[^\r\n]*\t", devices, re.IGNORECASE | re.MULTILINE):
         raise RuntimeError("The native media runtime could not initialize a usable compute backend.")
     return devices.strip()
 
 
+def hardware_gpu_names(devices):
+    """Distinguish a real GPU from a Vulkan software CPU implementation."""
+    names = []
+    for line in devices.splitlines():
+        first = line.split("\t", 1)[0].strip()
+        if (re.fullmatch(r"(?:Metal|Vulkan|CUDA|HIP|SYCL)[a-zA-Z0-9_+-]*", first, re.I)
+                and not re.search(r"llvmpipe|lavapipe|swiftshader|software rasterizer|\bCPU\b", line, re.I)):
+            names.append(first.lower())
+    return names
+
+
+def has_hardware_gpu(devices):
+    return bool(hardware_gpu_names(devices))
+
+
+def native_backend_arguments(executable):
+    device = _ACCELERATOR_BY_EXECUTABLE.get(str(Path(executable).absolute()))
+    return ["--backend", device] if device else []
+
+
 def ensure_sd_cpp_runtime(*, progress_callback=None, cancel_event=None, force_probe=False):
     _check_cancelled(cancel_event)
-    directory = Path(os.getenv("SMARTAI_GGUF_MEDIA_DIR") or
-                     Path(__file__).resolve().parents[1] / "runtime" / "gguf-media")
-    executable, receipt = validate_runtime_bundle(directory)
-    key = (str(executable.absolute()), receipt["files"][executable.name])
-    if force_probe or key not in _PROBED:
-        _notify(progress_callback, 0.01, "Checking the bundled native image/video runtime")
-        devices = probe_sd_cpp_runtime(executable, cancel_event=cancel_event)
-        _PROBED.add(key)
-        _notify(progress_callback, 0.02, "Native media devices: " + devices)
-    return executable
+    default = Path(__file__).resolve().parents[1] / "runtime"
+    explicit = os.getenv("SMARTAI_GGUF_MEDIA_DIR")
+    directory = Path(explicit) if explicit else default / "gguf-media"
+    accelerator = default / "gguf-media-gpu"
+    candidates = [accelerator, directory] if not explicit and accelerator.is_dir() else [directory]
+    for root in candidates:
+        # Do not hide package tampering behind CPU fallback. A valid GPU build
+        # may nevertheless have no hardware driver on a particular machine.
+        executable, receipt = validate_runtime_bundle(root)
+        key = (str(executable.absolute()), receipt["files"][executable.name])
+        try:
+            if force_probe or key not in _PROBED:
+                _notify(progress_callback, 0.01, "Checking the bundled native image/video runtime")
+                devices = probe_sd_cpp_runtime(executable, cancel_event=cancel_event)
+                if root == accelerator and not has_hardware_gpu(devices):
+                    _notify(progress_callback, 0.02, "No hardware GPU reported by Vulkan; using the verified CPU bundle.")
+                    continue
+                names = hardware_gpu_names(devices)
+                if names:
+                    _ACCELERATOR_BY_EXECUTABLE[str(executable.absolute())] = names[0]
+                else:
+                    _ACCELERATOR_BY_EXECUTABLE.pop(str(executable.absolute()), None)
+                _PROBED.add(key)
+                _notify(progress_callback, 0.02, "Native media devices: " + devices)
+        except GGUFMediaCancelled:
+            raise
+        except RuntimeError as error:
+            if root != accelerator:
+                raise
+            _notify(progress_callback, 0.02, "Vulkan device unavailable; using the verified CPU bundle: " + str(error))
+            continue
+        return executable
+    raise RuntimeError("No usable native media runtime.")
 
 
 ensure_gguf_media_runtime = ensure_sd_cpp_runtime
@@ -352,7 +396,7 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
                    "--sampling-method", "euler_a" if architecture == "qwen_image" else "euler",
                    "--scheduler", "beta" if architecture == "qwen_image" else "discrete",
                    "--auto-fit", "on",
-                   "-o", generated]
+                   "-o", generated, *native_backend_arguments(executable)]
         if qwen_21:
             command.extend(["--sigmas", ",".join(format(value, ".10g") for value in
                                                   _qwen_omni_turbo_sigmas(steps, width, height)),

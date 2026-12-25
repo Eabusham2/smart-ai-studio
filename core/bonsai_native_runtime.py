@@ -104,7 +104,14 @@ def runtime_variant():
     if system == "Darwin":
         return f"bin-macos-{arch}.tar.gz"
     if variant == "auto":
-        variant = "cuda" if arch == "x64" and shutil.which("nvidia-smi") else "cpu"
+        from accelerator_runtime import display_vendors
+        vendors = display_vendors()
+        variant = "cuda" if arch == "x64" and ("nvidia" in vendors or shutil.which("nvidia-smi")) else "cpu"
+        if variant == "cpu" and vendors.intersection({"intel", "amd", "nvidia"}):
+            key = (f"bin-win-vulkan-{arch}.zip" if system == "Windows"
+                   else f"bin-ubuntu-vulkan-{arch}.tar.gz")
+            if key in ARTIFACTS:
+                variant = "vulkan"
     if system == "Windows":
         kind = "hip-radeon" if variant == "rocm" else "cuda-12.4" if variant == "cuda" else variant
         selected = f"bin-win-{kind}-{arch}.zip"

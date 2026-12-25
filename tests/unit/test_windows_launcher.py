@@ -7,14 +7,14 @@ ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = ROOT / "packaging" / "windows_launcher"
 
 
-def test_launcher_runs_the_batch_launcher_like_the_vbs():
+def test_launcher_executes_python_directly_without_any_console():
     source = (LAUNCHER / "windows_launcher.c").read_text(encoding="utf-8")
-    # Same entry point and the same hidden/visible rule as SmartAI.vbs.
-    assert "\\\\SmartAI.bat" in source
-    assert "\\\\runtime\\\\python\\\\.smartai-deps-ready" in source
-    assert "\\\\SmartAI\\\\python\\\\.smartai-deps-ready" in source
-    assert "SW_HIDE" in source and "SW_SHOWNORMAL" in source
-    # winget's command alias is a link in another folder: use the real path.
+    assert "\\\\runtime\\\\python\\\\python.exe" in source
+    assert "\\\\bootstrap_runtime.py" in source
+    assert "--gui-launch" in source
+    assert "CREATE_NO_WINDOW" in source and "SW_HIDE" in source
+    assert "CREATE_NEW_CONSOLE" not in source and "SW_SHOWNORMAL" not in source
+    assert "L\"cmd.exe\"" not in source
     assert "GetFinalPathNameByHandleW" in source
 
 

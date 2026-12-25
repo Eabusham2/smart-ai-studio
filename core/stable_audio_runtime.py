@@ -79,20 +79,33 @@ def _nvidia_cuda_version():
 def _torch_index():
     """Choose an official wheel family using the requested/working app device."""
     requested = os.getenv("SMARTAI_AUDIO_DEVICE", "auto").lower()
-    if requested not in {"auto", "cpu", "cuda", "mps"}:
-        raise ValueError("SMARTAI_AUDIO_DEVICE must be auto, cpu, cuda, or mps.")
+    if requested not in {"auto", "cpu", "cuda", "xpu", "mps"}:
+        raise ValueError("SMARTAI_AUDIO_DEVICE must be auto, cpu, cuda, xpu, or mps.")
     if sys.platform == "darwin":
-        if requested == "cuda":
-            raise RuntimeError("CUDA audio requires Windows or Linux; it is unavailable on macOS.")
+        if requested in {"cuda", "xpu"}:
+            raise RuntimeError(f"{requested.upper()} audio requires a compatible Windows or Linux GPU.")
         return "pypi"  # The official macOS wheel contains CPU and MPS support.
     if requested == "mps":
         raise RuntimeError("MPS audio requires macOS.")
     if requested == "cpu":
         return "cpu"
+    if requested == "xpu":
+        return "xpu"
+    if requested == "auto":
+        try:
+            import torch
+            if getattr(torch, "xpu", None) and torch.xpu.is_available() and not torch.cuda.is_available():
+                return "xpu"
+        except (ImportError, OSError, RuntimeError):
+            pass
     available, cuda_version = False, ""
     try:
         import torch
         available = torch.cuda.is_available()
+        if available and getattr(getattr(torch, "version", None), "hip", None):
+            if sys.platform.startswith("linux"):
+                return "rocm6.3"
+            raise RuntimeError("The pinned Stable Audio Torch runtime has no supported Windows ROCm wheel.")
         cuda_version = str(getattr(getattr(torch, "version", None), "cuda", "") or "")
     except ImportError:
         pass
@@ -332,6 +345,10 @@ def ensure_stable_audio_runtime(*, cancel_event=None, progress_callback=None, fo
 
 
 def _check_torch_build(torch, torch_index):
+    if torch_index == "rocm6.3" and not getattr(torch.version, "hip", None):
+        raise RuntimeError("The private audio Torch wheel does not match the selected ROCm backend.")
+    if torch_index == "xpu" and not getattr(torch.version, "xpu", None):
+        raise RuntimeError("The private audio Torch wheel does not match the selected xpu backend.")
     expected = {"cpu": None, "cu118": "11.8", "cu126": "12.6", "cu128": "12.8"}
     if torch_index in expected and torch.version.cuda != expected[torch_index]:
         raise RuntimeError(f"The private audio Torch wheel does not match the selected {torch_index} backend.")
@@ -362,15 +379,18 @@ def _native_components(cpu_probe=False, torch_index=None):
 
 
 def _device(torch, requested="auto", torch_index=None):
-    if requested not in {"auto", "cpu", "cuda", "mps"}:
-        raise ValueError("SMARTAI_AUDIO_DEVICE must be auto, cpu, cuda, or mps.")
-    if requested == "auto" and str(torch_index).startswith("cu"):
+    if requested not in {"auto", "cpu", "cuda", "xpu", "mps"}:
+        raise ValueError("SMARTAI_AUDIO_DEVICE must be auto, cpu, cuda, xpu, or mps.")
+    if requested == "auto" and str(torch_index).startswith(("cu", "rocm")):
         requested = "cuda"
+    if torch_index == "xpu" and requested == "auto":
+        requested = "xpu"
     cuda = torch.cuda.is_available()
+    xpu = bool(getattr(torch, "xpu", None) and torch.xpu.is_available())
     mps = bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
-    if requested == "cuda" and not cuda or requested == "mps" and not mps:
+    if requested == "cuda" and not cuda or requested == "mps" and not mps or requested == "xpu" and not xpu:
         raise RuntimeError(f"The explicitly selected audio device {requested} is unavailable.")
-    return ("cuda" if cuda else "mps" if mps else "cpu") if requested == "auto" else requested
+    return ("cuda" if cuda else "xpu" if xpu else "mps" if mps else "cpu") if requested == "auto" else requested
 
 
 def _native_probe(cpu_probe=False, torch_index=None):
@@ -443,7 +463,7 @@ def _native_worker(request):
     torch, StableAudioModel, load_diffusion_cond = _native_components(torch_index=request.get("torch_index"))
     config = _local_audio_config(root)
     device = _device(torch, request["device"], request.get("torch_index"))
-    half = device == "cuda"
+    half = device in {"cuda", "xpu"}
     _event(0.2, f"Loading the selected Stable Audio model and local text conditioner on {device.upper()}")
     model = load_diffusion_cond(config, str(root / "model.safetensors"), device=device, model_half=half)
     model.use_lora, model.lora_names = False, []
@@ -596,7 +616,7 @@ def main():
     parser.add_argument("--cpu-probe", action="store_true", help="Use a separate CPU-only verification environment")
     parser.add_argument("--mlx-audio", action="store_true", help="Use the private Apple Silicon Stable Audio runtime")
     parser.add_argument("--native-probe", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--torch-index", choices=("cpu", "cu118", "cu126", "cu128", "pypi"), help=argparse.SUPPRESS)
+    parser.add_argument("--torch-index", choices=("cpu", "cu118", "cu126", "cu128", "pypi", "xpu", "rocm6.3"), help=argparse.SUPPRESS)
     parser.add_argument("--worker", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.native_probe and args.mlx_audio:

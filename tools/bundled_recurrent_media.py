@@ -8,10 +8,10 @@ import shutil
 from tools.native_depth.build_media_worker import validate_worker
 
 
-def embed_recurrent_media(code, target, *, source=None):
+def embed_recurrent_media(code, target, *, source=None, gpu=False):
     if target not in {"Linux-x86_64", "Windows-x86_64", "macOS-arm64"}:
         raise ValueError("No recurrent media worker configured for " + target)
-    source = source if source is not None else os.environ.get("SMARTAI_RECURRENT_MEDIA_DIR")
+    source = source if source is not None else os.environ.get("SMARTAI_RECURRENT_MEDIA_GPU_DIR" if gpu else "SMARTAI_RECURRENT_MEDIA_DIR")
     if not source:
         raise RuntimeError("SMARTAI_RECURRENT_MEDIA_DIR must identify the compiled Pro media worker")
     source, code = Path(source), Path(code)
@@ -20,7 +20,7 @@ def embed_recurrent_media(code, target, *, source=None):
     # Actions artifacts retain file bytes but drop POSIX executable modes.
     # Verify the downloaded bytes first, then probe the restored copy.
     validate_worker(source, probe=False)
-    destination = code / "runtime/native/recurrent-media"
+    destination = code / ("runtime/native/recurrent-media-gpu" if gpu else "runtime/native/recurrent-media")
     if destination.exists():
         raise RuntimeError("The Pro media worker destination must be new")
     destination.parent.mkdir(parents=True, exist_ok=True)

@@ -142,8 +142,11 @@ def _generation_command(executable, files, prompt, info, options, output, previe
         "--steps", str(options["steps"]), "--high-noise-steps", str(options["high_steps"]),
         "--sampling-method", "euler", "--cfg-scale", str(options["cfg"]),
         "--flow-shift", str(options["shift"]), "--seed", str(options["seed"]),
-        "--offload-to-cpu", "-o", str(output),
+        "-o", str(output),
     ]
+    from core.gguf_image_runtime import native_backend_arguments
+    gpu_args = native_backend_arguments(executable)
+    command += [*gpu_args, "--auto-fit", "on"] if gpu_args else ["--offload-to-cpu"]
     if info.get("vae_tiling", True):
         command.append("--vae-tiling")
     if preview is not None and options["fps"] >= 4:

@@ -138,8 +138,8 @@ class SystemMemoryWatchdog:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 torch.cuda.ipc_collect()
-            from core.training_memory import clear_available_mps_cache
-            clear_available_mps_cache(torch)
+            from accelerator_runtime import clear_torch_caches
+            clear_torch_caches(torch)
         except Exception:
             pass
 

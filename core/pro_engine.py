@@ -336,7 +336,7 @@ class ProReasoningEngine:
 
             # The original CUDA text loader owned the model and tokenizer directly.
             # The managed controller supplies PEFT, scope switching and CPU/MPS placement.
-            direct_torch = target_backend in ("torch", "cuda", "cpu", "mps")
+            direct_torch = target_backend in ("torch", "cuda", "xpu", "cpu", "mps")
             requested_backend = target_backend
             direct_cuda = target_backend in ("torch", "cuda") and getattr(self, "device", None) == "cuda"
             original_cuda = False
@@ -791,8 +791,8 @@ class ProReasoningEngine:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 torch.cuda.ipc_collect()
-            from core.training_memory import clear_available_mps_cache
-            clear_available_mps_cache(torch)
+            from accelerator_runtime import clear_torch_caches
+            clear_torch_caches(torch)
         except Exception:
             pass
 
@@ -928,7 +928,7 @@ class ProReasoningEngine:
         try:
             import torch
             inputs = self.tokenizer(prompt, return_tensors="pt")
-            if self.device in ("cuda", "mps") and hasattr(inputs, "to"):
+            if self.device in ("cuda", "xpu", "mps") and hasattr(inputs, "to"):
                 inputs = inputs.to(self.device)
 
             with torch.no_grad():
@@ -1312,7 +1312,7 @@ class ProReasoningEngine:
         if self.model is not None and self.tokenizer is not None:
             from core.transformers_stream import stream_transformers
             inputs = self.tokenizer(formatted_prompt, return_tensors="pt")
-            if self.device in ("cuda", "mps") and hasattr(inputs, "to"):
+            if self.device in ("cuda", "xpu", "mps") and hasattr(inputs, "to"):
                 inputs = inputs.to(self.device)
             options = {"max_new_tokens": self.settings.max_new_tokens,
                        "num_return_sequences": 1, "do_sample": True,
@@ -1468,7 +1468,7 @@ class ProReasoningEngine:
             try:
                 import torch
                 inputs = self.tokenizer(formatted_prompt, return_tensors="pt")
-                if self.device in ("cuda", "mps") and hasattr(inputs, "to"):
+                if self.device in ("cuda", "xpu", "mps") and hasattr(inputs, "to"):
                     inputs = inputs.to(self.device)
 
                 branches = []

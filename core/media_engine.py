@@ -79,11 +79,8 @@ class MediaGenerationEngine:
     @staticmethod
     def _torch_device():
         import torch
-        if torch.cuda.is_available():
-            return "cuda"
-        if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-            return "mps"
-        return "cpu"
+        from accelerator_runtime import torch_device
+        return torch_device(torch)
 
     def unload_model(self) -> None:
         self.active_pipeline = None
@@ -91,10 +88,8 @@ class MediaGenerationEngine:
         gc.collect()
         try:
             import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            from core.training_memory import clear_available_mps_cache
-            clear_available_mps_cache(torch)
+            from accelerator_runtime import clear_torch_caches
+            clear_torch_caches(torch)
         except Exception:
             pass
 
@@ -221,7 +216,7 @@ class MediaGenerationEngine:
         source, index_path = self._source(info, progress_callback, cancel_event)
         index = self._pipeline_index(index_path)
         device = self._torch_device()
-        dtype_name = info.get("diffusers_dtype", "float16") if device in ("cuda", "mps") else "float32"
+        dtype_name = info.get("diffusers_dtype", "float16") if device in ("cuda", "xpu", "mps") else "float32"
         dtype = getattr(torch, dtype_name)
         kwargs = {"torch_dtype": dtype, "low_cpu_mem_usage": True, "use_safetensors": True}
         if Path(source).is_dir():
@@ -251,8 +246,13 @@ class MediaGenerationEngine:
 
         # CUDA can genuinely offload model components. MPS shares unified RAM, so
         # moving the pipeline to MPS is simpler and avoids duplicate CPU/GPU copies.
-        if device == "cuda" and hasattr(pipe, "enable_model_cpu_offload"):
-            pipe.enable_model_cpu_offload()
+        if device in {"cuda", "xpu"} and hasattr(pipe, "enable_model_cpu_offload"):
+            # Explicit placement keeps each component on the same accelerator
+            # during its forward while leaving room for the next component.
+            if device == "xpu":
+                pipe.enable_model_cpu_offload(device=device)
+            else:
+                pipe.enable_model_cpu_offload()
         else:
             pipe.to(device)
 

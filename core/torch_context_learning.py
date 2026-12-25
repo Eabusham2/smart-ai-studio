@@ -131,7 +131,7 @@ def _fisher(model, tokenizer, named, limit, cancel_event, anchor_texts=None):
     from core.learning_data import encode_text, iter_training_windows, windows_from_tokens
     from memory.anchor_dataset import get_anchor_dataset
 
-    diagonal = {name: torch.zeros(p.shape, dtype=torch.float32, device="cpu") for name, p in named.items()}
+    diagonal = {name: torch.zeros(p.shape, dtype=torch.float32, device=p.device) for name, p in named.items()}
     count = 0
     model.eval()
     try:
@@ -144,7 +144,7 @@ def _fisher(model, tokenizer, named, limit, cancel_event, anchor_texts=None):
             grads = torch.autograd.grad(window_loss(model, w), tuple(named.values()), allow_unused=True)
             for (name, _), grad in zip(named.items(), grads):
                 if grad is not None:
-                    diagonal[name].add_(grad.detach().float().cpu().square())
+                    diagonal[name].add_(grad.detach().float().square())
             count += 1
     finally:
         model.train()
@@ -278,9 +278,13 @@ def update_lora(model, tokenizer, data, *, learning_rate, steps, max_tokens,
             if tensor.shape != named[name].shape or not torch.isfinite(tensor).all() or (tensor < 0).any():
                 raise ValueError("Invalid diagonal Fisher for " + name)
             if torch.any(tensor > 0).item():
-                fisher[name] = tensor
+                fisher[name] = tensor.to(device=named[name].device, dtype=torch.float32)
         if not fisher:
             raise ValueError("Requested EWC has no positive diagonal Fisher importance")
+
+    if fisher:
+        before = {name: value.to(device=all_named[name].device, dtype=torch.float32)
+                  for name, value in before.items() if name in all_named}
 
     method_metrics = {}
     if hybrid_trainer is not None:
@@ -380,8 +384,8 @@ def update_lora(model, tokenizer, data, *, learning_rate, steps, max_tokens,
         drift_sq = 0.0
         touched = 0
         for name, param in named.items():
-            delta = param.detach().float().cpu() - before[name].float()
-            drift_sq += delta.square().sum(dtype=torch.float64).item()
+            delta = param.detach().float() - before[name].to(device=param.device, dtype=torch.float32)
+            drift_sq += (delta.square().cpu() if delta.device.type in {"mps", "xpu"} else delta.square()).sum(dtype=torch.float64).item()
             touched += torch.count_nonzero(delta).item()
         if not math.isfinite(drift_sq) or drift_sq <= 0 or not tokens or not touched:
             raise RuntimeError("PEFT update produced non-finite or zero parameter change")
