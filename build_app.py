@@ -54,7 +54,7 @@ def build_windows_launcher(destination_dir) -> Path:
     """Compile SmartAI.exe, the native Windows entry point, with CMake.
 
     Package managers (winget, Chocolatey, Scoop) link to an .exe, not a batch
-    file. The launcher starts SmartAI.bat the same way SmartAI.vbs does.
+    file. The launcher starts the packaged Python bootstrap without a console.
     """
     if platform.system() != "Windows":
         raise RuntimeError("The native Windows launcher must be built on Windows.")
@@ -64,7 +64,8 @@ def build_windows_launcher(destination_dir) -> Path:
     source = Path(__file__).resolve().parent / "packaging" / "windows_launcher"
     target = Path(destination_dir) / "SmartAI.exe"
     with tempfile.TemporaryDirectory(prefix="smartai-launcher-", dir=os.getenv("RUNNER_TEMP") or None) as build:
-        subprocess.run([cmake, "-S", str(source), "-B", build], check=True)
+        subprocess.run([cmake, "-S", str(source), "-B", build,
+                        "-DCMAKE_BUILD_TYPE=Release"], check=True)
         subprocess.run([cmake, "--build", build, "--config", "Release"], check=True)
         built = list(Path(build).rglob("SmartAI.exe"))
         if len(built) != 1:
