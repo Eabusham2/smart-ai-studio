@@ -39,6 +39,16 @@ def format_speed_status(result: Any) -> str:
     selected = selected if isinstance(selected, dict) else {}
     rate = positive(selected.get("decode_tokens_per_second"))
     prefix = "Saved profile · " if result.get("cached") is True else ""
+    # Native Bonsai profiles may cover only the fully measured subset of flags.
+    # The saved message includes exact candidate coverage, retained across loads.
+    if any(str(key).startswith("bonsai_") for key in (result.get("settings") or {})):
+        if result.get("status") in {"improved", "baseline"}:
+            gain = positive(result.get("gain_pct"))
+            measured = f" · +{gain:.1f}% synthetic speed" if gain is not None and result.get("status") == "improved" else ""
+            if rate is not None:
+                measured += f" · {rate:.3g} tok/s decode"
+            return prefix + message + measured
+        return message
     if result.get("status") == "improved":
         gain = positive(result.get("gain_pct"))
         if gain is None:

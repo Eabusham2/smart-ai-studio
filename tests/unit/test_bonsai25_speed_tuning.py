@@ -174,3 +174,179 @@ def test_real_native_counter_event_reports_full_logical_prompt_ttft_and_acceptan
     footer = response_footer(snapshot)
     assert 'TTFT 1.33s' in footer and 'Draft accepted 32/61 (52.5%)' in footer
     assert 'cached prompt 792' in footer
+
+
+def _budget_fixture(monkeypatch, tmp_path, *, budget, candidate_rate=2.0, timeout_second=False):
+    backend, launched, store = fixture_backend(monkeypatch, tmp_path)
+    initial = tune.baseline_profile(backend)
+    choices = [{**initial, 'bonsai_draft': 1}, {**initial, 'bonsai_draft': 4},
+               {**initial, 'bonsai_batch': 256, 'bonsai_ubatch': 256}]
+    monkeypatch.setattr(tune, 'candidates', lambda *_: choices)
+    now = [0.0]
+    monkeypatch.setattr(tune, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(tune, '_budget', lambda: budget)
+    backend._last_native_load_seconds = 15.0
+    calls = []
+
+    def restart(profile, stopped, timeout):
+        assert timeout > 0 and not stopped()
+        launched.append(dict(profile))
+        now[0] += 140.0 if timeout_second and profile == choices[1] else 15.0
+        backend._execution_profile = dict(profile)
+        backend.is_loaded = True
+
+    def measure(owner, stopped):
+        calls.append(dict(owner._execution_profile))
+        now[0] += 5.0
+        rate = candidate_rate if owner._execution_profile == choices[0] else 1.0
+        return SpeedSample(128, 24, 1.0 / rate, 2.0 / rate, 'same output'), {}
+
+    backend._restart_profile = restart
+    monkeypatch.setattr(tune, '_measure', measure)
+    return backend, initial, choices, launched, calls, store
+
+
+@pytest.mark.parametrize('candidate_rate', [.5, 2.0])
+def test_adaptive_budget_keeps_only_completed_comparisons(monkeypatch, tmp_path, candidate_rate):
+    backend, initial, choices, launched, calls, store = _budget_fixture(
+        monkeypatch, tmp_path, budget=130, candidate_rate=candidate_rate)
+    result = backend.configure_auto_speed(force=True)
+    winning = choices[0] if candidate_rate > 1 else initial
+    assert result['status'] == ('improved' if candidate_rate > 1 else 'baseline')
+    assert result['settings'] == winning and result['candidates_checked'] == 1
+    assert result['candidate_count'] == 3 and result['partial']
+    assert 'Compared 1/3' in result['message']
+    assert choices[1] not in launched and choices[2] not in launched
+    assert calls == [initial]*3 + [choices[0]]*3 + [initial]*2
+    record = store.get(backend._profile_fingerprint)
+    assert record['settings'] == winning and len(record['trials']) == 1
+    from core.gui_speed_tuning import format_speed_status
+    assert 'Compared 1/3' in format_speed_status({**record, 'cached': True})
+
+
+def test_unexpected_deadline_preserves_previous_fully_validated_winner(monkeypatch, tmp_path):
+    backend, initial, choices, launched, calls, store = _budget_fixture(
+        monkeypatch, tmp_path, budget=200, timeout_second=True)
+    result = backend.configure_auto_speed(force=True)
+    assert result['status'] == 'improved' and result['settings'] == choices[0]
+    assert result['candidates_checked'] == 1 and result['partial']
+    assert choices[1] in launched and choices[2] not in launched
+    assert len(result['trials']) == 2 and result['trials'][0]['validated'] is True
+    assert result['trials'][1]['validated'] is False and not result['trials'][1]['accepted']
+    assert store.get(backend._profile_fingerprint)['settings'] == choices[0]
+    assert calls == [initial]*3 + [choices[0]]*3 + [initial]*2
+
+
+def test_budget_refuses_first_candidate_if_complete_comparison_cannot_fit(monkeypatch, tmp_path):
+    backend, initial, choices, launched, calls, store = _budget_fixture(monkeypatch, tmp_path, budget=60)
+    result = backend.configure_auto_speed(force=True)
+    assert result['status'] == 'configured' and result['candidates_checked'] == 0
+    assert result['partial'] and 'Compared 0/3' in result['message']
+    assert launched == [] and calls == [initial]*3
+    assert store.get(backend._profile_fingerprint) is None
+
+
+def test_publisher_template_preserves_structured_history_and_fails_closed(monkeypatch, tmp_path):
+    from core.full_context_hardening import install
+    backend, *_ = fixture_backend(monkeypatch, tmp_path)
+    backend._process = SimpleNamespace(poll=lambda: None)
+    backend._install_proxy()
+    received = []
+    def request(path, payload):
+        received.append((path, payload))
+        if path == '/tokenize':
+            return {'tokens': [17, 22]}
+        return {'prompt': 'publisher rendered history <think>\n'}
+    backend._request = request
+    class Engine:
+        pass
+    install(Engine)
+    engine = Engine()
+    engine.active_backend, engine.gguf_backend = 'gguf', backend
+    history = [{'role': 'system', 'content': 'Keep original spacing '},
+               {'role': 'user', 'content': ' first user question '},
+               {'role': 'assistant', 'content': 'first answer', 'display_thoughts': ['hidden UI metadata'],
+                'tool_calls': [{'id': 'call_1', 'type': 'function',
+                                'function': {'name': 'demo', 'arguments': '{}'}}]},
+               {'role': 'tool', 'content': 'tool result', 'tool_call_id': 'call_1'}]
+    rendered = engine._format_prompt_with_history('Follow-up question', history)
+    assert rendered == 'publisher rendered history <think>\n'
+    body = received[0][1]
+    assert received[0][0] == '/apply-template' and body['add_generation_prompt'] is True
+    assert body['messages'][0]['content'] == 'Keep original spacing '
+    assert body['messages'][2]['tool_calls'] == history[2]['tool_calls']
+    assert 'display_thoughts' not in body['messages'][2]
+    assert body['messages'][-1] == {'role': 'user', 'content': 'Follow-up question'}
+    tokens = backend.tokenizer.apply_chat_template(history, tokenize=True, add_generation_prompt=False,
+                                                   tools=[{'type': 'function'}], enable_thinking=False)
+    assert tokens == [17, 22] and received[-2][1]['add_generation_prompt'] is False
+    assert received[-2][1]['chat_template_kwargs'] == {'enable_thinking': False}
+    assert received[-2][1]['tools'] == [{'type': 'function'}]
+    backend._request = Mock(side_effect=RuntimeError('publisher template refused'))
+    with pytest.raises(RuntimeError, match='publisher template refused'):
+        engine._format_prompt_with_history('Follow-up question', history)
+
+
+@pytest.mark.parametrize('first_content,cache_hit,cancel,expected_attempts', [
+    ('', 64, False, 2), ('visible output', 64, False, 1), ('', 0, False, 1), ('', 64, True, 1),
+])
+def test_empty_cached_eos_retries_once_with_identical_prompt_and_sampling(monkeypatch, tmp_path,
+                                                                       first_content, cache_hit, cancel, expected_attempts):
+    from core.generation_metrics import observe_generations
+    backend, *_ = fixture_backend(monkeypatch, tmp_path)
+    backend._prefix_reusable = True
+    cancelled = threading.Event()
+    requests = []
+    meters = []
+    def stream(owner, prompt, max_tokens, temperature, top_p, **kwargs):
+        payload = owner._completion_payload(prompt, max_tokens, temperature, top_p, seed=kwargs['seed'])
+        requests.append(payload)
+        meter = TokenMeter(owner, 'native-speculative', prompt_tokens=100)
+        if len(requests) == 1:
+            meter.observe(count=1, text=bool(first_content), cached_prompt_tokens=cache_hit)
+            if first_content:
+                yield first_content
+            owner.last_generation = {'status': 'completed', 'stop_type': 'eos',
+                                     'usage': {'completion_tokens': 1}, 'timings': {'cache_n': cache_hit}}
+            if cancel:
+                cancelled.set()
+        else:
+            meter.observe(count=1, text=True, cached_prompt_tokens=0)
+            yield 'cold answer'
+            meter.observe(count=3, text=True, rate=8)
+            owner.last_generation = {'status': 'completed', 'stop_type': 'eos',
+                                     'usage': {'completion_tokens': 3}, 'timings': {'cache_n': 0}}
+        meter.finish()
+        meters.append(meter.snapshot())
+    monkeypatch.setattr(PrismSpeculativeReasoningBackend, 'stream_generate_tokens', stream)
+    request = RequestMetrics()
+    with observe_generations(request.update):
+        output = list(backend.stream_generate_tokens('exact full prompt', 20, .4, .9, seed=42,
+                                                     cancelled=cancelled.is_set))
+    assert len(requests) == expected_attempts
+    assert requests[0]['cache_prompt'] is True
+    if expected_attempts == 2:
+        assert output == ['cold answer'] and requests[1]['cache_prompt'] is False
+        assert {k:v for k,v in requests[0].items() if k != 'cache_prompt'} == {k:v for k,v in requests[1].items() if k != 'cache_prompt'}
+        snapshot = request.snapshot()
+        assert snapshot['empty_cache_retries'] == 1 and snapshot['tokens'] == 3
+        assert snapshot['ttft_s'] == meters[1]['first_token_at'] - request.started
+        assert 'cold retry after empty cached response' in response_footer(snapshot)
+        assert backend.get_speculative_telemetry()['ttft_s'] >= meters[1]['ttft_s']
+    else:
+        assert request.snapshot()['empty_cache_retries'] == 0
+
+
+def test_cold_retry_still_empty_is_not_repeated(monkeypatch, tmp_path):
+    backend, *_ = fixture_backend(monkeypatch, tmp_path)
+    backend._prefix_reusable = True
+    requests = []
+    def stream(owner, prompt, max_tokens, temperature, top_p, **kwargs):
+        requests.append(owner._completion_payload(prompt, max_tokens, temperature, top_p))
+        owner.last_generation = {'status': 'completed', 'stop_type': 'eos',
+                                 'usage': {'completion_tokens': 1}, 'timings': {'cache_n': 40}}
+        yield from ()
+    monkeypatch.setattr(PrismSpeculativeReasoningBackend, 'stream_generate_tokens', stream)
+    assert list(backend.stream_generate_tokens('same prompt')) == []
+    assert [payload['cache_prompt'] for payload in requests] == [True, False]
+    assert not backend._prefix_reusable

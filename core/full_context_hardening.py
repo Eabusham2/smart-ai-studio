@@ -47,6 +47,11 @@ def install(cls) -> None:
         owners = {"mlx": "mlx_backend", "controller": "controller_backend",
                   "gguf": "gguf_backend", "bitnet": "bitnet_backend"}
         selected = getattr(self, owners.get(getattr(self, "active_backend", None), "mlx_backend"), None)
+        if getattr(selected, "publisher_chat_template", False) is True:
+            # Native Bonsai must receive its actual publisher template, including
+            # structured history and generation marker. Template failure is a
+            # real request error, never an excuse to guess raw ChatML.
+            return structured_server_prompt(selected, prompt, history)
         tok = getattr(selected, "tokenizer", None) or getattr(self, "tokenizer", None)
         messages = []
         for turn in (history or []):

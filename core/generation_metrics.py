@@ -132,6 +132,18 @@ class TokenMeter:
             self._publish()
 
 
+def annotate_empty_cache_retry(owner):
+    """Invalidate an empty EOS sample's first-token clock before a cold retry."""
+    snapshot = getattr(owner, "last_generation_metrics", None)
+    if not isinstance(snapshot, dict) or not snapshot.get("id"):
+        return
+    snapshot = {**snapshot, "discarded_empty_cache_attempt": True}
+    owner.last_generation_metrics = snapshot
+    callback = _observer.get()
+    if callable(callback):
+        callback(snapshot)
+
+
 class RequestMetrics:
     """Aggregate all candidate invocations; never count display replay as decode."""
     def __init__(self, clock=None):
@@ -144,7 +156,9 @@ class RequestMetrics:
         return self.snapshot()
 
     def snapshot(self):
-        samples = list(self.samples.values())
+        all_samples = list(self.samples.values())
+        samples = [s for s in all_samples if not s.get("discarded_empty_cache_attempt")]
+        retries = len(all_samples) - len(samples)
         measured = [s for s in samples if valid_count(s.get("tokens"))]
         complete = bool(samples) and len(measured) == len(samples)
         tokens = sum(s["tokens"] for s in measured) if complete else None
@@ -168,7 +182,8 @@ class RequestMetrics:
             "decode_tps": intervals / decode_s if complete and intervals and decode_s > 0 else live.get("decode_tps"),
             "wall_tps": tokens / max(1e-9, self.clock() - self.started) if tokens is not None else None,
             "ttft_s": min(first) - self.started if first else None,
-            "invocations": len(samples), "all_counts_available": complete,
+            "invocations": len(all_samples), "all_counts_available": complete,
+            "empty_cache_retries": retries,
             # Context is occupied by the current native invocation. It is not
             # the sum of sampled tokens from losing Pro branches, a prior tool
             # stage, or a display replay of the selected answer.

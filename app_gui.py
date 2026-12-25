@@ -5900,7 +5900,8 @@ class SmartAIChatbotApp:
                     elif snap.get("ttft_s") is not None:
                         value = f"⚡ {prefix}First token {snap['ttft_s']:.2f}s · measuring decode"
                     else:
-                        value = "⚡ Preparing first token…"
+                        value = ("⚡ Retrying cold after empty cached response…" if snap.get("empty_cache_retries")
+                                 else "⚡ Preparing first token…")
                     def _paint_observed(text=value, context=_context_snapshot(snap), snapshot=snap):
                         self._live_generation_snapshot = snapshot
                         current_rate = snapshot.get("decode_tps")

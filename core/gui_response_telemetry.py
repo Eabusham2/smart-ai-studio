@@ -31,6 +31,9 @@ def response_footer(snapshot, *, pro=False):
     if measured_int(proposed) and measured_int(accepted) and accepted <= proposed:
         text += (f" · Draft accepted {accepted}/{proposed} ({100*accepted/proposed:.1f}%)" if proposed
                  else " · No draft tokens proposed")
+    retries = data.get("empty_cache_retries")
+    if measured_int(retries) and retries:
+        text += f" · {retries} cold {'retry' if retries == 1 else 'retries'} after empty cached response"
     cached = data.get("cached_prompt_tokens")
     if measured_int(cached):
         text += f" · {'Last invocation ' if data.get('invocations', 0) > 1 else ''}cached prompt {cached:,}"

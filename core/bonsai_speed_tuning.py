@@ -19,7 +19,7 @@ import time
 from core.native_speed import tuning_memory_ok
 from core.speed_tuning import SpeedProfileStore, SpeedResult, SpeedSample, SpeedTuningStopped, speed_fingerprint
 
-_VERSION = 'bonsai-native-v1'
+_VERSION = 'bonsai-native-v2'
 _TOKENS = 24
 _PROMPT = ('Explain the procedure for checking and totaling this synthetic inventory. '
            'Continue with at least twelve numbered steps.\n' + ''.join(
@@ -138,12 +138,12 @@ def apply_cached_profile(backend):
 
 def _budget():
     try:
-        value = float(os.environ.get('SMARTAI_BONSAI_TUNE_SECONDS', '420'))
+        value = float(os.environ.get('SMARTAI_BONSAI_TUNE_SECONDS', '300'))
         if math.isfinite(value):
             return max(15.0, min(600.0, value))
     except ValueError:
         pass
-    return 420.0
+    return 300.0
 
 
 def _measure(backend, stopped):
@@ -225,6 +225,15 @@ def configure_native_speed(backend, *, enabled, force, progress=None, cancelled=
     previous = backend._cached_profile
     baseline = None
     winning = None
+    # Keep actual wall-clock durations; GPU startup can dwarf inference time.
+    # Normal startup supplies a native load observation for the first candidate.
+    # If that observation is absent, project a conservative 30-second launch.
+    first_load_seconds = getattr(backend, '_last_native_load_seconds', None)
+    restart_cost = (float(first_load_seconds) if type(first_load_seconds) in (int, float)
+                    and math.isfinite(first_load_seconds) and first_load_seconds > 0 else 30.0)
+    sample_cost = 0.0
+    active_candidate = None
+    budget_limited = False
     # Calibration cannot leak synthetic token metrics or prefix state into chat.
     metric_names = ('last_generation', '_last_timings', 'last_prompt_token_count', 'last_generation_tokens',
                     'last_tok_per_sec', 'last_generation_seconds', 'last_generation_metrics', 'last_branch_usage')
@@ -255,16 +264,69 @@ def configure_native_speed(backend, *, enabled, force, progress=None, cancelled=
             progress(message)
 
     def activate(profile):
+        nonlocal restart_cost
         check()
         if not backend.is_loaded or backend._execution_profile != profile:
-            backend._restart_profile(profile, stopped, min(180.0, deadline - time.monotonic()))
+            started = time.monotonic()
+            backend._restart_profile(profile, stopped, min(180.0, deadline - started))
+            restart_cost = max(restart_cost, time.monotonic() - started)
         check()
 
     def measure():
+        nonlocal sample_cost
         check()
+        started = time.monotonic()
         value = _measure(backend, stopped)
+        sample_cost = max(sample_cost, time.monotonic() - started)
         check()
         return value
+
+    def estimate_trial_seconds():
+        # Candidate restart + one warmup + two scored samples, baseline restart
+        # + warmup + one scored control. Reserve a final restart (even if no
+        # winner yet), since the next candidate may prove faster than baseline.
+        return 1.15 * (3 * restart_cost + 5 * sample_cost) + 5.0
+
+    def coverage_message(checked, limited):
+        return (f'Compared {checked}/{len(choices)} candidate settings.'
+                + (' Remaining settings were not fully measured within the time budget.' if limited else
+                   ' Some settings were unavailable.' if checked < len(choices) else ''))
+
+    def finish(validated_winner, *, limited):
+        """Publish only on an actually running, fully compared profile."""
+        checked = sum(row.get('validated') is True for row in trials)
+        status = 'improved' if validated_winner else 'baseline'
+        selected = validated_winner['settings'] if validated_winner else initial
+        message = ('Selected faster native execution flags on the measured synthetic workload.' if validated_winner else
+                   'Native baseline retained; no repeatable quality-preserving improvement among compared candidates.')
+        message += ' ' + coverage_message(checked, limited)
+        record = SpeedResult(status, selected, message,
+                             validated_winner['gain_pct'] if validated_winner else 0.0,
+                             baseline, validated_winner['rates'] if validated_winner else baseline,
+                             trials, fingerprint or '')
+        # A baseline-only run with no fully validated alternative does not
+        # become a measured profile in the cache.
+        if checked:
+            backend._cached_profile = record.to_dict()
+            if fingerprint:
+                _store().put(fingerprint, record)
+        return result(status, message, gain_pct=record.gain_pct, baseline=record.baseline,
+                      selected=record.selected, trials=trials, fingerprint=fingerprint,
+                      candidate_count=len(choices), candidates_checked=checked,
+                      partial=checked < len(choices))
+
+    def recover(profile, *, keep_verified=False):
+        """Stop outstanding native work then restore one safe owned process."""
+        backend._unload_locked()
+        backend._execution_profile = dict(profile)
+        if not _memory_ok(backend):
+            return False
+        # Final recovery is separate from the measurement budget, still capped
+        # by observed start cost; never leave a partial or interrupted server.
+        timeout = min(180.0, max(30.0, 2 * restart_cost + 10.0))
+        backend._restart_profile(profile,
+                                 lambda: bool(keep_verified and backend._external_cancelled(cancelled)), timeout)
+        return bool(backend.is_loaded)
 
     def same_output(a, b):
         return (a.output_digest, a.prompt_tokens, a.generated_tokens) == (b.output_digest, b.prompt_tokens, b.generated_tokens)
@@ -294,6 +356,13 @@ def configure_native_speed(backend, *, enabled, force, progress=None, cancelled=
                     for key in baseline) * 100
         control = second
         for index, candidate in enumerate(choices, 1):
+            check()
+            remaining = deadline - time.monotonic()
+            if remaining < estimate_trial_seconds():
+                budget_limited = True
+                announce(f'Stopping Retune before candidate {index}: insufficient measured time for a complete comparison and final startup.')
+                break
+            active_candidate = candidate
             announce(f'Native Retune {index}/{len(choices)}: {candidate}')
             try:
                 activate(candidate)
@@ -302,13 +371,14 @@ def configure_native_speed(backend, *, enabled, force, progress=None, cancelled=
                 b, details_b = measure()
             except Exception as exc:
                 check()  # explicit stop/pressure/deadline must abort, not try more flags
-                trials.append({'settings': candidate, 'accepted': False,
+                trials.append({'settings': candidate, 'accepted': False, 'validated': False,
                                'reason': f'Native candidate unavailable: {str(exc)[:180]}'})
                 activate(initial)
                 measure()
                 control, _ = measure()
                 if not same_output(first, control):
                     raise ValueError('Baseline output changed during recovery')
+                active_candidate = None
                 continue
             activate(initial)
             measure()  # warm the restarted control too, eliminating cold-start bias
@@ -323,7 +393,7 @@ def configure_native_speed(backend, *, enabled, force, progress=None, cancelled=
             gain_b, min_b = compare(b.rates(), reference)
             compatible = same_output(first, a) and same_output(first, b)
             accepted = compatible and min(min_a, min_b) >= .98 and min(gain_a, gain_b) > threshold
-            trial = {'settings': candidate, 'accepted': accepted, 'gain_pct': min(gain_a, gain_b),
+            trial = {'settings': candidate, 'accepted': accepted, 'validated': True, 'gain_pct': min(gain_a, gain_b),
                      'threshold_pct': threshold, 'measurements': [details_a, details_b],
                      'reason': 'Repeatably faster with identical greedy output' if accepted else
                      'Output changed or improvement did not exceed noise/drift without regressions'}
@@ -331,38 +401,56 @@ def configure_native_speed(backend, *, enabled, force, progress=None, cancelled=
             if accepted and (winning is None or trial['gain_pct'] > winning['gain_pct']):
                 winning = dict(trial, rates=average(a.rates(), b.rates()))
             control = after
+            active_candidate = None
         check()
+        checked = sum(row.get('validated') is True for row in trials)
+        if not checked:
+            # No comparison proved a change; retain the previously working
+            # settings, including a previously verified profile if present.
+            activate(current)
+            backend._cached_profile = previous
+            return result('configured', 'No complete native candidate comparison; working settings retained. '
+                          + coverage_message(0, budget_limited), trials=trials, candidate_count=len(choices),
+                          candidates_checked=0, partial=True)
         selected = winning['settings'] if winning else initial
         activate(selected)
-        status = 'improved' if winning else 'baseline'
-        message = ('Selected faster native execution flags on this synthetic workload.' if winning else
-                   'Native baseline retained; no repeatable quality-preserving improvement.')
-        record = SpeedResult(status, selected, message, winning['gain_pct'] if winning else 0.0,
-                             baseline, winning['rates'] if winning else baseline, trials, fingerprint or '')
-        backend._cached_profile = record.to_dict()
-        if fingerprint:
-            _store().put(fingerprint, record)
-        return result(status, message, gain_pct=record.gain_pct, baseline=record.baseline,
-                      selected=record.selected, trials=trials, fingerprint=fingerprint)
+        return finish(winning, limited=budget_limited)
     except Exception as exc:
         status = reason or (exc.status if isinstance(exc, SpeedTuningStopped) else 'error')
         message = f'Native retune {status.replace("_", " ")}: {str(exc)[:180]}'
+        checked = sum(row.get('validated') is True for row in trials)
+        if (status == 'timeout' and active_candidate is not None
+                and not any(row.get('settings') == active_candidate for row in trials)):
+            trials.append({'settings': active_candidate, 'accepted': False, 'validated': False,
+                           'reason': 'Time budget expired before candidate and control were fully measured'})
+        # An unexpected deadline may still leave completed, repeatable trials.
+        # Keep their validated winner (or tested baseline) after one safe final
+        # restart; never grade or cache the interrupted candidate. Explicit user
+        # cancellation and memory pressure retain the old rollback semantics.
+        if (status == 'timeout' and checked and baseline is not None
+                and not backend._external_cancelled(cancelled) and _memory_ok(backend)):
+            try:
+                selected = winning['settings'] if winning else initial
+                if recover(selected, keep_verified=True) and not backend._external_cancelled(cancelled):
+                    return finish(winning, limited=True)
+            except Exception as restore:
+                message += f'; could not activate the verified partial result: {str(restore)[:120]}'
         backend._cached_profile = previous
-        # Cancelled trial sockets must not be reused. Stop the candidate and
-        # recover the previous working profile with a fresh cancellation boundary.
         try:
-            backend._unload_locked()
-            backend._execution_profile = current
-            if status == 'memory_pressure' or not _memory_ok(backend):
-                return result(status, message + '; model unloaded due to memory pressure.', trials=trials)
-            # A cancelled HTTP transport can leave native work in flight. Restart
-            # even the prior profile rather than allowing a synthetic request to
-            # share the next user's slot or occupy the runtime after Cancel.
-            backend._restart_profile(current, lambda: False, 180.0)
-            message += '; previous working settings retained.'
+            if status == 'memory_pressure':
+                backend._unload_locked()
+                backend._execution_profile = current
+                return result(status, message + '; model unloaded due to memory pressure. '
+                              + coverage_message(checked, status == 'timeout'), trials=trials,
+                              candidate_count=len(choices), candidates_checked=checked, partial=True)
+            if recover(current):
+                message += '; previous working settings retained.'
+            else:
+                message += '; model unloaded due to memory pressure.'
         except Exception as restore:
             message += f'; model unloaded because restoring its previous server failed: {str(restore)[:150]}'
-        return result(status, message, trials=trials)
+        return result(status, message + ' ' + coverage_message(checked, status == 'timeout'), trials=trials,
+                      candidate_count=len(choices), candidates_checked=checked, partial=checked < len(choices))
     finally:
         backend._calibrating = False
         backend._prefix_reusable = False

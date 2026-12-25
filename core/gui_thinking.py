@@ -169,7 +169,8 @@ def starts_in_thinking(engine, info=None):
     if not callable(template):
         return False
     try:
-        prompt = template([{"role": "user", "content": ""}], tokenize=False, add_generation_prompt=True)
+        text = "Thinking prefix probe" if getattr(owner, "publisher_chat_template", False) is True else ""
+        prompt = template([{"role": "user", "content": text}], tokenize=False, add_generation_prompt=True)
         return str(prompt).rstrip().casefold().endswith(tuple(_OPEN))
     except Exception:
         import logging

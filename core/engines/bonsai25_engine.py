@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import subprocess
+import time
 
 from config.bonsai_models import GGUF_MTP_HASHES, MMPROJ_SHA256
 from core.bonsai_native_runtime import ensure_bonsai_server
@@ -20,6 +21,30 @@ PUBLISHER_CONTRACT = "prism-bonsai25-target-verification"
 
 
 class _BonsaiModelProxy(_NativeModelProxy):
+    chat_template = "publisher-owned Bonsai 2.5 native template"
+
+    def apply_chat_template(self, messages, *, tokenize=False, add_generation_prompt=True,
+                            tools=None, enable_thinking=None, **kwargs):
+        if kwargs:
+            raise ValueError("Unsupported Bonsai publisher template option: " + ", ".join(kwargs))
+        if type(tokenize) is not bool or type(add_generation_prompt) is not bool:
+            raise ValueError("Bonsai template controls must be booleans")
+        if enable_thinking is not None and type(enable_thinking) is not bool:
+            raise ValueError("Bonsai enable_thinking must be a boolean")
+        # The pinned native endpoint parses complete structured messages and
+        # owns generation markers, tool syntax, and thinking configuration.
+        payload = {"messages": messages, "add_generation_prompt": add_generation_prompt}
+        if tools is not None:
+            payload["tools"] = tools
+        if enable_thinking is not None:
+            payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
+        with self.backend._io_lock:
+            self.backend.prepare_request()
+            value = self.backend._request("/apply-template", payload).get("prompt")
+            if not isinstance(value, str) or not value:
+                raise RuntimeError("The selected Bonsai server did not return a chat template prompt")
+            return self.encode(value) if tokenize else value
+
     def create_chat_completion(self, **payload):
         payload.setdefault("stream", False)
         return self.backend._request("/v1/chat/completions", payload, timeout=1800.0)
@@ -28,6 +53,7 @@ class _BonsaiModelProxy(_NativeModelProxy):
 class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
     # Preserve existing native ownership, cancellation and usage integration.
     runtime = "prism_speculative"
+    publisher_chat_template = True
 
     def __init__(self, model_path, server_path=None, *, model_sha256=None, **kwargs):
         self._managed_server = not server_path
@@ -41,6 +67,8 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         self._cached_profile = None
         self._profile_startup_pending = False
         self._profile_fingerprint = None
+        self._last_native_load_seconds = None
+        self._last_cache_prompt_requested = False
         defaults = {"top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0}
         defaults.update(kwargs.pop("sampling_defaults", {}) or {})
         super().__init__(model_path, server_path or "unprepared-bonsai-server",
@@ -109,6 +137,12 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         self.model = self.tokenizer = _BonsaiModelProxy(self)
         self.chat_handler = bool(self.mmproj_path)
 
+    def _start_verified_server(self, cancelled_now, *, startup_timeout=180.0):
+        started = time.monotonic()
+        result = super()._start_verified_server(cancelled_now, startup_timeout=startup_timeout)
+        self._last_native_load_seconds = max(0.0, time.monotonic() - started)
+        return result
+
     def _restart_profile(self, profile, cancelled, timeout):
         """Replace only this owned server; never keep two copies resident."""
         self._unload_locked()
@@ -159,15 +193,69 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         # chunk reuse, or carry unconfirmed state across cancellation/restart.
         payload["cache_prompt"] = bool(self._native_prefix_supported() and self._native_prompt_reuse_enabled
                                        and self._prefix_reusable and not self._calibrating)
+        self._last_cache_prompt_requested = payload["cache_prompt"]
         return payload
 
-    def stream_generate_tokens(self, *args, **kwargs):
-        try:
-            yield from super().stream_generate_tokens(*args, **kwargs)
-        finally:
-            self._prefix_reusable = bool(not self._calibrating and not self._cancelled.is_set()
-                                         and self.last_generation.get("status") == "completed"
-                                         and self.last_generation.get("stop_type") != "tool_boundary")
+    def prepare_chat_prompt(self, messages):
+        if self.tokenizer is None:
+            raise RuntimeError("Load the selected Bonsai server before formatting a chat request")
+        return self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+
+    def stream_generate_tokens(self, prompt, max_tokens=1536, temperature=0.75, top_p=0.92,
+                               image_bytes=None, cancelled=None, stop_at_tool_boundary=False, **sampling):
+        from core.generation_metrics import annotate_empty_cache_retry
+
+        def stream_once():
+            return super(Bonsai25ReasoningBackend, self).stream_generate_tokens(
+                prompt, max_tokens, temperature, top_p, image_bytes=image_bytes,
+                cancelled=cancelled, stop_at_tool_boundary=stop_at_tool_boundary, **sampling)
+
+        # Preserve ownership across both attempts so another native request or
+        # learning job cannot overwrite the slot or change the selected target.
+        with self._io_lock:
+            started = time.perf_counter()
+            emitted = False
+            self._last_cache_prompt_requested = False
+            def relay():
+                nonlocal emitted
+                iterator = stream_once()
+                try:
+                    for piece in iterator:
+                        if piece:
+                            emitted = True
+                        yield piece
+                finally:
+                    iterator.close()
+
+            try:
+                yield from relay()
+                generation = self.last_generation
+                timings = generation.get("timings") or {}
+                cache_n = timings.get("cache_n")
+                usage = generation.get("usage") or {}
+                count = usage.get("completion_tokens")
+                if (not emitted and not self._calibrating and self._last_cache_prompt_requested
+                        and generation.get("status") == "completed" and generation.get("stop_type") == "eos"
+                        and (cache_n is None or (type(cache_n) is int and cache_n > 0))
+                        and (count is None or (type(count) is int and 0 <= count <= 1))
+                        and not self._cancelled.is_set() and not self._external_cancelled(cancelled)):
+                    # Do not retry after any visible/thought/tool content, cancellation,
+                    # or explicitly reported cache miss. Same complete prompt and
+                    # sampling, exactly one cold native attempt, no repeated retries.
+                    annotate_empty_cache_retry(self)
+                    self._prefix_reusable = False
+                    self._last_cache_prompt_requested = False
+                    yield from relay()
+                    self.last_generation["empty_cache_retry"] = True
+                    metrics = getattr(self, "last_generation_metrics", {})
+                    if emitted and isinstance(metrics, dict) and isinstance(metrics.get("first_token_at"), (float, int)):
+                        # Native attempt TTFT is preserved; report also the full
+                        # request wait across the discarded empty cached attempt.
+                        metrics["request_ttft_s"] = max(0.0, metrics["first_token_at"] - started)
+            finally:
+                self._prefix_reusable = bool(emitted and not self._calibrating and not self._cancelled.is_set()
+                                             and self.last_generation.get("status") == "completed"
+                                             and self.last_generation.get("stop_type") != "tool_boundary")
 
     def _native_prefix_supported(self):
         return all(flag in self._native_help for flag in ("--cache-prompt", "--cache-reuse"))
@@ -193,7 +281,9 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         result["runtime_contract"] = PUBLISHER_CONTRACT
         result["native_prompt_reuse_enabled"] = self._native_prompt_reuse_enabled and self._native_prefix_supported()
         meter = getattr(self, "last_generation_metrics", {}) or {}
-        result["ttft_s"] = meter.get("ttft_s") if self.last_generation.get("status") == "completed" else None
+        result["ttft_s"] = (meter.get("request_ttft_s", meter.get("ttft_s"))
+                            if self.last_generation.get("status") == "completed" else None)
+        result["empty_cache_retry"] = bool(self.last_generation.get("empty_cache_retry"))
         result["cached_prompt_tokens"] = meter.get("cached_prompt_tokens") if self.last_generation.get("status") == "completed" else None
         result["message"] = (
             "Publisher MTP verifies proposals with the selected target. "
