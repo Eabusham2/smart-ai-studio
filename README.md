@@ -510,10 +510,11 @@ not installed.
 
 The app stays at its existing location. Chat and learning data, bundled models,
 custom user files and external data paths are preserved; model weights are moved
-locally rather than downloaded again. A previous-version backup remains beside
-the app. If the updated app fails to start, the helper restores the previous
-version. Updates require a writable installation folder and enough space for the
-download, unpacked app and retained backup.
+locally rather than downloaded again. The old package is temporarily moved for
+rollback, never copied. If the updated app fails to start, the helper restores
+the previous version. After verified startup it removes the old package and
+unused scaffolding, so successful updates retain no previous-version backup.
+Updates require temporary space for the download and unpacked app.
 
 Install a release containing this updater once to enable it in an older app.
 Source checkouts continue to use Git for updates. A read-only app, including one

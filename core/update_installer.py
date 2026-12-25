@@ -1,4 +1,4 @@
-"""Replace a staged desktop package after shutdown, keeping data and a backup.
+"""Replace a staged desktop package after shutdown, keeping user data and temporary rollback state.
 
 The helper is an OS process, not an interpreter inside the tree being replaced.
 This matters on Windows, where an open Python executable prevents replacement.
@@ -59,8 +59,8 @@ def preservation_paths(install: Path, staged: Path, code_relative: str) -> list[
     try:
         old_record = _record(old_code)
     except (OSError, ValueError, RuntimeError):
-        # Migration from packages predating the updater. The backup also keeps
-        # anything which cannot be confidently classified as user content.
+        # Migration from packages predating the updater. Preserve unrecognized
+        # top-level user content using the current package manifest.
         old_record = new_record
     selected = set()
     roots = [(old_code, "managed_paths")]
@@ -216,7 +216,13 @@ def _shell_script(plan: dict) -> str:
         "report restarting", "launch", "ticks=0",
         f"while [ \"$ticks\" -lt {plan['startup_timeout']} ]; do",
         "  if [ -f \"$ack\" ] && [ \"$(cat \"$ack\")\" = \"$token\" ]; then",
-        "    committed=1; report complete; exit 0",
+        "    committed=1",
+        "    if \"$python\" -B \"$(dirname \"$bootstrap\")/core/update_installer.py\" --cleanup-committed \"$transaction/plan.json\"; then",
+        "      report complete",
+        "    else",
+        "      report cleanup_needed",
+        "    fi",
+        "    exit 0",
         "  fi",
         "  kill -0 \"$child\" 2>/dev/null || { echo 'Updated application exited before becoming ready.'; exit 1; }",
         "  sleep 1; ticks=$((ticks + 1))",
@@ -298,7 +304,13 @@ try {
     for ($tick=0; $tick -lt $p.startup_timeout; $tick++) {
         if ((Test-Path -LiteralPath $p.ack) -and ((Get-Content -LiteralPath $p.ack -Raw).Trim() -ceq $p.token)) {
             $committed = $true
-            Report 'complete'
+            try {
+                & $p.python -B (Join-Path (Split-Path -Parent $p.bootstrap) 'core/update_installer.py') --cleanup-committed $PlanPath
+                if ($LASTEXITCODE -ne 0) { throw 'The committed update needs storage cleanup.' }
+                Report 'complete'
+            } catch {
+                Report 'cleanup_needed'
+            }
             exit 0
         }
         if ($child.HasExited) { throw 'Updated application exited before becoming ready.' }
@@ -308,6 +320,10 @@ try {
     throw 'Updated application did not become ready.'
 } catch {
     $_ | Out-String | Add-Content -LiteralPath (Join-Path $p.transaction 'error.log')
+    if ($committed) {
+        Report 'cleanup_needed'
+        exit 0
+    }
     try {
         Stop-Child
         if ($replaced -and (Test-Path -LiteralPath $p.install)) {
@@ -369,8 +385,9 @@ def schedule_install(install_root: Path, staged_root: Path, code_relative: str, 
         raise RuntimeError("Invalid application process identity.")
     plan = {
         "install": str(install), "staged": str(staged),
-        "backup": str(install.with_name(install.name + ".previous-" + token[:8])),
+        "backup": str(transaction / "previous-package"),
         "transaction": str(transaction), "python": str(runtime_python),
+        "code_relative": code_relative, "commit": _record(staged / code_relative)["commit"],
         "bootstrap": str(code / "bootstrap_runtime.py"),
         "preserve": preserve, "wait_pids": sorted({pid for pid in pids if pid}),
         "shutdown_timeout": 300, "startup_timeout": 1800,
@@ -422,7 +439,7 @@ def schedule_install(install_root: Path, staged_root: Path, code_relative: str, 
             status = json.loads((transaction / "result.json").read_text(encoding="utf-8-sig")).get("status")
         except (OSError, ValueError, AttributeError):
             status = None
-        if status in {"waiting", "installing", "restarting", "complete"} and process.poll() in {None, 0}:
+        if status in {"waiting", "installing", "restarting", "complete", "cleanup_needed"} and process.poll() in {None, 0}:
             return process
         if process.poll() is not None:
             break
@@ -439,7 +456,7 @@ def schedule_install(install_root: Path, staged_root: Path, code_relative: str, 
 
 
 def acknowledge_startup(app_root: Path | None = None) -> bool:
-    """Called once the new GUI is ready, allowing the helper to retain its backup."""
+    """Called once the new GUI is ready, allowing the helper to discard temporary rollback state."""
     code = Path(app_root or Path(__file__).resolve().parents[1]).resolve()
     mac_bundle = code.name == "app" and code.parent.name == "Resources" and code.parent.parent.name == "Contents"
     external = os.environ.get(PENDING_ENV, "") if mac_bundle else ""
@@ -479,3 +496,66 @@ def acknowledge_startup(app_root: Path | None = None) -> bool:
         return True
     except (OSError, ValueError, TypeError, RuntimeError):
         return False
+
+
+def cleanup_committed_update(manifest: Path) -> None:
+    """Discard only authenticated, transaction-owned package files after readiness.
+
+    A rollback is a same-drive rename, not a model copy. Never remove an old
+    tree while a preserved path might still reside there. shutil.rmtree does
+    not traverse directory symlinks or Windows junctions (Python >= 3.8).
+    """
+    if manifest.name != "plan.json" or manifest.is_symlink():
+        raise RuntimeError("Invalid cleanup manifest.")
+    transaction = manifest.parent
+    if transaction.is_symlink() or not transaction.name.startswith(".smartai-update-"):
+        raise RuntimeError("Invalid cleanup transaction.")
+    plan = json.loads(manifest.read_text(encoding="utf-8"))
+    install = Path(plan["install"])
+    backup = Path(plan["backup"])
+    if (install.resolve() != install or transaction.resolve() != transaction
+            or transaction.parent != install.parent
+            or Path(plan["transaction"]) != transaction
+            or backup != transaction / "previous-package"
+            or plan["code_relative"] not in _LAYOUTS):
+        raise RuntimeError("Cleanup paths do not match their update transaction.")
+    token = plan["token"]
+    ack = transaction / ("ready-" + token)
+    if (not re.fullmatch(r"[0-9a-f]{32}", token)
+            or Path(plan["ack"]) != ack or ack.is_symlink()
+            or ack.read_text(encoding="utf-8").strip() != token
+            or _record(install / plan["code_relative"])["commit"] != plan["commit"]):
+        raise RuntimeError("The replacement application has not acknowledged startup.")
+    for index, relative in enumerate(plan["preserve"]):
+        rel = PurePosixPath(relative)
+        if rel.is_absolute() or not rel.parts or ".." in rel.parts:
+            raise RuntimeError("Invalid preserved path.")
+        if os.path.lexists(backup / rel):
+            raise RuntimeError("A preserved path remains in the old package.")
+        if (transaction / "moves" / str(index)).is_file() and not os.path.lexists(install / rel):
+            raise RuntimeError("A moved user path is missing in the replacement.")
+    for target in (backup, transaction / "displaced"):
+        if not os.path.lexists(target):
+            continue
+        if target.is_symlink() or target.resolve() != target or not target.is_dir():
+            raise RuntimeError("Refusing to clean a linked or invalid transaction directory.")
+        for attempt in range(20):
+            try:
+                shutil.rmtree(target)
+                break
+            except FileNotFoundError:
+                if not os.path.lexists(target):
+                    break
+                if attempt == 19:
+                    raise
+            except OSError:
+                if attempt == 19:
+                    raise
+            time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) != 3 or sys.argv[1] != "--cleanup-committed":
+        raise SystemExit("This helper is only for completed Studio update transactions.")
+    cleanup_committed_update(Path(sys.argv[2]))

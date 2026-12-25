@@ -843,6 +843,11 @@ jobs:
           path: recurrent-media-gpu-downloads
           run-id: ${{ needs.preflight.outputs.verified_run_id || github.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify native update cleanup and preservation
+        shell: bash
+        run: |
+          python -m pip install pytest
+          python -m pytest -q tests/unit/test_update_installer.py
       - name: Verify the no-admin installer on macOS
         if: runner.os == 'macOS'
         shell: bash

@@ -116,9 +116,9 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse((self.root / "INJECTED").exists())
         plan = json.loads((process.smartai_update_directory / "plan.json").read_text())
         backup = Path(plan["backup"])
-        self.assertEqual((backup / "package.txt").read_text(), "a")
-        self.assertTrue((backup / "obsolete.py").is_file())
-        self.assertFalse((backup / "preloaded_models").exists())
+        self.assertFalse(backup.exists())
+        self.assertFalse((process.smartai_update_directory / "displaced").exists())
+        self.assertFalse(list(self.root.glob(self.install.name + ".previous-*")))
 
     @unittest.skipIf(os.name == "nt", "POSIX helper integration")
     def test_new_application_failure_rolls_back_data_and_relaunches_old(self):
@@ -206,6 +206,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((old_code / "package.txt").read_text(), "b")
         self.assertEqual((old_code / "data/memory.db").read_bytes(), b"personal memory")
         self.assertEqual((self.install / "user-notes.txt").read_text(), "keep notes")
+        self.assertFalse(process.smartai_update_backup.exists())
 
     @unittest.skipIf(os.name == "nt", "POSIX Mac-layout helper integration")
     def test_real_mac_handoff_keeps_packaged_files_unchanged(self):
@@ -229,6 +230,7 @@ class InstallerTests(unittest.TestCase):
         actual = {path.relative_to(self.install): path.read_bytes()
                   for path in self.install.rglob("*") if path.is_file()}
         self.assertEqual(actual, expected)
+        self.assertFalse(process.smartai_update_backup.exists())
         self.assertFalse((process.smartai_update_directory / installer.PENDING_RECORD).exists())
         self.assertEqual(len(list(process.smartai_update_directory.glob("ready-*"))), 1)
 
@@ -339,6 +341,66 @@ class InstallerTests(unittest.TestCase):
                 self.assertTrue(installer.acknowledge_startup(code))
                 self.assertEqual(right.read_text().strip(), token)
                 self.assertFalse(pending.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Native Windows PowerShell transaction")
+    def test_windows_helper_moves_models_and_discards_previous_package(self):
+        self.package(self.install)
+        self.package(self.stage, commit="b")
+        self.user_files(self.install)
+        (self.stage / "data").mkdir()
+        (self.stage / "data/fresh-scaffold").write_text("fresh")
+        weights = self.install / "preloaded_models/model/weights.bin"
+        inode = weights.stat().st_ino
+        transaction = self.root / ".smartai-update-windows-test"
+        transaction.mkdir()
+        token = "a" * 32
+        plan = {
+            "install": str(self.install), "staged": str(self.stage),
+            "backup": str(transaction / "previous-package"),
+            "transaction": str(transaction), "python": sys.executable,
+            "bootstrap": str(self.install / "bootstrap_runtime.py"),
+            "code_relative": ".", "commit": "b" * 40,
+            "preserve": installer.preservation_paths(self.install, self.stage, "."),
+            "wait_pids": [], "shutdown_timeout": 5, "startup_timeout": 30,
+            "ack": str(transaction / ("ready-" + token)), "token": token,
+        }
+        (self.stage / installer.PENDING_RECORD).write_text(json.dumps({
+            "ack_path": plan["ack"], "token": token, "commit": plan["commit"],
+        }))
+        manifest = transaction / "plan.json"
+        manifest.write_text(json.dumps(plan))
+        helper = transaction / "install.ps1"
+        helper.write_text(installer._POWERSHELL, encoding="utf-8-sig")
+        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive",
+                                 "-ExecutionPolicy", "Bypass", "-File", str(helper),
+                                 "-PlanPath", str(manifest)], capture_output=True, timeout=90)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        self.assertEqual(json.loads((transaction / "result.json").read_text(encoding="utf-8-sig"))["status"], "complete")
+        self.assertEqual(weights.stat().st_ino, inode)
+        self.assertEqual(weights.read_bytes(), b"model weights")
+        self.assertEqual((self.install / "data/memory.db").read_bytes(), b"personal memory")
+        self.assertFalse(Path(plan["backup"]).exists())
+        self.assertFalse((transaction / "displaced").exists())
+
+    def test_cleanup_refuses_to_remove_unmoved_user_data(self):
+        self.package(self.install, commit="b")
+        transaction = self.root / ".smartai-update-cleanup-test"
+        transaction.mkdir()
+        backup = transaction / "previous-package"
+        self.package(backup)
+        self.user_files(backup)
+        token = "f" * 32
+        ack = transaction / ("ready-" + token)
+        ack.write_text(token)
+        plan = {"install": str(self.install), "transaction": str(transaction),
+                "backup": str(backup), "code_relative": ".", "commit": "b" * 40,
+                "token": token, "ack": str(ack), "preserve": ["preloaded_models"]}
+        manifest = transaction / "plan.json"
+        manifest.write_text(json.dumps(plan))
+        with self.assertRaisesRegex(RuntimeError, "preserved path remains"):
+            installer.cleanup_committed_update(manifest)
+        self.assertTrue((backup / "preloaded_models/model/weights.bin").exists())
 
     def test_windows_helper_loads_data_as_json_and_uses_os_process(self):
         # This is structural coverage, not a claim of native Windows execution.
