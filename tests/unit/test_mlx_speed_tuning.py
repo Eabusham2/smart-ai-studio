@@ -138,10 +138,12 @@ def fake_vlm_runtime(folder, *, runtime="mlx_repo_vlm", default_chunk=256):
         env.backend._vlm_loader = types.SimpleNamespace(config={"model_type": "bonsai", "vision": True})
         env.backend._prepare_vlm_prompt = lambda prompt, images: "formatted::" + prompt
         env.state.corrupt_final = False
+        env.state.rng_inputs = []
 
         def stream(model, processor, **kwargs):
             env.state.calls.append(kwargs)
-            env.mx.random.state[:] = ["native VLM changed RNG"]
+            env.state.rng_inputs.append(list(env.mx.random.state))
+            env.mx.random.state = ["native VLM changed RNG"]
             env.backend.tokenizer.thinking_budget_criteria = "synthetic criterion"
             model.language_model._rope_deltas = "synthetic delta"
             model._position_ids = "synthetic positions"
@@ -337,6 +339,109 @@ class TestVLMNativeSpeedAdapter(unittest.TestCase):
                     self.assertNotIn("kv_bits", call)
                 # A final repeated flush token was not counted as a 25th token.
                 self.assertAlmostEqual(result["baseline"]["decode_tokens_per_second"], 50.0)
+
+    def test_bonsai25_publisher_sampling_matches_rendered_mode_and_restores_rng(self):
+        class Key:
+            def __init__(self, seed):
+                self.seed = seed
+            def tolist(self):
+                return [self.seed >> 32, self.seed & 0xffffffff]
+            def __eq__(self, other):
+                return isinstance(other, Key) and self.seed == other.seed
+
+        class ReadOnlyState:
+            def __init__(self, items):
+                self.items = tuple(items)
+            def __iter__(self):
+                return iter(self.items)
+
+        class CurrentMLXRandom:
+            def __init__(self):
+                self.values = [Key(173)]
+                self.seeds = []
+            @property
+            def state(self):
+                return ReadOnlyState(self.values)
+            @state.setter
+            def state(self, values):
+                self.values = list(values)
+            def key(self, seed):
+                return Key(seed)
+            def seed(self, seed):
+                self.seeds.append(seed)
+                self.values = [Key(seed)]
+
+        for thinking in (True, False):
+            with self.subTest(thinking=thinking), tempfile.TemporaryDirectory() as folder, fake_vlm_runtime(folder) as env:
+                env.backend.model_info = {"bonsai25_mtp": True}
+                env.backend._prepare_vlm_prompt = lambda prompt, images: "formatted::" + prompt + ("<think>\n" if thinking else "<think></think>\n")
+                random = CurrentMLXRandom()
+                env.mx.random = random
+                fingerprints = []
+                env.adapter.speed_fingerprint = lambda *args, **kwargs: fingerprints.append(kwargs["extra"]) or "sampled-fingerprint"
+                result = env.adapter.configure_mlx_speed(env.backend)
+                self.assertEqual(result["status"], "improved")
+                expected = {"temperature": 1.0 if thinking else .7, "top_p": .95 if thinking else .8,
+                            "top_k": 20, "min_p": 0.0, "repetition_penalty": 1.0,
+                            "presence_penalty": 0.0 if thinking else 1.5, "frequency_penalty": 0.0}
+                self.assertEqual(fingerprints[0]["publisher_sampling"], expected)
+                self.assertEqual(fingerprints[0]["sampling_seed"], 0)
+                self.assertEqual(fingerprints[0]["calibration_draft"], "none")
+                for call in env.state.calls:
+                    self.assertEqual({key: call[key] for key in expected}, expected)
+                    self.assertNotIn("draft_model", call)
+                    self.assertNotIn("draft_kind", call)
+                    self.assertNotIn("draft_block_size", call)
+                self.assertEqual(env.state.rng_inputs, [[Key(0)]] * len(env.state.calls))
+                self.assertEqual(random.seeds.count(0), len(env.state.calls))
+                self.assertEqual(list(random.state), [Key(173)])
+
+    def test_bonsai_sampled_digest_divergence_and_cancel_preserve_rng(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel), tempfile.TemporaryDirectory() as folder, fake_vlm_runtime(folder) as env:
+                env.backend.model_info = {"bonsai25_mtp": True}
+                env.mx.random.seed = lambda seed: setattr(env.mx.random, "state", [f"seed {seed}"])
+                env.state.changed_output = True
+                result = env.adapter.configure_mlx_speed(env.backend, cancelled=lambda: cancel and env.state.outputs > 0)
+                self.assertEqual(result["status"], "cancelled" if cancel else "baseline")
+                self.assertIsNone(env.backend._speed_prefill_step_size)
+                self.assertEqual(env.mx.random.state, ["original RNG"])
+
+    def test_real_mlx_rng_roundtrip_without_model(self):
+        try:
+            import mlx.core as mx
+            from core.mlx_speed_tuning import _capture_bonsai_rng
+        except ImportError:
+            self.skipTest("Native MLX unavailable")
+        original = _capture_bonsai_rng(mx)
+        try:
+            mx.random.seed(1975)
+            mx.eval(mx.random.uniform(shape=(3,)))
+            restore = _capture_bonsai_rng(mx)
+            expected = mx.random.uniform(shape=(8,))
+            mx.eval(expected)
+            mx.random.seed(0)
+            a = mx.random.uniform(shape=(8,))
+            mx.eval(a)
+            restore()
+            mx.random.seed(0)
+            b = mx.random.uniform(shape=(8,))
+            mx.eval(b)
+            restore()
+            actual = mx.random.uniform(shape=(8,))
+            mx.eval(actual)
+            self.assertEqual(a.tolist(), b.tolist())
+            self.assertEqual(expected.tolist(), actual.tolist())
+        finally:
+            original()
+
+    def test_bonsai_requires_seed_and_restore_support(self):
+        with tempfile.TemporaryDirectory() as folder, fake_vlm_runtime(folder) as env:
+            env.backend.model_info = {"bonsai25_mtp": True}
+            result = env.adapter.configure_mlx_speed(env.backend)
+            self.assertEqual(result["status"], "unsupported")
+            self.assertEqual(env.state.calls, [])
+            self.assertEqual(env.mx.random.state, ["original RNG"])
 
     def test_unverified_or_non_chunking_old_runtime_fails_closed(self):
         with tempfile.TemporaryDirectory() as folder, fake_vlm_runtime(folder, default_chunk=None) as env:

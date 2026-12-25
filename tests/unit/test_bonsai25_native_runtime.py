@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from core import bonsai_native_runtime as runtime
+from core.bonsai_speed_tuning import _devices as _actual_devices
 import accelerator_runtime
 
 
@@ -238,3 +239,124 @@ def test_actual_load_failure_fallback(machine, monkeypatch, tmp_path, scenario):
         if scenario == "both_fail":
             assert "SYCL startup failed" in backend.last_error and "Vulkan startup failed" in backend.last_error
     backend.unload_model()
+
+
+@pytest.fixture
+def raw_t2_backend(machine, monkeypatch, tmp_path):
+    from config.bonsai_models import GGUF_MTP_HASHES, CRACK_GGUF_FILE
+    from core.engines import bonsai25_engine as module
+    from core import bonsai_speed_tuning as tune
+    monkeypatch.setattr(runtime, "get_portable_data_dir", lambda: str(tmp_path))
+    server = tmp_path / "bonsai_native" / runtime.RELEASE / "bin-win-sycl-x64" / "llama-server.exe"
+    server.parent.mkdir(parents=True)
+    server.write_bytes(b"pinned runtime fixture")
+    model = tmp_path / CRACK_GGUF_FILE
+    model.write_bytes(b"model fixture")
+    target = GGUF_MTP_HASHES[CRACK_GGUF_FILE]
+    monkeypatch.setattr(module, "sha256_file", lambda *_: target)
+    monkeypatch.setattr(module.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout="--spec-type draft-mtp --spec-draft-n-max --jinja", stderr=""))
+    rows = ["SYCL0: Intel(R) Arc(TM) 140V GPU (16GB)"]
+    monkeypatch.setattr(tune, "_devices", lambda _: list(rows))
+    for key in ("GGML_SYCL_PTQ1_T2", "GGML_SYCL_DISABLE_XMX", "GGML_SYCL_FA_DEC_DPAS"):
+        monkeypatch.delenv(key, raising=False)
+    backend = module.Bonsai25ReasoningBackend(str(model), mode="none")
+    backend.server_path = str(server)
+    backend._managed_runtime_verified = True
+    return backend, module, tune, rows, server
+
+
+def test_raw_t2_scope_and_effective_fingerprint(raw_t2_backend, monkeypatch):
+    backend, module, tune, rows, _ = raw_t2_backend
+    backend.preflight()
+    assert backend._runtime_env()["GGML_SYCL_PTQ1_T2"] == "all"
+    assert "GGML_SYCL_PTQ1_T2" not in module.os.environ
+    actual = tune._fingerprint(backend)
+    assert actual
+    backend._raw_t2_disabled = True
+    backend._reset_native_profile(use_cache=False)
+    backend.preflight()
+    assert "GGML_SYCL_PTQ1_T2" not in backend._runtime_env()
+    fallback = tune._fingerprint(backend)
+    assert fallback and actual != fallback
+    # An explicit override is never modified, including MTP.
+    monkeypatch.setenv("GGML_SYCL_PTQ1_T2", "off")
+    backend.mode = "mtp"
+    backend._raw_t2_disabled = False
+    backend._reset_native_profile(use_cache=False)
+    backend.preflight()
+    assert backend._runtime_env()["GGML_SYCL_PTQ1_T2"] == "off"
+    assert not backend._raw_t2_auto
+    monkeypatch.delenv("GGML_SYCL_PTQ1_T2")
+    backend.preflight()
+    assert "GGML_SYCL_PTQ1_T2" not in backend._runtime_env()
+
+
+@pytest.mark.parametrize("scenario", ["mtp", "other_gpu", "mixed", "linux", "unverified", "explicit", "cpu", "pq2"])
+def test_raw_t2_not_applied_outside_measured_scope(raw_t2_backend, monkeypatch, scenario):
+    from config.bonsai_models import GGUF_MTP_HASHES
+    backend, module, tune, rows, server = raw_t2_backend
+    if scenario == "mtp":
+        backend.mode = "auto"
+    elif scenario == "other_gpu":
+        rows[:] = ["SYCL0: Intel(R) Arc(TM) A770 GPU"]
+    elif scenario == "mixed":
+        rows.append("SYCL1: Intel(R) Arc(TM) A770 GPU")
+    elif scenario == "linux":
+        monkeypatch.setattr(module.platform, "system", lambda: "Linux")
+    elif scenario == "unverified":
+        backend._managed_runtime_verified = False
+    elif scenario == "explicit":
+        monkeypatch.setenv("SMARTAI_BONSAI_SERVER", str(server))
+    elif scenario == "cpu":
+        backend.n_gpu_layers = 0
+    elif scenario == "pq2":
+        target = next(value for filename, value in GGUF_MTP_HASHES.items() if "-PQ2_0-" in filename)
+        monkeypatch.setattr(module, "sha256_file", lambda *_: target)
+    backend.preflight()
+    assert "GGML_SYCL_PTQ1_T2" not in backend._runtime_env()
+    assert not backend._raw_t2_auto
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_raw_t2_startup_fallback_retains_same_sycl_and_respects_cancel(raw_t2_backend, monkeypatch, cancel):
+    from core.engines.prism_speculative_engine import PrismSpeculativeReasoningBackend
+    backend, module, _, rows, server = raw_t2_backend
+    installs, launches = [], []
+    def ensure(cancelled, *, prefer_sycl=None):
+        installs.append(prefer_sycl)
+        assert not cancelled()
+        return str(server)
+    monkeypatch.setattr(module, "ensure_bonsai_server", ensure)
+    def start(self, cancelled_now, **kwargs):
+        launches.append((self.server_path, self._runtime_env().get("GGML_SYCL_PTQ1_T2")))
+        if len(launches) == 1:
+            if cancel:
+                self.cancel_generation()
+            raise RuntimeError("T2 start failure")
+        assert not cancelled_now()
+        self.is_loaded = True
+        return True
+    monkeypatch.setattr(PrismSpeculativeReasoningBackend, "_start_verified_server", start)
+    assert backend.load_model() is (not cancel)
+    assert installs == [None]
+    assert launches == [(str(server), "all")] + ([] if cancel else [(str(server), None)])
+    backend.unload_model()
+
+
+def test_bonsai_help_and_device_probe_hide_windows_console(raw_t2_backend, monkeypatch):
+    backend, module, tune, _, _ = raw_t2_backend
+    flag = 0x08000000
+    monkeypatch.setattr(module.subprocess, "CREATE_NO_WINDOW", flag, raising=False)
+    calls = []
+    def run(command, **kwargs):
+        calls.append((command[-1], kwargs["creationflags"]))
+        return SimpleNamespace(returncode=0,
+                               stdout="--spec-type draft-mtp --spec-draft-n-max --jinja" if command[-1] == "--help"
+                               else "SYCL0: Intel(R) Arc(TM) 140V GPU (16GB) (18376 MiB, 6334 MiB free)",
+                               stderr="")
+    monkeypatch.setattr(module.subprocess, "run", run)
+    monkeypatch.setattr(tune, "_devices", _actual_devices)
+    backend.preflight()
+    assert calls == [("--help", flag), ("--list-devices", flag)]
+    assert backend._raw_t2_auto

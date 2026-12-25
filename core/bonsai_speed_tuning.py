@@ -2,7 +2,8 @@
 
 These are synthetic measurements, not claimed real-chat performance. Retune
 uses one server at a time, never changes context, quantization, user sampling,
-model or projector, and requires identical greedy output in repeated controls.
+model or projector, and requires identical seeded publisher-sampled output
+in repeated controls.
 The native flags require server restart; normal loads only reuse measured
 profiles keyed to the verified artifacts, runtime, device and context.
 """
@@ -11,17 +12,20 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import platform
 from pathlib import Path
 import re
 import subprocess
 import time
 
+from core.bonsai_sampling import publisher_defaults
 from core.native_speed import tuning_memory_ok
 from core.speed_tuning import SpeedProfileStore, SpeedResult, SpeedSample, SpeedTuningStopped, speed_fingerprint
 
 from config.bonsai_models import BONSAI25_DEFAULT_DRAFT_TOKENS, BONSAI25_DEFAULT_DRAFT_PMIN_PERCENT
 
-_VERSION = 'bonsai-native-v3'
+_VERSION = 'bonsai-native-v4-publisher-sampled'
+_SEED = 0
 _TOKENS = 24
 _PROMPT = ('Explain the procedure for checking and totaling this synthetic inventory. '
            'Continue with at least twelve numbered steps.\n' + ''.join(
@@ -42,7 +46,9 @@ def _devices(backend):
     """Record stable actual native device names; not volatile free-memory counts."""
     try:
         result = subprocess.run([backend.server_path, '--list-devices'], capture_output=True,
-                                text=True, timeout=8, env=backend._runtime_env())
+                                text=True, timeout=8, env=backend._runtime_env(),
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                                if platform.system() == "Windows" else 0)
         if result.returncode:
             return None
         rows = []
@@ -67,6 +73,7 @@ def _fingerprint(backend):
         if devices is None:
             return None  # no trustworthy native hardware identity, no persisted cache
         backend._tune_devices = devices
+        effective_env = backend._runtime_env()
         backend._profile_fingerprint = speed_fingerprint(
             _VERSION, backend.model_path, context=backend.n_ctx,
             adapter_path=backend.adapter_path or None, projector_path=backend.mmproj_path,
@@ -74,10 +81,11 @@ def _fingerprint(backend):
             extra={'runtime_sha256': sha256_file(backend.server_path),
                    'model_sha256': backend._plan.target_sha256,
                    'mode': backend.mode, 'initial': baseline_profile(backend),
+                   'calibration_sampling': {**publisher_defaults(True), 'seed': _SEED},
                    'gpu_layers': backend.n_gpu_layers, 'threads': backend.n_threads,
                    'batch_threads': backend.n_threads_batch,
                    'memory_limit_gb': backend.memory_limit_gb,
-                   'native_environment': {key: os.environ.get(key) for key in
+                   'native_environment': {key: effective_env.get(key) for key in
                     ('SMARTAI_BONSAI_NATIVE_VARIANT', 'GGML_VK_VISIBLE_DEVICES',
                      'CUDA_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES',
                      'ONEAPI_DEVICE_SELECTOR', 'GGML_SYCL_DISABLE_XMX', 'GGML_SYCL_PTQ1_T2',
@@ -155,14 +163,18 @@ def _budget():
 
 
 def _measure(backend, stopped):
-    """A real streamed native request using a fixed greedy chat-template prompt."""
-    template = backend._request('/apply-template', {'messages': [{'role': 'user', 'content': _PROMPT}]}, timeout=15)
+    """Real native request at publisher thinking sampling, with a fixed seed."""
+    template = backend._request('/apply-template', {
+        'messages': [{'role': 'user', 'content': _PROMPT}],
+        'add_generation_prompt': True,
+        'chat_template_kwargs': {'enable_thinking': True},
+    }, timeout=15)
     prompt = template.get('prompt')
     if not isinstance(prompt, str) or not prompt:
         raise ValueError('Native chat template unavailable')
     output = []
-    stream = backend.stream_generate_tokens(prompt, max_tokens=_TOKENS, temperature=0.0, top_p=1.0,
-                                            top_k=1, seed=0, cancelled=stopped)
+    stream = backend.stream_generate_tokens(prompt, max_tokens=_TOKENS, seed=_SEED,
+                                            cancelled=stopped, **publisher_defaults(True))
     try:
         for part in stream:
             output.append(part)
@@ -358,7 +370,7 @@ def configure_native_speed(backend, *, enabled, force, progress=None, cancelled=
         first, _ = measure()
         second, _ = measure()
         if not same_output(first, second):
-            raise ValueError('Greedy controls produced different output; no execution profile selected')
+            raise ValueError('Seeded publisher-sampling controls produced different output; no execution profile selected')
         baseline = average(first.rates(), second.rates())
         noise = max(max(first.rates()[key], second.rates()[key]) / min(first.rates()[key], second.rates()[key]) - 1.0
                     for key in baseline) * 100
@@ -403,7 +415,7 @@ def configure_native_speed(backend, *, enabled, force, progress=None, cancelled=
             accepted = compatible and min(min_a, min_b) >= .98 and min(gain_a, gain_b) > threshold
             trial = {'settings': candidate, 'accepted': accepted, 'validated': True, 'gain_pct': min(gain_a, gain_b),
                      'threshold_pct': threshold, 'measurements': [details_a, details_b],
-                     'reason': 'Repeatably faster with identical greedy output' if accepted else
+                     'reason': 'Repeatably faster with identical seeded publisher-sampled output' if accepted else
                      'Output changed or improvement did not exceed noise/drift without regressions'}
             trials.append(trial)
             if accepted and (winning is None or trial['gain_pct'] > winning['gain_pct']):

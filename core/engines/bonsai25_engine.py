@@ -9,6 +9,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 import logging
+import os
+import platform
+import re
 import subprocess
 import threading
 import time
@@ -21,6 +24,9 @@ from core.engines.prism_speculative_engine import PrismSpeculativeReasoningBacke
 from core.speculative_runtime import SpeculativePlan, sha256_file
 
 PUBLISHER_CONTRACT = "prism-bonsai25-target-verification"
+_RAW_T2_ENV = "GGML_SYCL_PTQ1_T2"
+_PTQ1_HASHES = frozenset(value for filename, value in GGUF_MTP_HASHES.items()
+                         if "-PTQ1_0-mtp.gguf" in filename)
 
 
 class _BonsaiModelProxy(_NativeModelProxy):
@@ -72,6 +78,9 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         self._profile_fingerprint = None
         self._last_native_load_seconds = None
         self._startup_retryable = False
+        self._raw_t2_auto = False
+        self._raw_t2_disabled = False
+        self._managed_runtime_verified = False
         self._load_cancel_request = None
         self._cleanup_thread = None
         self._last_cache_prompt_requested = False
@@ -99,7 +108,9 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         # No weights are loaded by --help. An explicitly selected binary is
         # accepted only if it exposes the embedded-MTP and template interfaces.
         result = subprocess.run([self.server_path, "--help"], capture_output=True,
-                                text=True, timeout=30, env=self._runtime_env())
+                                text=True, timeout=30, env=self._runtime_env(),
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                                if platform.system() == "Windows" else 0)
         help_text = (result.stdout or "") + (result.stderr or "")
         self._native_help = help_text
         required = {"--spec-type", "draft-mtp", "--spec-draft-n-max", "--jinja"}
@@ -109,8 +120,39 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         self._plan = SpeculativePlan(self.mode, mode, target_hash, None,
                                      (self.max_draft_tokens or BONSAI25_DEFAULT_DRAFT_TOKENS) if mode == "mtp" else 0,
                                      runtime_contract=PUBLISHER_CONTRACT)
+        self._raw_t2_auto = self._can_enable_raw_t2()
         return {"status": "ready", "plan": self._plan.as_dict(), "model_loaded": False,
                 "message": "Pinned Bonsai 2.5 weights and MTP-capable runtime verified; hardware output and speed are unmeasured."}
+
+    def _can_enable_raw_t2(self):
+        """Only the measured Windows Arc 140V / PTQ1_0 raw execution path."""
+        if (self._raw_t2_disabled or not self._managed_server or not self._managed_runtime_verified
+                or self.mode != "none" or not self._plan or self._plan.active_mode != "none"
+                or self._plan.target_sha256 not in _PTQ1_HASHES or self.n_gpu_layers == 0
+                or platform.system() != "Windows"
+                or not is_managed_auto_sycl_server(self.server_path)
+                or any(key in os.environ for key in (_RAW_T2_ENV, "GGML_SYCL_DISABLE_XMX",
+                                                     "GGML_SYCL_FA_DEC_DPAS"))):
+            return False
+        # No guessed PCI/adapter labels: query the pinned native runtime's
+        # selected devices. Mixed or ambiguous accelerators are excluded.
+        from core.bonsai_speed_tuning import _devices
+        rows = _devices(self)
+        if not rows:
+            return False
+        accelerator_rows = [row for row in rows if not row.upper().startswith(("CPU", "BLAS"))]
+        return (len(accelerator_rows) == 1 and bool(re.match(
+            r"^SYCL[0-9]+:\s*Intel\(R\) Arc\(TM\) 140V GPU(?:\s|$)",
+            accelerator_rows[0], re.I)))
+
+    def _runtime_env(self):
+        env = super()._runtime_env()
+        # Never change the process-global environment; explicitly set values
+        # win even for MTP or other models. The automatic policy alone is raw.
+        if (self._raw_t2_auto and not self._raw_t2_disabled and self.mode == "none"
+                and self._plan and self._plan.active_mode == "none"):
+            env.setdefault(_RAW_T2_ENV, "all")
+        return env
 
     def _reset_native_profile(self, *, use_cache):
         from core.bonsai_speed_tuning import baseline_profile
@@ -123,6 +165,7 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         self._plan = None
         self._last_cache_prompt_requested = False
         self._startup_retryable = False
+        self._raw_t2_auto = False
         self._tune_devices = None
         self._last_native_load_seconds = None
 
@@ -140,14 +183,25 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
             return self._cancelled.is_set() or was_cancelled()
 
         try:
+            self._raw_t2_disabled = False
+            self._managed_runtime_verified = False
             if self._managed_server:
                 try:
                     self.server_path = ensure_bonsai_server(install_cancelled)
+                    self._managed_runtime_verified = True
                 except Exception as exc:
                     self.last_error = str(exc)
                     return False
             self._reset_native_profile(use_cache=True)
             loaded = super()._load_selected_model(was_cancelled)
+            if not loaded and self._startup_retryable and self._raw_t2_auto and not was_cancelled():
+                # Retry the same SYCL runtime once without our automatic
+                # kernel override. Never remove an explicit user override.
+                logging.getLogger(__name__).warning("Bonsai raw SYCL T2 startup failed; retrying native defaults: %s", self.last_error)
+                self._raw_t2_disabled = True
+                self._reset_native_profile(use_cache=True)
+                self._cancelled.clear()
+                loaded = super()._load_selected_model(was_cancelled)
             if not loaded and self._startup_retryable and self._cached_profile and not was_cancelled():
                 # A cached profile may become infeasible under live memory
                 # pressure. Retry the baseline once, never swap artifacts.

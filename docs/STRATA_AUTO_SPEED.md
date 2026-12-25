@@ -337,8 +337,14 @@ kernels, or reproduce its published throughput on arbitrary models.
 ## How a native setting wins
 
 Each comparison uses the same synthetic inventory/programming prompt, a fixed
-small output allowance, and greedy sampling solely for the measurement. The
-prompt and generated tokens never enter chat history, the memory database,
+small output allowance, and greedy sampling solely for the measurement,
+except Bonsai 2.5 native Retune, which uses fixed-seed publisher thinking
+sampling (temperature 1.0, top-p .95, top-k 20, min-p 0, repetition penalty 1.0,
+presence and frequency penalties 0). Its candidate must match the repeated
+sampled controls exactly; speculative RNG divergence is grounds for rejection,
+not a reason to loosen validation. Bonsai 2.5 MLX VLM calibration likewise uses
+fixed-seed publisher sampling for the actual rendered thinking or instruct mode,
+restores the MLX PRNG state, and measures native prefill without MTP. The prompt and generated tokens never enter chat history, the memory database,
 evaluation datasets, or learning.
 
 1. Warm the runtime once, then measure two baseline runs to estimate A/A noise.

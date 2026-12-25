@@ -72,8 +72,16 @@ does not train the GGUF weights.
 
 Bonsai 2.5 accepts **auto**, **mtp** and **none**. The common starting MTP
 depth is four drafts, with zero draft probability cutoff on GGUF; Retune compares
-other lengths and cutoffs without changing target weights or KV precision. The
-desktop uses publisher sampling for ordinary turns: thinking temperature 1.0,
+other lengths and cutoffs without changing target weights or KV precision.
+Native Retune measures cold synthetic thinking requests using the publisher's
+sampling values below with a fixed seed, not greedy decoding. Any candidate
+whose sampled text digest or token counts differ from the repeated baseline
+controls is conservatively rejected, even if faster; a seed does not guarantee
+identical output across different speculative settings. Older greedy-based
+Retune cache records are not reused. On MLX, Bonsai 2.5 prefill Retune likewise
+uses fixed-seed publisher sampling for the actual rendered mode, preserves MLX
+random state and requires matching token IDs; it does not measure MTP draft
+acceleration or change speculative settings. The desktop uses publisher sampling for ordinary turns: thinking temperature 1.0,
 top-p .95; instruct temperature .7, top-p .8 and presence penalty 1.5; both use
 top-k 20, min-p 0 and repetition penalty 1.0. Pro search and explicitly supplied
 API sampling remain independent. The older Bonsai 2 DFlash2 head

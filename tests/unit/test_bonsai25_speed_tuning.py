@@ -84,7 +84,7 @@ def test_retune_measures_and_caches_only_repeatably_improved_matching_output(mon
     assert command[command.index('--cache-ram') + 1] == '0'
 
 
-def test_greedy_output_difference_rejects_faster_result(monkeypatch, tmp_path):
+def test_seeded_sample_output_difference_rejects_faster_result(monkeypatch, tmp_path):
     backend, launched, _ = fixture_backend(monkeypatch, tmp_path)
     baseline = tune.baseline_profile(backend)
     candidate = {**baseline, 'bonsai_draft': 5}
@@ -364,3 +364,37 @@ def test_bonsai25_shared_default_and_tunable_probability(monkeypatch, tmp_path):
     command = backend._build_command(9000)
     assert command[command.index('--spec-draft-n-max') + 1] == '4'
     assert command[command.index('--spec-draft-p-min') + 1] == '0.25'
+
+
+def test_measure_uses_publisher_thinking_sampling_on_actual_native_payload(monkeypatch, tmp_path):
+    import hashlib
+    backend, _, _ = fixture_backend(monkeypatch, tmp_path)
+    backend._calibrating = True
+    backend._prefix_reusable = True
+    templates, payloads = [], []
+    def request(path, payload, *, timeout):
+        templates.append((path, payload, timeout))
+        return {'prompt': 'publisher template <think>\n'}
+    monkeypatch.setattr(backend, '_request', request)
+    def stream(owner, prompt, max_tokens, temperature, top_p, **kwargs):
+        kwargs.pop('cancelled')
+        kwargs.pop('image_bytes')
+        kwargs.pop('stop_at_tool_boundary')
+        payloads.append(owner._completion_payload(prompt, max_tokens, temperature, top_p, **kwargs))
+        owner.last_generation = {'status': 'completed', 'stop_type': 'eos',
+                                 'usage': {'prompt_tokens': 849, 'completion_tokens': 24},
+                                 'timings': {'cache_n': 0}}
+        owner.last_generation_metrics = {'ttft_s': 5.0, 'decode_tps': 14.0}
+        yield 'sampled output'
+    monkeypatch.setattr(PrismSpeculativeReasoningBackend, 'stream_generate_tokens', stream)
+    sample, _ = tune._measure(backend, lambda: False)
+    assert templates[0][0] == '/apply-template'
+    assert templates[0][1]['add_generation_prompt'] is True
+    assert templates[0][1]['chat_template_kwargs'] == {'enable_thinking': True}
+    expected = {'temperature': 1.0, 'top_p': .95, 'top_k': 20,
+                'min_p': 0.0, 'repeat_penalty': 1.0, 'presence_penalty': 0.0,
+                'frequency_penalty': 0.0, 'seed': 0, 'cache_prompt': False}
+    assert {key: payloads[0][key] for key in expected} == expected
+    assert sample.output_digest == hashlib.sha256(b'sampled output').hexdigest()
+    assert sample.prompt_tokens == 849 and sample.generated_tokens == 24
+    assert 'publisher-sampled' in tune._VERSION

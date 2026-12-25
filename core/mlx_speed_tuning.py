@@ -47,6 +47,45 @@ def _source_identity(value):
     return identity
 
 
+def _capture_bonsai_rng(mx):
+    """Snapshot the native PRNG without shadowing its dynamic state property.
+
+    MLX 0.32 exposes a read-only _RandomState, not the historical list.
+    Assigning a Python list to random.state merely shadows the view; the C++
+    global generator keeps advancing. A single uint32 PRNG key can instead
+    round-trip exactly through the public uint64 seed/key interface.
+    """
+    random = mx.random
+    state = random.state
+    if not callable(getattr(random, "seed", None)):
+        raise ValueError("missing random seed")
+    saved = list(state)
+    if not saved:
+        raise ValueError("empty random state")
+    mx.eval(*saved)
+    if isinstance(state, list):
+        def restore():
+            random.state[:] = saved
+    else:
+        if len(saved) != 1:
+            raise ValueError("unsupported MLX RNG key count")
+        words = saved[0].tolist()
+        if not isinstance(words, list) or len(words) != 2 or any(
+                type(word) is not int or not 0 <= word <= 0xffffffff for word in words):
+            raise ValueError("unsupported MLX RNG key format")
+        original_seed = (words[0] << 32) | words[1]
+        if random.key(original_seed).tolist() != words:
+            raise ValueError("MLX key reconstruction is not exact")
+
+        def restore():
+            random.seed(original_seed)
+            if [key.tolist() for key in random.state] != [words]:
+                raise RuntimeError("MLX RNG restore could not be verified")
+    # Establish restoration before changing the seed used for sampling.
+    restore()
+    return restore
+
+
 def _configure_vlm_speed(backend, *, force, progress, cancelled):
     """Tune the existing native mlx-vlm text stream, including Bonsai and JANG.
 
@@ -107,6 +146,18 @@ def _configure_vlm_speed(backend, *, force, progress, cancelled):
         raw_prompt = raw_prompt[:max(1, len(raw_prompt) // 2)]
     else:
         return _outcome("unsupported", "The native processor cannot fit a bounded synthetic speed prompt.", baseline)
+    # Other VLM families retain their historical deterministic calibration.
+    # The pinned Bonsai 2.5 publisher path instead compares realistic sampled
+    # prefill requests at the mode chosen by its actual rendered chat prefix.
+    model_info = getattr(backend, "model_info", None)
+    bonsai = isinstance(model_info, dict) and model_info.get("bonsai25_mtp") is True
+    bonsai_sampling = None
+    seed = 0
+    if bonsai:
+        from core.bonsai_sampling import publisher_defaults
+        from core.gui_thinking import _OPEN
+        bonsai_sampling = publisher_defaults(str(prompt).rstrip().casefold().endswith(tuple(_OPEN)))
+        bonsai_sampling["repetition_penalty"] = bonsai_sampling.pop("repeat_penalty")
     safe_chunk = min(default_chunk, _adaptive_prefill_step_size())
     candidates = [{"prefill_step_size": value} for value in sorted({safe_chunk, max(128, safe_chunk // 2)}, reverse=True)
                   if value != baseline_chunk and (value < estimated_tokens or baseline_chunk < estimated_tokens)]
@@ -144,7 +195,9 @@ def _configure_vlm_speed(backend, *, force, progress, cancelled):
                "model_info": getattr(backend, "model_info", {}), "versions": versions,
                "stream_source": _source_identity(stream), "step_source": _source_identity(step),
                "loader_source": _source_identity(getattr(loader, "runtime_module", type(loader))),
-               "loader_config_sha256": config_hash},
+               "loader_config_sha256": config_hash,
+               **({"publisher_sampling": bonsai_sampling, "sampling_seed": seed,
+                   "calibration_draft": "none"} if bonsai else {})},
     )
     store = SpeedProfileStore()
     saved = None if force else store.get(fingerprint)
@@ -165,9 +218,20 @@ def _configure_vlm_speed(backend, *, force, progress, cancelled):
 
     budget = tune_budget_seconds()
     deadline = time.monotonic() + budget
-    rng = getattr(getattr(mx, "random", None), "state", None)
+    random = getattr(mx, "random", None)
+    rng = getattr(random, "state", None)
     saved_rng = list(rng) if isinstance(rng, list) else None
-    if saved_rng:
+
+    def restore_rng():
+        if saved_rng is not None:
+            random.state[:] = saved_rng
+
+    if bonsai:
+        try:
+            restore_rng = _capture_bonsai_rng(mx)
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            return _outcome("unsupported", "Bonsai sampling calibration needs a restorable MLX random state.", baseline)
+    elif saved_rng:
         mx.eval(*saved_rng)
     missing = object()
     request_state = []
@@ -197,11 +261,12 @@ def _configure_vlm_speed(backend, *, force, progress, cancelled):
         check()
         if settings["prefill_step_size"] > _adaptive_prefill_step_size():
             raise SpeedTuningStopped("memory_pressure", "Available memory changed; retaining previous settings.")
-        if saved_rng is not None:
-            rng[:] = saved_rng
+        restore_rng()
+        if bonsai:
+            random.seed(seed)
         restore_request_state()
         kwargs = {"prompt": prompt, "image": [], "max_tokens": BENCHMARK_TOKENS,
-                  "temperature": 0.0, "top_p": 1.0}
+                  **(bonsai_sampling if bonsai else {"temperature": 0.0, "top_p": 1.0})}
         if settings["prefill_step_size"] != default_chunk:
             kwargs["prefill_step_size"] = settings["prefill_step_size"]
         iterator = None
@@ -266,9 +331,10 @@ def _configure_vlm_speed(backend, *, force, progress, cancelled):
         if not completed:
             backend._speed_prefill_step_size = previous
             backend._speed_profile_context = previous_context
-        restore_request_state()
-        if saved_rng is not None:
-            rng[:] = saved_rng
+        try:
+            restore_request_state()
+        finally:
+            restore_rng()
 
 
 def configure_mlx_speed(backend, enabled=True, force=False, progress=None, cancelled=None):
