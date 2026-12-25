@@ -1,6 +1,7 @@
 """Model-free update handoff tests, including real OS-helper transactions."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,13 @@ import time
 import unittest
 from unittest import mock
 
-from core import update_installer as installer
+# The detached updater is a standalone, standard-library-only helper.
+# Import its actual file without booting core/__init__.py, which configures
+# inference engines and requires numerical/model dependencies not needed here.
+_spec = importlib.util.spec_from_file_location(
+    "update_installer", Path(__file__).resolve().parents[2] / "core" / "update_installer.py")
+installer = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(installer)
 
 
 class InstallerTests(unittest.TestCase):
