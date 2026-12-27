@@ -98,7 +98,7 @@ def test_invalid_or_removed_selection_falls_back_without_discarding_other_prefer
                                                    'subagent_pro': 'yes', 'subagent_passes': 1000,
                                                    'future': 42}, 'unrelated': {'key': 'value'}}))
     prefs = load_session_preferences(path, {'model_1': {}, 'model_2': {}}, default_passes=3)
-    assert prefs == {'npu_acceleration': False, 'active_model': 'model_1', 'pro_branches': False, 'best_work_passes': 3,
+    assert prefs == {'media_defaults': {}, 'npu_acceleration': False, 'active_model': 'model_1', 'pro_branches': False, 'best_work_passes': 3,
                      'agent_limit': 4, 'subagent_pro': None, 'subagent_passes': None}
     save_session_preferences(path, active_model='model_2', agent_limit=2, subagent_pro=True, subagent_passes=3)
     prefs = load_session_preferences(path, {'model_1': {}, 'model_2': {}})
@@ -113,3 +113,42 @@ def test_invalid_or_removed_selection_falls_back_without_discarding_other_prefer
     with pytest.raises(ValueError):
         save_session_preferences(path, active_model='model_2')
     assert path.read_text() == 'invalid-json'
+
+
+def test_media_defaults_merge_and_persist(tmp_path):
+    from core.gui_session_preferences import load_session_preferences, save_session_preferences
+    path=tmp_path / "prefs.json"
+    save_session_preferences(path, media_defaults={"image":"custom_image","video":"video_model","audio":"audio_model"}, pro_branches=False)
+    save_session_preferences(path, agent_limit=3)
+    prefs=load_session_preferences(path,{})
+    assert prefs["media_defaults"]=={"image":"custom_image","video":"video_model","audio":"audio_model"}
+    assert prefs["agent_limit"]==3 and prefs["pro_branches"] is False
+
+
+def test_media_defaults_dialog_contains_only_installed_and_saves_independently(tmp_path):
+    from types import SimpleNamespace
+    from core.gui_session_preferences import load_session_preferences
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip('A desktop display is required')
+    root.withdraw()
+    path = tmp_path / 'prefs.json'
+    models = [('img1', {'model_type':'image','name':'Installed image'}),
+              ('img2', {'model_type':'image','name':'Second installed image'}),
+              ('vid', {'model_type':'video','name':'Installed video'})]
+    app = SimpleNamespace(root=root, multimodal=SimpleNamespace(installed_models=lambda:models),
+                          _session_preferences={'media_defaults':{},'active_model':'text'}, _session_preferences_path=path)
+    try:
+        app_gui.SmartAIChatbotApp._open_media_defaults_dialog(app)
+        modal = next(w for w in root.winfo_children() if isinstance(w,tk.Toplevel))
+        rows = [w for w in _widgets(modal) if isinstance(w,ttk.Combobox)]
+        assert len(rows)==2  # no installed audio models: no selectable audio preset
+        assert 'img2' in str(rows[0].cget('values'))
+        rows[0].current(2)
+        rows[1].current(1)
+        next(w for w in _widgets(modal) if isinstance(w,ttk.Button) and w.cget('text')=='Save defaults').invoke()
+        assert app._session_preferences['active_model']=='text'
+        assert load_session_preferences(path,{})['media_defaults']=={'image':'img2','video':'vid'}
+    finally:
+        root.destroy()

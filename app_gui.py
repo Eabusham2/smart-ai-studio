@@ -1821,7 +1821,41 @@ class SmartAIChatbotApp:
             label="⬇️ Fetch Hugging Face Custom...",
             command=self._on_fetch_custom_hf_model_dialog
         )
+        menu.add_separator()
+        menu.add_command(label="Media tool defaults...", command=self._open_media_defaults_dialog)
         self.btn_model_menu["menu"] = menu
+
+    def _open_media_defaults_dialog(self):
+        """Choose installed generator IDs independently of the active chat model."""
+        options = self.multimodal.installed_models()
+        saved = self._session_preferences.get("media_defaults", {})
+        modal = tk.Toplevel(self.root)
+        modal.title("Default media models")
+        modal.transient(self.root)
+        frame = ttk.Frame(modal, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="When AI media calls omit model_id, use your selected installed generator.", wraplength=520).pack(anchor="w", pady=(0, 10))
+        fields = {}
+        auto = "Automatic — first installed compatible model"
+        for kind in ("image", "video", "audio"):
+            ttk.Label(frame, text=kind.title()).pack(anchor="w")
+            choices = {auto: None}
+            choices.update({f"{info.get('short_name') or info.get('name') or mid} ({mid})": mid
+                            for mid, info in options if info.get("model_type") == kind})
+            if len(choices) == 1:
+                ttk.Label(frame, text="No installed compatible models").pack(anchor="w", pady=(0, 8))
+                fields[kind] = (None, choices)
+                continue
+            value = next((label for label, mid in choices.items() if mid == saved.get(kind)), auto)
+            var = tk.StringVar(modal, value=value)
+            ttk.Combobox(frame, textvariable=var, values=list(choices), state="readonly", width=65).pack(fill="x", pady=(0, 8))
+            fields[kind] = (var, choices)
+        def save():
+            selected = {kind: choices[var.get()] for kind, (var, choices) in fields.items()
+                        if var is not None and choices.get(var.get()) is not None}
+            remember_session_preferences(self, media_defaults=selected)
+            modal.destroy()
+        ttk.Button(frame, text="Save defaults", command=save).pack(anchor="e", pady=(6, 0))
 
     def _remove_hf_fetched_model(self, model_id: str):
         """Delete one model added via the Hugging Face Fetch flow, including its local cache."""
