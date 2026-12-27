@@ -10,11 +10,14 @@ import yaml
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/ci-build-release.yml"
 
 
-def job_allowed(job, event, ref, publish=False, *, verify_packages=False, reuse=False, failure=None):
+def job_allowed(job, event, ref, publish=False, *, verify_packages=False, reuse=False, recurrent_reuse=False, failure=None):
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
     required = jobs[job]["needs"]
     results = {name: SimpleNamespace(result="failure" if name == failure else "success") for name in required}
-    results["preflight"].outputs = SimpleNamespace(reuse_green="true" if reuse else "false")
+    results["preflight"].outputs = SimpleNamespace(
+        reuse_green="true" if reuse else "false",
+        recurrent_reuse_run_id="12345" if recurrent_reuse else "",
+    )
     expression = jobs[job]["if"].replace("&&", " and ").replace("||", " or ")
     expression = re.sub(r"needs\.([\w-]+)", lambda m: f'needs["{m[1]}"]', expression)
     return eval("(" + expression + ")", {"__builtins__": {}}, {
@@ -71,3 +74,12 @@ def test_native_learning_lanes_fail_on_errors_and_require_both_devices():
     assert "python tools/run_ci_tests.py native" in commands
     from tools.run_ci_tests import selected_tests
     assert "tests/unit/test_mlx_packed_terminal.py" in selected_tests("native")
+
+
+@pytest.mark.parametrize("worker", ["recurrent-build", "recurrent-media-build"])
+def test_recurrent_reuse_allows_packaging_but_never_bypasses_release_tests(worker):
+    ref = "refs/heads/main"
+    assert not job_allowed("package", "push", ref, failure=worker)
+    assert job_allowed("package", "push", ref, recurrent_reuse=True, failure=worker)
+    assert not release_allowed("push", ref, recurrent_reuse=True, failure="test")
+    assert not release_allowed("push", ref, recurrent_reuse=True, failure="package")
