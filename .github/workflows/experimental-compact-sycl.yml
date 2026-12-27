@@ -1,0 +1,74 @@
+name: Experimental compact SYCL (no release)
+on:
+  push:
+    branches: ['experiment/compact-sycl-20261227']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 100
+    env:
+      ONEAPI_ROOT: C:/Program Files (x86)/Intel/oneAPI
+      WINDOWS_BASEKIT_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/b60765d1-2b85-4e85-86b6-cb0e9563a699/intel-deep-learning-essentials-2025.3.3.18_offline.exe
+      WINDOWS_DPCPP_MKL: intel.oneapi.win.cpp-dpcpp-common:intel.oneapi.win.mkl.devel:intel.oneapi.win.dnnl:intel.oneapi.win.tbb.devel
+      LEVEL_ZERO_SDK_URL: https://github.com/oneapi-src/level-zero/releases/download/v1.28.2/level-zero-win-sdk-1.28.2.zip
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Fetch pinned upstream and apply reviewed compact kernel patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch prism-b12220-41c86f7 https://github.com/PrismML-Eng/llama.cpp.git prism
+          test "$(git -C prism rev-parse HEAD)" = 41c86f7d6d0ab27c5d0529958d7ee7aa3091309f
+          echo "0fc768e2af1e41d22669dc2f942e2b02a0dcd96ad87f0de90114fee67dbc595d  tools/experiments/compact-sycl/compact.patch" | sha256sum -c
+          git -C prism apply --check ../tools/experiments/compact-sycl/compact.patch
+          git -C prism apply ../tools/experiments/compact-sycl/compact.patch
+          git -C prism diff --check
+          git -C prism diff --stat
+      - name: Provision pinned Intel oneAPI compiler (ephemeral runner)
+        working-directory: prism
+        shell: bash
+        run: scripts/install-oneapi.bat "$WINDOWS_BASEKIT_URL" "$WINDOWS_DPCPP_MKL"
+      - name: Install pinned Level Zero SDK
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri $env:LEVEL_ZERO_SDK_URL -OutFile level-zero-win-sdk.zip
+          Expand-Archive -Path level-zero-win-sdk.zip -DestinationPath C:/level-zero-sdk -Force
+          "LEVEL_ZERO_V1_SDK_PATH=C:/level-zero-sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Build isolated SYCL DLL
+        working-directory: prism
+        shell: cmd
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
+          if errorlevel 1 exit /b 1
+          cmake -G "Ninja" -B build -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=icx -DCMAKE_BUILD_TYPE=Release -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON -DGGML_CPU=OFF -DGGML_SYCL=ON -DLLAMA_BUILD_BORINGSSL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+          if errorlevel 1 exit /b 1
+          cmake --build build --target ggml-sycl -j 2
+          if errorlevel 1 exit /b 1
+      - name: Build backend correctness test
+        working-directory: prism
+        shell: cmd
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
+          if errorlevel 1 exit /b 1
+          cmake --build build --target test-backend-ops -j 2
+          if errorlevel 1 exit /b 1
+      - name: Create pinned artifact receipt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path candidate | Out-Null
+          Copy-Item prism/build/bin/ggml-sycl.dll candidate/
+          Copy-Item prism/build/bin/test-backend-ops.exe candidate/
+          Copy-Item prism/LICENSE candidate/
+          $files = Get-ChildItem candidate -File | ForEach-Object { @{name=$_.Name;size=$_.Length;sha256=(Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()} }
+          @{base='41c86f7d6d0ab27c5d0529958d7ee7aa3091309f';pr='https://github.com/PrismML-Eng/llama.cpp/pull/327';pr_head='a40a5028e29e8c1e1233edbade8e38b333b32fe9';patch='0fc768e2af1e41d22669dc2f942e2b02a0dcd96ad87f0de90114fee67dbc595d';files=$files} | ConvertTo-Json -Depth 5 | Set-Content candidate/receipt.json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: compact-sycl-pinned-candidate
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 3
