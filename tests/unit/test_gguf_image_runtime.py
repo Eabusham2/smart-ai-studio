@@ -314,3 +314,39 @@ def test_auto_backend_rejects_old_or_incomplete_sdk(tmp_path, monkeypatch):
     assert builder._vulkan_sdk_available()
     (tmp_path / "Lib/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake").unlink()
     assert not builder._vulkan_sdk_available()
+
+
+def test_cuda_cutlass_gitlink_is_pinned_and_only_materialized_for_cuda(tmp_path, monkeypatch):
+    requests = []
+    destinations = []
+    monkeypatch.setattr(builder, "_download_source", lambda url, path, sha: requests.append((url, sha)))
+    monkeypatch.setattr(builder, "_extract_source", lambda archive, path: destinations.append(path))
+    source = tmp_path / "source"
+    builder._materialize_media_sources(tmp_path, source, "vulkan")
+    assert destinations == [source, source / "ggml"]
+    candidates = runtime.media_source_archives("cuda")
+    assert candidates[:-1] == runtime.SOURCE_ARCHIVES
+    assert candidates[-1] == runtime.CUTLASS_SOURCE_ARCHIVE
+    assert runtime.CUTLASS_COMMIT in candidates[-1][1]
+    requests.clear()
+    destinations.clear()
+    builder._materialize_media_sources(tmp_path, source, "cuda")
+    assert destinations == [source, source / "ggml", source / "thirdparty" / "cutlass"]
+    assert requests[-1] == candidates[-1][1:]
+
+
+def test_cuda_receipt_requires_pinned_cutlass_source(tmp_path):
+    executable = "sd-cli.exe" if os.name == "nt" else "sd-cli"
+    (tmp_path / executable).write_bytes(b"small native bundle fixture")
+    receipt = {"schema": 1, "source_commit": runtime.SD_CPP_COMMIT, "ggml_commit": runtime.GGML_COMMIT,
+               "source_archives": [list(item) for item in runtime.SOURCE_ARCHIVES],
+               "platform": runtime.platform.system(), "machine": runtime._machine(),
+               "backend": "cuda", "native_probe": "compiled",
+               "files": {executable: runtime._sha256(tmp_path / executable)}}
+    path = tmp_path / runtime.RECEIPT_NAME
+    path.write_text(json.dumps(receipt))
+    with pytest.raises(RuntimeError, match="does not match"):
+        runtime.validate_runtime_bundle(tmp_path)
+    receipt["source_archives"] = [list(item) for item in runtime.media_source_archives("cuda")]
+    path.write_text(json.dumps(receipt))
+    assert runtime.validate_runtime_bundle(tmp_path)[0] == tmp_path / executable

@@ -60,16 +60,14 @@ def build_runtime(destination, *, backend="auto", work_dir=None, jobs=2, cmake=N
           tempfile.TemporaryDirectory(prefix=".sdg-", dir=destination.parent) as staging):
         work = Path(work_dir or tmp).resolve()
         work.mkdir(parents=True, exist_ok=True)
-        source, build = work / "source", work / "build"
+        source = work / ("source-cuda" if selected == "cuda" else "source")
+        build = work / ("build-cuda" if selected == "cuda" else "build")
         key = build_key()
         marker = source / ".studio-depth-patch"
         if source.exists() and (not marker.is_file() or marker.read_text(encoding="utf-8") != key):
             raise ValueError("Choose a clean build directory for the pinned Pro media graph")
         if not source.exists():
-            for name, url, digest in ordinary.SOURCE_ARCHIVES:
-                archive = work / (name + "-" + digest[:16] + ".zip")
-                ordinary._download_source(url, archive, digest)
-                ordinary._extract_source(archive, source if name == "stable-diffusion" else source / "ggml")
+            ordinary._materialize_media_sources(work, source, selected)
             apply_patch(source)
             marker.write_text(key, encoding="utf-8")
         config = ordinary._configure_command(cmake, source, build, selected)

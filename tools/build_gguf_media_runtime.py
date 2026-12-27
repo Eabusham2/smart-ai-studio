@@ -27,6 +27,7 @@ GGML_COMMIT = _runtime.GGML_COMMIT
 RECEIPT_NAME = _runtime.RECEIPT_NAME
 SD_CPP_COMMIT = _runtime.SD_CPP_COMMIT
 SOURCE_ARCHIVES = _runtime.SOURCE_ARCHIVES
+media_source_archives = _runtime.media_source_archives
 _machine = _runtime._machine
 _sha256 = _runtime._sha256
 probe_sd_cpp_runtime = _runtime.probe_sd_cpp_runtime
@@ -79,6 +80,16 @@ def _extract_source(archive, destination):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with source.open(entry) as src, target.open("wb") as dst:
                     shutil.copyfileobj(src, dst)
+
+
+def _materialize_media_sources(work, source, backend):
+    """Fetch only required pinned archives and route submodule sources."""
+    for name, url, digest in media_source_archives(backend):
+        archive = work / (name + "-" + digest[:16] + ".zip")
+        _download_source(url, archive, digest)
+        destination = {"stable-diffusion": source, "ggml": source / "ggml",
+                       "cutlass": source / "thirdparty" / "cutlass"}[name]
+        _extract_source(archive, destination)
 
 
 def _vulkan_sdk_available():
@@ -182,6 +193,8 @@ def _bundle_build_outputs(source, build, destination, backend):
             "oniguruma-LICENSE.txt": source / "thirdparty" / "oniguruma" / "COPYING",
             "utf8proc-LICENSE.txt": source / "thirdparty" / "utf8proc" / "LICENSE.md",
         }
+        if backend == "cuda":
+            licenses["CUTLASS-LICENSE.txt"] = source / "thirdparty" / "cutlass" / "LICENSE.txt"
         for name, path in licenses.items():
             shutil.copy2(path, stage / name)
         # A CUDA-linked binary can depend on a real NVIDIA driver even for
@@ -190,7 +203,7 @@ def _bundle_build_outputs(source, build, destination, backend):
         devices = "" if backend == "cuda" else probe_sd_cpp_runtime(stage / executable_name)
         receipt = {
             "schema": 1, "source_commit": SD_CPP_COMMIT, "ggml_commit": GGML_COMMIT,
-            "source_archives": [list(item) for item in SOURCE_ARCHIVES],
+            "source_archives": [list(item) for item in media_source_archives(backend)],
             "platform": platform.system(), "machine": _machine(), "backend": backend,
             "native_probe": "compiled" if backend == "cuda" else "passed", "devices": devices,
             "files": {path.name: _sha256(path) for path in sorted(stage.iterdir()) if path.is_file()},
@@ -222,17 +235,14 @@ def build_runtime(destination, *, backend="auto", work_dir=None, jobs=2, cmake=N
 
     def compile_in(work):
         work.mkdir(parents=True, exist_ok=True)
-        source = work / "source"
+        source = work / ("source-cuda" if selected == "cuda" else "source")
         source_marker = source / ".smartai-source.json"
-        contract = [list(item) for item in SOURCE_ARCHIVES]
+        contract = [list(item) for item in media_source_archives(selected)]
         if source.exists():
             if not source_marker.is_file() or json.loads(source_marker.read_text()) != contract:
                 raise RuntimeError("The build source directory contains an unrecognized checkout.")
         else:
-            for name, url, digest in SOURCE_ARCHIVES:
-                archive = work / (name + "-" + (SD_CPP_COMMIT if name == "stable-diffusion" else GGML_COMMIT) + ".zip")
-                _download_source(url, archive, digest)
-                _extract_source(archive, source if name == "stable-diffusion" else source / "ggml")
+            _materialize_media_sources(work, source, selected)
             source_marker.write_text(json.dumps(contract), encoding="utf-8")
         build = work / ("build-" + selected)
         command = _configure_command(str(cmake), source, build, selected)

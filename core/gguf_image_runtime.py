@@ -30,6 +30,18 @@ SOURCE_ARCHIVES = (
     ("ggml", f"https://codeload.github.com/leejet/ggml/zip/{GGML_COMMIT}",
      "f2fd29587016cd3525ca25e3f5233ba03c504b723558d89b12913e7956d14f68"),
 )
+# Exact gitlink in the pinned stable-diffusion.cpp tree; only CUDA builds need it.
+CUTLASS_COMMIT = "ad7b2f5e84fcfa124cb02b91d5bd26d238c0459e"
+CUTLASS_SOURCE_ARCHIVE = (
+    "cutlass", f"https://codeload.github.com/NVIDIA/cutlass/zip/{CUTLASS_COMMIT}",
+    "89a26ca817ba8a6cc6b55fc7cb4bccaa7db91fe6a4433c2a655f52b4686cdee4",
+)
+
+
+def media_source_archives(backend):
+    return SOURCE_ARCHIVES + (CUTLASS_SOURCE_ARCHIVE,) if backend == "cuda" else SOURCE_ARCHIVES
+
+
 RECEIPT_NAME = "smartai-gguf-media.json"
 _PROCESSES = {}
 _PROCESS_LOCK = threading.Lock()
@@ -193,7 +205,7 @@ def validate_runtime_bundle(directory):
         raise RuntimeError("The bundled GGUF media runtime is missing or incomplete. Reinstall the current Studio package.") from error
     if (receipt.get("schema") != 1 or receipt.get("source_commit") != SD_CPP_COMMIT or
             receipt.get("ggml_commit") != GGML_COMMIT or
-            receipt.get("source_archives") != [list(item) for item in SOURCE_ARCHIVES] or
+            receipt.get("source_archives") != [list(item) for item in media_source_archives(receipt.get("backend"))] or
             receipt.get("platform") != platform.system() or receipt.get("machine") != _machine() or
             receipt.get("native_probe") not in ({"passed", "compiled"} if receipt.get("backend") == "cuda" else {"passed"})):
         raise RuntimeError("The bundled GGUF media runtime does not match this Studio build or platform.")
