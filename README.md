@@ -7,7 +7,7 @@
 # 🧠 Smart AI Studio
 ### Autonomous 1.58-Bit Local AI & Multi-Agent Reasoning Desktop Engine
 
-[![Version: 2.3.8](https://img.shields.io/badge/Release-v2.3.8-blue.svg)](https://github.com/Eabusham2/smart-ai-studio/releases)
+[![Version: 2.3.9](https://img.shields.io/badge/Release-v2.3.9-blue.svg)](https://github.com/Eabusham2/smart-ai-studio/releases)
 [![CI & Multi-Platform Release](https://github.com/Eabusham2/smart-ai-studio/actions/workflows/ci-build-release.yml/badge.svg)](https://github.com/Eabusham2/smart-ai-studio/actions)
 [![License: Commercial Source-Available](https://img.shields.io/badge/License-Commercial_Source--Available-red.svg)](LICENSE)
 [![Platform: macOS | Windows | Linux](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-brightgreen.svg)](#-installation--quickstart)
@@ -561,3 +561,7 @@ For commercial licensing agreements and enterprise pricing, contact: `licensing@
 `token-streaming`, `conversation-history`, `persistent-memory`, `online-learning`, `test-time-learning`, `model-checkpoints`,
 `document-ingestion`, `document-adapters`, `model-evaluation`, `memory-monitoring`, `python`, `macos`,
 `windows`, `linux`, `portable-app`, `model-placement`, `speculative-decoding`, `context-management`
+
+### Vendor NPU inference (optional)
+
+The NPU checkbox enables explicit vendor execution for compatible local exports. See [NPU compatibility, setup and verification](docs/npu-acceleration.md). Existing native GGUF/MTP and media routes remain unchanged unless the exact model has an implemented compatible NPU graph.

@@ -92,6 +92,7 @@ try:
 
         # Bonsai 2.5 uses its publisher MTP runtime; older native drafts need
         # their explicitly selected, hash-verified patched build.
+        npu_acceleration: bool = False
         speculative_mode: str = Field(default="auto", description="Drafting: none/auto/mtp for Bonsai 2.5 MLX and GGUF; lookup/dflash2 require their matching native runtime")
         speculative_tokens: int = Field(default=4, description="Number of draft tokens K to speculate ahead")
         speculative_server_path: Optional[str] = Field(default=None, description="Local patched native server; no automatic runtime or target substitution")
@@ -165,6 +166,7 @@ except ImportError:
         speculative_mode: str = os.getenv("SPECULATIVE_MODE", "auto")
         speculative_tokens: int = int(os.getenv("SPECULATIVE_TOKENS", "4"))
         speculative_server_path: Optional[str] = os.getenv("SPECULATIVE_SERVER_PATH", None)
+        npu_acceleration: bool = False
         draft_model_path: Optional[str] = os.getenv("DRAFT_MODEL_PATH", None)
         draft_device: Optional[str] = os.getenv("DRAFT_DEVICE", None)
         speedup_enabled: bool = os.getenv("SPEEDUP_ENABLED", "true").lower() in ("1", "true", "yes")

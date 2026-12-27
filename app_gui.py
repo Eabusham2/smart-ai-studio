@@ -560,6 +560,7 @@ class SmartAIChatbotApp:
             self._session_preferences_path, self.models_config,
             default_passes=self.settings.best_work_passes,
         )
+        self.settings.npu_acceleration = self._session_preferences["npu_acceleration"]
         self.active_tab_id = self._session_preferences["active_model"]
         self.settings.best_work_passes = self._session_preferences["best_work_passes"]
 
@@ -1683,6 +1684,16 @@ class SmartAIChatbotApp:
             selectcolor=self.C["btn_bg"], highlightthickness=0, bd=0,
         )
         self.chk_pro_branches.pack(side="left", padx=(4, 2))
+        self.npu_acceleration_var = tk.BooleanVar(value=self.settings.npu_acceleration)
+        self.chk_npu_acceleration = tk.Checkbutton(
+            right_box, text="NPU", variable=self.npu_acceleration_var,
+            command=self._on_npu_acceleration_toggle,
+            font=_FONT_TINY_BOLD, bg=self.C["bg_hud"], fg=self.C["btn_fg"],
+            activebackground=self.C["bg_hud"], activeforeground=self.C["btn_fg"],
+            selectcolor=self.C["btn_bg"], highlightthickness=0, bd=0,
+        )
+        self.chk_npu_acceleration.pack(side="left", padx=(4, 2))
+
 
         # Memory Explorer Button
         self.btn_memory_exp = tk.Button(
@@ -3382,6 +3393,39 @@ class SmartAIChatbotApp:
     def _on_remove_attachment(self):
         self.attached_file_path = None
         self.attachment_bar.pack_forget()
+
+    def _on_npu_acceleration_toggle(self):
+        if self.is_model_loaded or getattr(self, "_model_load_in_progress", False):
+            self.npu_acceleration_var.set(bool(self.settings.npu_acceleration))
+            from tkinter import messagebox
+            messagebox.showinfo("NPU acceleration", "Unload the model before changing NPU acceleration.")
+            return
+        value = bool(self.npu_acceleration_var.get())
+        self.settings.npu_acceleration = value
+        self.engine.settings.npu_acceleration = value
+        remember_session_preferences(self, npu_acceleration=value)
+        if not value:
+            self._append_ai_message("NPU acceleration off. Existing native model paths are unchanged.")
+            return
+        self._append_ai_message("NPU acceleration requested. Checking installed vendor runtimes; existing unsupported models retain their usual backend.")
+        def detect():
+            import subprocess, sys, json
+            from accelerator_runtime import gui_child_options
+            try:
+                result = subprocess.run([sys.executable, "-m", "core.npu_worker", "--probe"],
+                    capture_output=True, text=True, timeout=25, **gui_child_options(redirect=False))
+                rows = [json.loads(line.removeprefix("SMARTAI_NPU:")) for line in result.stdout.splitlines()
+                        if line.startswith("SMARTAI_NPU:")]
+                providers = rows[-1]["providers"]
+                found = [f"{name}: {row['detail']}" for name, row in providers.items() if row["available"]]
+                message = ("NPU runtime detection: " + "; ".join(found) if found else
+                           "No vendor NPU runtime detected. See docs/npu-acceleration.md for installation.")
+                message += " Detection alone does not verify model execution."
+            except Exception as exc:
+                message = f"NPU detection unavailable: {exc}"
+            self._event_queue.put(("model_load_complete", lambda: self._append_ai_message(message)
+                                   if self.npu_acceleration_var.get() else None))
+        threading.Thread(target=detect, name="studio-npu-detection", daemon=True).start()
 
     def _on_prompt_learn(self):
         if self._placeholder_active:

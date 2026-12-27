@@ -98,7 +98,7 @@ def test_invalid_or_removed_selection_falls_back_without_discarding_other_prefer
                                                    'subagent_pro': 'yes', 'subagent_passes': 1000,
                                                    'future': 42}, 'unrelated': {'key': 'value'}}))
     prefs = load_session_preferences(path, {'model_1': {}, 'model_2': {}}, default_passes=3)
-    assert prefs == {'active_model': 'model_1', 'pro_branches': False, 'best_work_passes': 3,
+    assert prefs == {'npu_acceleration': False, 'active_model': 'model_1', 'pro_branches': False, 'best_work_passes': 3,
                      'agent_limit': 4, 'subagent_pro': None, 'subagent_passes': None}
     save_session_preferences(path, active_model='model_2', agent_limit=2, subagent_pro=True, subagent_passes=3)
     prefs = load_session_preferences(path, {'model_1': {}, 'model_2': {}})

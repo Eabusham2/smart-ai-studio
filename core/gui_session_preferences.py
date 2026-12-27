@@ -25,6 +25,7 @@ def load_session_preferences(path, models, *, default_passes=2):
     subagent_pro = values.get('subagent_pro')
     subagent_passes = values.get('subagent_passes')
     return {
+        'npu_acceleration': values.get('npu_acceleration') if type(values.get('npu_acceleration')) is bool else False,
         'active_model': model if isinstance(model, str) and model in models else 'model_1',
         'pro_branches': pro if type(pro) is bool else True,
         'best_work_passes': passes if type(passes) is int and passes >= 1 else default_passes,

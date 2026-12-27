@@ -422,7 +422,10 @@ class ProReasoningEngine:
 
                 # 0. Architecture-specific controller adapter (VLM/audio-language/etc.)
                 if target_backend == "controller":
-                    if controller_runtime == "tensorfold_mlx":
+                    if controller_runtime == "npu_text":
+                        from core.engines.npu_engine import NPUTextBackend
+                        controller_cls = NPUTextBackend
+                    elif controller_runtime == "tensorfold_mlx":
                         from core.engines.tensorfold_mlx_engine import TensorFoldMLXBackend
                         controller_cls = TensorFoldMLXBackend
                     else:
@@ -432,6 +435,8 @@ class ProReasoningEngine:
                         model_info=info,
                     )
                     loading_backend = self.controller_backend
+                    if controller_runtime == "npu_text":
+                        self.controller_backend.enabled = bool(getattr(self.settings, "npu_acceleration", False))
                     if direct_torch:
                         self.controller_backend.direct_torch_generation = True
                         self.controller_backend.direct_cuda = direct_cuda
@@ -443,7 +448,7 @@ class ProReasoningEngine:
                         getattr(self, "_context_budget_tokens", 0) or info.get("default_context") or 32768
                     )
                     load_options = {}
-                    if controller_runtime in {"strata", "tensorfold_mlx"}:
+                    if controller_runtime in {"strata", "tensorfold_mlx", "npu_text"}:
                         self.controller_backend.speed_memory_limit_gb = getattr(self, "speed_memory_limit_gb", None)
 
                         def load_progress(message):
@@ -472,7 +477,7 @@ class ProReasoningEngine:
                             "memory_placement": dict(getattr(self.controller_backend, "memory_placement", {}) or {}),
                             **migration_details(loaded=True),
                         }
-                    if controller_runtime in {"strata", "tensorfold_mlx"}:
+                    if controller_runtime in {"strata", "tensorfold_mlx", "npu_text"}:
                         load_error = ("Strata could not prepare the selected model." if controller_runtime == "strata"
                                       else "The selected native runtime could not prepare the model.")
                         return {
@@ -691,7 +696,7 @@ class ProReasoningEngine:
                 return {"status": "error", "unloaded": False, "model": old_model,
                         "backend": getattr(controller, "runtime", "transformers"), "error": str(exc)}
             self.controller_backend = None
-        if getattr(controller, "runtime", None) in {"strata", "tensorfold_mlx"}:
+        if getattr(controller, "runtime", None) in {"strata", "tensorfold_mlx", "npu_text"}:
             try:
                 controller.unload_model()
             except Exception as exc:
@@ -1198,9 +1203,9 @@ class ProReasoningEngine:
         from core.lossless_speed_control import cancel_before_request
         if cancel_before_request(self, cancel_event):
             return
-        if (getattr(self.controller_backend, "runtime", None) in {"strata", "tensorfold_mlx"}
+        if (getattr(self.controller_backend, "runtime", None) in {"strata", "tensorfold_mlx", "npu_text"}
                 and not getattr(self.controller_backend, "is_loaded", False)):
-            name = "Strata" if self.controller_backend.runtime == "strata" else "TensorFold"
+            name = {"strata": "Strata", "tensorfold_mlx": "TensorFold", "npu_text": "vendor NPU export"}[self.controller_backend.runtime]
             raise RuntimeError(f"Load the {name} model before generating text.")
         if (getattr(self.gguf_backend, "runtime", None) == "prism_speculative"
                 and not getattr(self.gguf_backend, "is_loaded", False)):
@@ -1225,7 +1230,7 @@ class ProReasoningEngine:
             runtime = getattr(self.controller_backend, "runtime", None)
             if runtime in {"eagle4", "qwen4_server"}:
                 self.controller_backend.context_budget_tokens = getattr(self, "_context_budget_tokens", None)
-            is_sidecar = runtime in {"strata", "tensorfold_mlx", "eagle4", "qwen4_server"}
+            is_sidecar = runtime in {"strata", "tensorfold_mlx", "eagle4", "qwen4_server", "npu_text"}
             cancel_options = {"cancelled": cancel_event.is_set} if is_sidecar and cancel_event is not None else {}
             stream = self.controller_backend.stream_generate_tokens(
                 prompt=formatted_prompt,
@@ -1352,9 +1357,9 @@ class ProReasoningEngine:
         from core.lossless_speed_control import cancel_before_request
         if cancel_before_request(self, cancel_event):
             return []
-        if (getattr(self.controller_backend, "runtime", None) in {"strata", "tensorfold_mlx"}
+        if (getattr(self.controller_backend, "runtime", None) in {"strata", "tensorfold_mlx", "npu_text"}
                 and not getattr(self.controller_backend, "is_loaded", False)):
-            name = "Strata" if self.controller_backend.runtime == "strata" else "TensorFold"
+            name = {"strata": "Strata", "tensorfold_mlx": "TensorFold", "npu_text": "vendor NPU export"}[self.controller_backend.runtime]
             raise RuntimeError(f"Load the {name} model before generating text.")
         formatted_prompt = self._format_prompt_with_history(prompt, history)
         ladder = temperatures if temperatures is not None else get_ladder_temperatures(branch_count)
@@ -1401,7 +1406,7 @@ class ProReasoningEngine:
 
         # 0. Architecture-specific controller inference
         if self.controller_backend and getattr(self.controller_backend, "is_loaded", False):
-            is_sidecar = getattr(self.controller_backend, "runtime", None) in {"strata", "tensorfold_mlx"}
+            is_sidecar = getattr(self.controller_backend, "runtime", None) in {"strata", "tensorfold_mlx", "npu_text"}
             cancel_options = _cancel_kwargs(self.controller_backend)
             branches = self.controller_backend.generate_branches(
                 prompt=formatted_prompt,
@@ -1633,7 +1638,7 @@ class ProReasoningEngine:
         temp_ladder = [temperature] if temperature is not None else get_ladder_temperatures(branch_count)
         winning_temp = temp_ladder[0]
         controller = self.controller_backend
-        is_sidecar = getattr(controller, "runtime", None) in {"strata", "tensorfold_mlx"}
+        is_sidecar = getattr(controller, "runtime", None) in {"strata", "tensorfold_mlx", "npu_text"}
         branch_options = {"cancel_event": cancel_event} if cancel_event is not None else {}
         if progress_callback is not None:
             branch_options['progress_callback'] = progress_callback

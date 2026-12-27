@@ -363,6 +363,11 @@ def admit_local_model(path: str, gguf_file: str | None = None) -> tuple[bool, st
             raise ValueError("Local model path does not exist.")
         root = selected if selected.is_dir() else selected.parent
         names = _local_inventory(root) if selected.is_dir() else [p.name for p in root.iterdir() if p.is_file()]
+        if selected.is_dir() and not gguf_file:
+            from core.npu_acceleration import inspect_npu_artifact
+            npu = inspect_npu_artifact(root)
+            if npu is not None:
+                return True, "Selected local NPU export inspected; actual execution is checked at load.", npu
         requested = gguf_file
         if selected.is_file() and selected.suffix.lower() == ".gguf":
             if requested and os.path.abspath(str(root / requested)) != str(selected):

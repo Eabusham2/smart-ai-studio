@@ -70,7 +70,7 @@ class LoadedModelAdapter:
     def _learning_ready(self, backend):
         service = getattr(self.engine, "awake_consolidator", None)
         check = getattr(service, "_real_training_ready", None)
-        if getattr(backend, "runtime", None) in {"tensorfold_mlx", "eagle4", "qwen4_server"}:
+        if getattr(backend, "runtime", None) in {"tensorfold_mlx", "eagle4", "qwen4_server", "npu_text"}:
             return False
         try:
             return bool(getattr(service, "engine", None) is backend and callable(check) and check())
@@ -243,7 +243,7 @@ class LoadedModelAdapter:
         if eagle4:
             active["speculative_mode"] = "eagle4"
         defaults = self._sampling_defaults(backend, sampling)
-        inference_only = getattr(backend, "runtime", None) in {"tensorfold_mlx", "eagle4", "qwen4_server"}
+        inference_only = getattr(backend, "runtime", None) in {"tensorfold_mlx", "eagle4", "qwen4_server", "npu_text"}
         return {
             "stateless": True, "client_owned_history": True, "client_owned_tools": True,
             "max_concurrent_agents": self.max_concurrent_agents,
@@ -353,7 +353,7 @@ class LoadedModelAdapter:
             previous_mode = self._learning_mode()
             requested = getattr(request, "learning_mode", None)
             if (requested not in (None, "off")
-                    and getattr(self._backend(), "runtime", None) in {"tensorfold_mlx", "eagle4", "qwen4_server"}):
+                    and getattr(self._backend(), "runtime", None) in {"tensorfold_mlx", "eagle4", "qwen4_server", "npu_text"}):
                 raise APIError(400, "The loaded runtime is inference-only.", code="unsupported_option")
             if requested not in (None, "off", previous_mode):
                 switch = getattr(self.engine, "set_learning_implementation", None)
@@ -461,6 +461,13 @@ class LoadedModelAdapter:
         for tool in tools:
             for key in ("original_type", "format", "namespace", "original_name"):
                 tool.pop(key, None)
+        if getattr(backend, "runtime", None) == "npu_text":
+            try:
+                prompt = backend.format_messages(messages, tools=tools)
+                return backend.wrap_prompt(prompt, max_tokens=request.max_tokens)
+            except Exception as error:
+                raise APIError(400, "The NPU export rejected this request: " + str(error),
+                               code="chat_template_error") from error
         if getattr(backend, "runtime", None) == "qwen4_server":
             try:
                 prompt = backend.format_messages(messages, enable_thinking=request.enable_thinking)
@@ -529,7 +536,7 @@ class LoadedModelAdapter:
     @staticmethod
     def _finish_reason(backend, completion, maximum):
         from core.generation_metrics import valid_count
-        if getattr(backend, "runtime", None) in {"tensorfold_mlx", "eagle4", "qwen4_server"}:
+        if getattr(backend, "runtime", None) in {"tensorfold_mlx", "eagle4", "qwen4_server", "npu_text"}:
             generation = getattr(backend, "last_generation", {}) or {}
             stop = generation.get("stop_type")
             if generation.get("status") == "completed" and stop in {"stop", "length"}:
