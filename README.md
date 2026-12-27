@@ -105,6 +105,14 @@ The **Bonsai GGUF KV cache precision** selector defaults to FP16 (f16); Q8
 selected context capacity. Q8 requires compatible Flash Attention, may change
 output or performance, and takes effect on the next model load. Other runtimes
 and strict native verifier contracts are unchanged.
+GPU-full-offload native GGUF and Prism loading also avoids redundant file-backed
+weight mappings when the actual accelerator and native CLI support unmapped
+loading (including compact and full SYCL). On the tested Intel Arc 140V compact
+Bonsai run, this saved 5.46 GiB resident worker RAM at 65K context with MTP4;
+four seeded sampled generations matched byte-for-byte. CPU/partial offload,
+Metal direct mapping, managed disk-expert Strata, and externally hosted engines
+retain their own loading strategy. Native image/video diffusion mmap is already
+off by default. Other devices are capability-gated, not hardware benchmarked.
 
 The original Bonsai 2 PQ2_0 artifacts retain their separate patched native
 lookup/MTP/DFlash2 path and TensorFold-inspired target-row policy. Its matching

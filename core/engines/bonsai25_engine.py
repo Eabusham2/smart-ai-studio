@@ -107,6 +107,7 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         self._recovery_attempts = 0
         self._recovery_error = ""
         self._recovery_cancel_request = None
+        self._mapped_retry_paths = set()
         defaults = {"top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0}
         defaults.update(kwargs.pop("sampling_defaults", {}) or {})
         super().__init__(model_path, server_path or "unprepared-bonsai-server",
@@ -150,6 +151,10 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
                                      (self.max_draft_tokens or BONSAI25_DEFAULT_DRAFT_TOKENS) if mode == "mtp" else 0,
                                      runtime_contract=PUBLISHER_CONTRACT)
         self._raw_t2_auto = self._can_enable_raw_t2()
+        from core.native_model_loading import probe_native_unmapped_args
+        self._native_loading_args = ([] if self.server_path in self._mapped_retry_paths else
+                                     probe_native_unmapped_args(self.server_path, self._runtime_env(), self.n_gpu_layers,
+                                                                help_text=help_text, cancelled=cancelled))
         return {"status": "ready", "plan": self._plan.as_dict(), "model_loaded": False,
                 "message": "Pinned Bonsai 2.5 weights and MTP-capable runtime verified; hardware output and speed are unmeasured."}
 
@@ -189,6 +194,7 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         self._cached_profile = None
         self._profile_fingerprint = None
         self._execution_profile = baseline_profile(self)
+        self._native_loading_args = []
         self._profile_startup_pending = use_cache and self._auto_profile_enabled
         self._native_help = ""
         self._plan = None
@@ -264,6 +270,7 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
             self._recovery_attempts = 0
             self._recovery_error = ""
             self._raw_t2_disabled = False
+            self._mapped_retry_paths.clear()
             self._compact_candidate = None
             self._compact_text_only = False
             self._managed_runtime_verified = False
@@ -301,6 +308,15 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
             if not loaded and self._startup_retryable and self._cached_profile and not self._sycl_memory_pressure and not was_cancelled():
                 # A cached profile may become infeasible under live memory
                 # pressure. Retry the baseline once, never swap artifacts.
+                self._reset_native_profile(use_cache=False)
+                self._cancelled.clear()
+                loaded = super()._load_selected_model(was_cancelled)
+            if (not loaded and self._startup_retryable and self._native_loading_args
+                    and not self._native_guard_reason and not self._sycl_memory_pressure and not was_cancelled()):
+                # A driver/binary can advertise unmapped loading but fail to
+                # load with it. Retry the same target once with the former
+                # default; never retry a guard stop or cancellation.
+                self._mapped_retry_paths.add(self.server_path)
                 self._reset_native_profile(use_cache=False)
                 self._cancelled.clear()
                 loaded = super()._load_selected_model(was_cancelled)
@@ -676,6 +692,7 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         result = super().get_speculative_telemetry()
         result["runtime_contract"] = PUBLISHER_CONTRACT
         result["kv_cache_precision"] = self.kv_cache_precision
+        result["weight_load_mode"] = "unmapped" if self._native_loading_args else "runtime_default"
         result["native_prompt_reuse_enabled"] = self._native_prompt_reuse_enabled and self._native_prefix_supported()
         meter = getattr(self, "last_generation_metrics", {}) or {}
         result["ttft_s"] = (meter.get("request_ttft_s", meter.get("ttft_s"))

@@ -152,6 +152,7 @@ class PrismSpeculativeReasoningBackend:
         # output allowance here, using this same server's tokenizer.
         self.context_budget_tokens: Optional[int] = None
         self.n_gpu_layers = int(n_gpu_layers)
+        self._native_loading_args = []
         self.n_threads = n_threads
         self.n_threads_batch = n_threads_batch
         self.mmproj_path = mmproj_path
@@ -213,6 +214,8 @@ class PrismSpeculativeReasoningBackend:
                                 max_draft_tokens=self.max_draft_tokens)
         self._runtime_receipt = receipt
         self._plan = plan
+        from core.native_model_loading import probe_native_unmapped_args
+        self._native_loading_args = probe_native_unmapped_args(self.server_path, self._runtime_env(), self.n_gpu_layers, cancelled=cancelled)
         return {"status": "ready", "plan": plan.as_dict(), "model_loaded": False,
                 "message": "Local artifacts and native verifier receipt match; model output and speed have not been measured."}
 
@@ -235,7 +238,7 @@ class PrismSpeculativeReasoningBackend:
         if self.adapter_path:
             command += ["--lora", self.adapter_path]
         command += speculative_arguments(self._plan, self.draft_model_path)
-        return command
+        return command + self._native_loading_args
 
     def _runtime_env(self) -> Dict[str, str]:
         # llama-server accepts many argument environment variables.  An ambient

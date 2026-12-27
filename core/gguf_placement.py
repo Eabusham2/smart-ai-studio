@@ -208,14 +208,21 @@ def plan_gguf_placement(metadata: dict, *, context_tokens: int, memory_limit_gb=
             "No model, quantization, or context was substituted. A compatible managed Strata runtime may support "
             "selective expert loading; ordinary GGUF mapping does not provide that guarantee."
         )
+    from core.native_model_loading import unmapped_gpu_backend
+    # Fully offloaded weights are copied into GPU buffers. CPU and partial
+    # offload depend on mapped resident hot sets; Metal may use direct mapping.
+    avoid_duplicate_mapping = (mmap_allowed and selected["n_gpu_layers"] == count + 1
+                               and selected["resident_host_bytes_estimate"] <= host_budget
+                               and unmapped_gpu_backend(hw.get("gpu_backend")))
+    use_mmap = mmap_allowed and not avoid_duplicate_mapping
     mode = "GPU + mapped CPU weights" if selected["n_gpu_layers"] else "mapped CPU weights"
-    if not mmap_allowed:
+    if not use_mmap:
         mode = "GPU + CPU weights" if selected["n_gpu_layers"] else "CPU weights"
     message = f"Automatic placement: {selected['n_gpu_layers']}/{count + 1} GPU layers; {mode}. Context stays {context_tokens:,} tokens."
     if selected["file_backed_paging"]:
         message += " Weights exceed the resident budget and may page from disk; speed is unmeasured and depends on storage."
     return {"status": "planned", **selected, "context_tokens": context_tokens,
-            "layer_count": count, "use_mmap": bool(mmap_allowed), "use_mlock": False,
+            "layer_count": count, "use_mmap": bool(use_mmap), "use_mlock": False,
             "kv_precision": "f16", "kv_bytes_estimate": kv_total, "logits_bytes_estimate": logits,
             "host_budget_bytes": host_budget, "gpu_budget_bytes": gpu_budget,
             "unified_memory": unified, "measured": False, "hard_rss_cap": False, "message": message}
@@ -239,6 +246,10 @@ def load_gguf_with_placement(factory, *, model_path, n_ctx, n_gpu_layers=-1,
     plan = {"status": "manual", "n_gpu_layers": n_gpu_layers, "context_tokens": n_ctx,
             "use_mmap": mmap_allowed, "use_mlock": False, "measured": False,
             "message": "Using the explicitly selected native memory placement."}
+    if not auto_memory_placement and mmap_allowed and gpu_offload_supported and n_gpu_layers == -1:
+        from core.native_model_loading import unmapped_gpu_backend
+        if unmapped_gpu_backend((native_gpu_memory() or {}).get("gpu_backend")):
+            plan["use_mmap"] = False
     attempts = []
     for attempt in range(2):
         if auto_memory_placement:

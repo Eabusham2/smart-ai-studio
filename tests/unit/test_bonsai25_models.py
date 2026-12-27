@@ -471,3 +471,18 @@ def test_q8_requires_explicit_runtime_support(tmp_path, monkeypatch):
     monkeypatch.setattr("core.engines.bonsai25_engine.subprocess.run", lambda *a, **k: SimpleNamespace(
         returncode=0, stdout="--spec-type draft-mtp --spec-draft-n-max --jinja --cache-type-k --cache-type-v --flash-attn q8_0 --spec-draft-type-k --spec-draft-type-v", stderr=""))
     assert backend.preflight()["status"] == "ready"
+
+@pytest.mark.parametrize("server_variant", ["bin-win-sycl-compact-x64", "bin-win-sycl-x64", "bin-win-vulkan-x64", "bin-win-cuda-x64"])
+def test_gpu_native_weight_loading_applies_to_supported_bonsai_variants(tmp_path, monkeypatch, server_variant):
+    backend = _native_backend(tmp_path, monkeypatch)
+    backend.server_path = str(tmp_path / server_variant / "llama-server")
+    def probe(command, **kwargs):
+        return SimpleNamespace(returncode=0, stdout=(
+            "--spec-type draft-mtp --spec-draft-n-max --jinja --load-mode MODE\n- none: no special loading mode"
+            if command[-1] == "--help" else "SYCL0: Intel Arc GPU"), stderr="")
+    monkeypatch.setattr("core.engines.bonsai25_engine.subprocess.run", probe)
+    backend.preflight()
+    command = backend._build_command(9000)
+    assert command[command.index("--load-mode") + 1] == "none"
+    assert "--cache-type-k" in command and command[command.index("--cache-type-k") + 1] == "f16"
+    assert backend.get_speculative_telemetry()["weight_load_mode"] == "unmapped"

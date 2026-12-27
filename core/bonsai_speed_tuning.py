@@ -82,6 +82,7 @@ def _fingerprint(backend):
                    'model_sha256': backend._plan.target_sha256,
                    'mode': backend.mode, 'initial': baseline_profile(backend),
                    **({'kv_cache_precision': 'q8_0'} if getattr(backend, 'kv_cache_precision', 'f16') == 'q8_0' else {}),
+                   **({'native_weight_load_args': backend._native_loading_args} if getattr(backend, '_native_loading_args', []) else {}),
                    'calibration_sampling': {**publisher_defaults(True), 'seed': _SEED},
                    'gpu_layers': backend.n_gpu_layers, 'threads': backend.n_threads,
                    'batch_threads': backend.n_threads_batch,

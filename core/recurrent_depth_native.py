@@ -191,6 +191,12 @@ class _DepthTarget(PrismSpeculativeReasoningBackend):
 
     def preflight(self, cancelled=None):
         _cancel(cancelled)
+        # Strata depends on mapped/SSD experts. CPU and Metal may read mapped
+        # weights directly; only a fully offloaded GGUF/Prism target uses it.
+        if self.kind in {"gguf", "prism"} and self.device not in {"cpu", "metal"}:
+            from core.native_model_loading import probe_native_unmapped_args
+            layers = -1 if self.n_gpu_layers >= self.physical_limit + 1 else self.n_gpu_layers
+            self._native_loading_args = probe_native_unmapped_args(self.server_path, self._runtime_env(), layers, cancelled=cancelled)
 
     def _runtime_env(self):
         env = {**super()._runtime_env(), "SMARTAI_TARGET_DEPTH_PASSES": str(self.passes)}
