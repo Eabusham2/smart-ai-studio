@@ -21,11 +21,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git clone --depth=1 --branch prism-b12220-41c86f7 https://github.com/PrismML-Eng/llama.cpp.git prism
+          git -c core.autocrlf=false clone --depth=1 --branch prism-b12220-41c86f7 https://github.com/PrismML-Eng/llama.cpp.git prism
           test "$(git -C prism rev-parse HEAD)" = 41c86f7d6d0ab27c5d0529958d7ee7aa3091309f
-          echo "0fc768e2af1e41d22669dc2f942e2b02a0dcd96ad87f0de90114fee67dbc595d  tools/experiments/compact-sycl/compact.patch" | sha256sum -c
-          git -C prism apply --check ../tools/experiments/compact-sycl/compact.patch
-          git -C prism apply ../tools/experiments/compact-sycl/compact.patch
+          git show HEAD:tools/experiments/compact-sycl/compact.patch > compact-reviewed.patch
+          echo "0fc768e2af1e41d22669dc2f942e2b02a0dcd96ad87f0de90114fee67dbc595d  compact-reviewed.patch" | sha256sum -c
+          git -C prism apply --check ../compact-reviewed.patch
+          git -C prism apply ../compact-reviewed.patch
           git -C prism diff --check
           git -C prism diff --stat
       - name: Provision pinned Intel oneAPI compiler (ephemeral runner)
