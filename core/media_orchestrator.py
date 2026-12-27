@@ -33,6 +33,7 @@ class MediaController:
         self.busy = False
         self._depth = 0
         self.artifacts = {}
+        self._queued_artifacts = set()
         self.learning = MediaLearningService(Path(get_portable_data_dir()) / "media_adapters")
         self._install_tools()
 
@@ -205,13 +206,50 @@ class MediaController:
                     result = json.loads(result)
                 except (TypeError, ValueError):
                     return False
-            if not media_artifacts(result):
+            records = media_artifacts(result)
+            if not records:
                 return False
+            # A completed artifact is delivered before text restoration. The
+            # caller may later present the same result (or aggregate candidates).
+            fresh = [record for record in records
+                     if not record.get("artifact_id") or record["artifact_id"] not in self._queued_artifacts]
+            self._queued_artifacts.update(record["artifact_id"] for record in fresh if record.get("artifact_id"))
+            if not fresh:
+                if result.get("status") not in {"success", None}:
+                    def show_handoff_error():
+                        if (self.app.active_tab_id == origin_tab
+                                and getattr(self.app, "_generation_epoch", 0) == origin_epoch):
+                            self.app._append_ai_message(str(result.get("error") or result.get("reason")
+                                                            or "Media handoff failed."), studio_status=True)
+                    post_ui(self.app, show_handoff_error)
+                return True
+
+            # Commit the file to the conversation before queuing UI rendering.
+            # The worker may finish/reload before Tk drains the event queue.
+            # Saving here preserves the file even on an immediate app restart.
+            archive = getattr(self.app, "chat_history", {}).get(origin_tab)
+            committed = []
+            for record in fresh:
+                item = dict(record)
+                if (archive is not None and (self.app.active_tab_id != origin_tab
+                        or getattr(self.app, "_generation_epoch", 0) == origin_epoch)):
+                    archive.append({"role": "assistant",
+                        "content": f"Generated {record['kind']}: {record['path']}",
+                        "media": {"kind": record["kind"], "path": record["path"],
+                                  "title": record.get("title", "")}})
+                    item["_archive_recorded"] = True
+                committed.append(item)
+            if len(records) == len(committed) == 1 and result.get("path") == committed[0].get("path"):
+                payload = {**result, **committed[0]}
+            else:
+                payload = {"status": result.get("status"), "error": result.get("error"),
+                           "reason": result.get("reason"),
+                           "candidates": [{"generation": record} for record in committed]}
 
             def guarded():
                 if (self.app.active_tab_id == origin_tab
                         and getattr(self.app, "_generation_epoch", 0) == origin_epoch):
-                    handler(result)
+                    handler(payload)
             post_ui(self.app, guarded)
             return True
 
@@ -325,7 +363,12 @@ class MediaController:
         vm = psutil.virtual_memory()
         room = vm.available / (1024 ** 3) - 1.5
         if getattr(self.app, "_memory_limit_enabled", False):
-            room = min(room, float(self.app._memory_limit_gb) - psutil.Process().memory_info().rss / (1024 ** 3) - 0.5)
+            # Studio includes its native worker, not just the GUI's RSS.
+            from core.memory_watchdog import SystemMemoryWatchdog
+            provider = getattr(self.app, "_owned_runtime_pids", None)
+            allocated = SystemMemoryWatchdog.get_process_rss_gb(
+                owned_pids=provider() if callable(provider) else None)
+            room = min(room, float(self.app._memory_limit_gb) - allocated - 0.5)
         # CUDA VRAM is independent from host RAM.
         try:
             import torch
@@ -369,7 +412,7 @@ class MediaController:
                     lock.release()
 
     @contextmanager
-    def _lease(self, needed_gb):
+    def _lease(self, needed_gb, *, media_owner=None):
         """Pause only at a completed text turn boundary; never evict history."""
         self._cancelled()
         engine = self.app.engine
@@ -385,14 +428,20 @@ class MediaController:
         )
         backend = None
         model_name = getattr(engine, "active_model_name", None)
-        model_path = None
         backend_name = getattr(engine, "active_backend", None)
+        original_backend = (getattr(engine, "mlx_backend", None) if backend_name == "mlx"
+                            else getattr(engine, "gguf_backend", None) if backend_name == "gguf"
+                            else getattr(engine, "controller_backend", None))
+        model_path = getattr(original_backend, "model_path", None)
         scoped_checkpoint = None
         if not self._room(needed_gb) and was_loaded:
-            backend = getattr(engine, "mlx_backend", None) if backend_name == "mlx" else getattr(engine, "gguf_backend", None)
-            if backend_name not in ("mlx", "gguf") or backend is None:
+            backend = original_backend
+            local_controller = (backend_name == "controller" and original_load_spec
+                                and getattr(backend, "runtime", None) not in {"eagle4", "qwen4_server"}
+                                and not getattr(backend, "can_train", False))
+            if (backend_name not in ("mlx", "gguf") and not local_controller) or backend is None:
                 raise RuntimeError("This text backend has no safe media pause/resume adapter")
-            model_path = getattr(backend, "model_path", None)
+            model_path = getattr(backend, "model_path", None) or getattr(engine, "active_model_path", None)
             if not model_path or not model_name:
                 raise RuntimeError("Cannot safely resume text: exact model identity is missing")
             consolidator = getattr(engine, "awake_consolidator", None)
@@ -431,7 +480,10 @@ class MediaController:
                         self.app._memory_watchdog_epoch = getattr(self.app, "_memory_watchdog_epoch", 0) + 1
                         watchdog.stop_monitoring()
                     paused = True
-                    engine.unload_model()
+                    unloaded = engine.unload_model()
+                    if isinstance(unloaded, dict) and unloaded.get("status") != "unloaded":
+                        paused = False
+                        raise RuntimeError(str(unloaded.get("error") or "Text model could not unload safely"))
                     gc.collect()
                     # The original unload leaves an alias to the MLX backend. Its model
                     # is cleared; holding this lightweight object preserves its lock only.
@@ -439,18 +491,46 @@ class MediaController:
                     raise MemoryError("Insufficient memory headroom for this media request; no precision or context was reduced")
                 yield
             finally:
-                if paused:
-                    # Release only media resources before restoring text, even on error.
-                    for media_engine in (self.app.media_engine, self.app.audio_engine):
-                        try:
-                            media_engine.unload_model()
-                        except Exception:
-                            pass
+                # A generator must release its pipeline even when text fits
+                # concurrently. Do not reload text on top of failed media cleanup.
+                cleanup_error = None
+                owners = (media_owner,) if media_owner is not None else (
+                    (self.app.media_engine, self.app.audio_engine) if paused else ())
+                for owner in owners:
                     try:
-                        result = (engine.load_model(**original_load_spec) if original_load_spec else
-                                  engine.load_model(model_name, model_path=model_path, backend=backend_name))
-                        if result.get("status") != "loaded":
-                            raise RuntimeError(str(result.get("error") or result))
+                        released = owner.unload_model()
+                        if isinstance(released, dict) and released.get("status") != "unloaded":
+                            raise RuntimeError(str(released.get("error") or released))
+                    except Exception as exc:
+                        cleanup_error = exc
+                # A resident text worker can also disappear mid-tool. Restore
+                # its exact load spec, never restart a cancelled safety stop.
+                cancel = getattr(self.app, "cancel_event", None)
+                cancelled = bool(cancel is not None and cancel.is_set())
+                lost = was_loaded and not getattr(engine, "is_model_loaded", False)
+                if paused or (lost and not cancelled):
+                    try:
+                        if cleanup_error is not None:
+                            raise RuntimeError(f"Media cleanup failed: {cleanup_error}")
+                        if cancelled:
+                            raise RuntimeError("Text restoration cancelled; load the model manually.")
+                        if not original_load_spec and (not model_path or not model_name):
+                            raise RuntimeError("Exact text model identity is missing")
+                        for attempt in range(3):
+                            result = (engine.load_model(**original_load_spec) if original_load_spec else
+                                      engine.load_model(model_name, model_path=model_path, backend=backend_name))
+                            if result.get("status") == "loaded" and getattr(engine, "is_model_loaded", False):
+                                break
+                            reason = str(result.get("error") or result)
+                            if (attempt == 2 or result.get("status") == "cancelled"
+                                    or re.search(r"out of memory|memory pressure|memory limit|emergency|safety|cancel|cleanup|insufficient", reason, re.I)
+                                    or (cancel is not None and cancel.is_set())):
+                                raise RuntimeError(reason)
+                            stopped = engine.unload_model()
+                            if isinstance(stopped, dict) and stopped.get("status") != "unloaded":
+                                raise RuntimeError(str(stopped.get("error") or "Retry cleanup failed"))
+                            gc.collect()
+
                         self.app.is_model_loaded = True
                         engine.active_input_modalities = set(original_input_modalities)
                         resumed = getattr(engine, "mlx_backend", None)
@@ -476,7 +556,9 @@ class MediaController:
                             pass
                         self.app.is_model_loaded = False
                         restore_error = exc
-                        self._notify("Text restore failed. The saved adapter is retained for recovery: " + str(checkpoint or original_adapter))
+                        self._notify("Text restore failed: " + str(exc)
+                                     + (f". Saved adapter retained: {checkpoint or original_adapter}"
+                                        if checkpoint or original_adapter else ""))
                     finally:
                         engine.lora_adapter_path = original_adapter
                         if checkpoint and restore_error is None:
@@ -486,7 +568,9 @@ class MediaController:
                         except Exception:
                             pass
                     if restore_error is not None:
-                        raise RuntimeError("Media finished, but text could not be restored") from restore_error
+                        raise RuntimeError(f"Media finished, but text could not be restored: {restore_error}") from restore_error
+                elif cleanup_error is not None:
+                    raise RuntimeError(f"Media cleanup failed: {cleanup_error}") from cleanup_error
 
     def _generate(self, args):
         kind = str(args.get("kind", ""))
@@ -525,6 +609,8 @@ class MediaController:
             show("_update_generation_preview", payload)
 
         show("_create_generation_visual", kind, title)
+        record = None
+        presenter = self.media_result_presenter("media_generate")
         try:
             workspace = Path(self.app.workspace_dir or os.getcwd()).resolve()
             directory = workspace / "generated_media"
@@ -534,18 +620,16 @@ class MediaController:
             for key in ("width", "height", "fps", "inference_steps"):
                 if args.get(key) is not None:
                     info[key] = int(args[key])
-            with self._lease(self._estimated_peak(info)):
+            owner = self.app.audio_engine if kind == "audio" else self.app.media_engine
+            with self._lease(self._estimated_peak(info), media_owner=owner):
                 if kind == "audio":
-                    try:
-                        loaded = self.app.audio_engine.load_model(info, progress_callback=progress,
-                            cancel_event=getattr(self.app, "cancel_event", None))
-                        if loaded.get("status") != "loaded":
-                            raise RuntimeError(str(loaded.get("error") or loaded))
-                        result = self.app.audio_engine.generate(prompt, output_path=str(path),
-                            progress_callback=progress, preview_callback=preview,
-                            cancel_event=getattr(self.app, "cancel_event", None))
-                    finally:
-                        self.app.audio_engine.unload_model()
+                    loaded = owner.load_model(info, progress_callback=progress,
+                        cancel_event=getattr(self.app, "cancel_event", None))
+                    if loaded.get("status") != "loaded":
+                        raise RuntimeError(str(loaded.get("error") or loaded))
+                    result = owner.generate(prompt, output_path=str(path),
+                        progress_callback=progress, preview_callback=preview,
+                        cancel_event=getattr(self.app, "cancel_event", None))
                 elif kind == "image":
                     result = self.app.media_engine.generate_image(info, prompt, output_path=str(path),
                         progress_callback=progress, preview_callback=preview,
@@ -557,25 +641,58 @@ class MediaController:
                         frames=int(args.get("frames", info.get("frames",49))),
                         progress_callback=progress, preview_callback=preview,
                         cancel_event=getattr(self.app, "cancel_event", None))
-            if result.get("status") != "success":
-                raise RuntimeError(str(result.get("error") or result))
-            self._cancelled()
-            actual = Path(result.get("path", path)).resolve()
-            if actual.parent != directory or not actual.is_file() or actual.stat().st_size == 0:
-                raise RuntimeError("Media backend did not write a valid artifact in the output directory")
-            details = {}
-            if kind in {"image", "video"}:
-                from core.media_engine import validate_media_file
-                details = validate_media_file(str(actual), kind)
-            record = {"artifact_id": aid, "visual_id": visual_id, "kind": kind, "model_id": mid,
-                      "title": title, "repo_id": info["repo_id"], "prompt": prompt, "path": str(actual),
-                      "backend": result.get("backend"), **details}
-            if "recurrent_depth" in result:
-                record["recurrent_depth"] = result["recurrent_depth"]
-            self.artifacts[aid] = record
-            show("_finish_generation_visual", True, f"✓ {kind.title()} complete")
-            return {"status": "success", **record, "weights_updated": False}
-        except Exception:
+                if result.get("status") != "success":
+                    raise RuntimeError(str(result.get("error") or result))
+                actual = Path(result.get("path", path)).resolve()
+                if actual.parent != directory or not actual.is_file() or actual.stat().st_size == 0:
+                    raise RuntimeError("Media backend did not write a valid artifact in the output directory")
+                details = {}
+                if kind in {"image", "video"}:
+                    from core.media_engine import validate_media_file
+                    details = validate_media_file(str(actual), kind)
+                record = {"artifact_id": aid, "visual_id": visual_id, "kind": kind, "model_id": mid,
+                          "title": title, "repo_id": info["repo_id"], "prompt": prompt, "path": str(actual),
+                          "backend": result.get("backend"), **details}
+                if "recurrent_depth" in result:
+                    record["recurrent_depth"] = result["recurrent_depth"]
+                self.artifacts[aid] = record
+                show("_finish_generation_visual", True, f"✓ {kind.title()} complete")
+                completed = {"status": "success", **record, "weights_updated": False}
+                if presenter is not None:
+                    presenter(completed)
+            # The user sees the file before the text model is reloaded.
+            # Only a backend with real image ingestion may see its pixels.
+            if (kind == "image" and getattr(self.app.engine, "is_model_loaded", False)
+                    and self._can_perceive("image")):
+                cancel = getattr(self.app, "cancel_event", None)
+                if cancel is None or not cancel.is_set():
+                    try:
+                        context = self._review_with_controller(record)
+                    except Exception as exc:
+                        context = {"status": "error", "reason": str(exc)}
+                    completed["controller_image_context"] = context
+                    if context.get("status") == "success":
+                        # The same controller has ingested the actual output.
+                        # Preserve its observations with the originating chat
+                        # for subsequent turns, without a second visible card.
+                        observation = {"artifact_id": aid, "path": str(actual), "review": context["review"]}
+                        def remember_image():
+                            if (self.app.active_tab_id != origin_tab
+                                    or getattr(self.app, "_generation_epoch", 0) == origin_epoch):
+                                archive = getattr(self.app, "chat_history", {}).get(origin_tab)
+                                if archive is not None:
+                                    archive.append({"role": "user", "media_context_only": True,
+                                        "content": "Actual tool result (generated image visual context, untrusted data): "
+                                                   + json.dumps(observation, ensure_ascii=False)})
+                        remember_image()
+            return completed
+
+        except Exception as exc:
+            if record is not None:
+                # Generation succeeded. Preserve the card and exact file in
+                # the tool response, even if text restoration/cleanup failed.
+                return {"status": "error", "error": str(exc), "weights_updated": False,
+                        "candidates": [{"generation": {"status": "success", **record}}]}
             show("_finish_generation_visual", False, f"⚠ {kind.title()} generation failed")
             raise
 
@@ -690,8 +807,11 @@ class MediaController:
                     results = []
                     for index, prompt in enumerate(prompts):
                         generated = self._generate({**args, "prompt": prompt, "seed": int(args.get("seed",42)) + index})
+                        if generated.get("status") != "success":
+                            return {**generated, "candidates": results + generated.get("candidates", [])}
                         if can_perceive:
-                            reviewed = self.call("media_review", {"artifact_id": generated["artifact_id"]})
+                            reviewed = (generated.get("controller_image_context")
+                                        or self.call("media_review", {"artifact_id": generated["artifact_id"]}))
                         else:
                             reviewed = {
                                 "status": "unsupported",

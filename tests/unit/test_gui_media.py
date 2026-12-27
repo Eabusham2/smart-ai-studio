@@ -143,6 +143,10 @@ def test_media_transcript_uses_real_preview_without_tool_dialogue(tk_root, tmp_p
     assert "Tool Execution" not in app.chat_stream.get("1.0", "end")
     assert len(app.chat_history[app.active_tab_id]) == 1
     assert app.chat_history[app.active_tab_id][0]["media"]["path"] == str(source)
+    # The final tool response must not create another card or history entry.
+    app._append_media_result("image", str(source), visual_id="running")
+    assert len(app.chat_history[app.active_tab_id]) == 1
+    assert state["preview"].winfo_exists()
     source.unlink()
     app._append_media_result("image", str(source), record=False)
     assert len(app.chat_history[app.active_tab_id]) == 1
@@ -151,3 +155,20 @@ def test_media_transcript_uses_real_preview_without_tool_dialogue(tk_root, tmp_p
     app._clear_media_previews()
     assert not app._generation_visuals
     assert not state["frame"].winfo_exists()
+
+
+def test_final_stream_reformat_does_not_delete_completed_media_card(tk_root):
+    from core.gui_media import stream_has_media_card
+    stream = tk.Text(tk_root)
+    stream.pack()
+    previous = tk.Frame(stream)
+    stream.window_create("end", window=previous)
+    stream.mark_set("response", "end-1c")
+    stream.mark_gravity("response", "left")
+    stream.insert("end", "Generating…\n")
+    assert not stream_has_media_card(stream, "response", {"old": {"frame": previous}})
+    card = tk.Frame(stream)
+    stream.window_create("end", window=card)
+    stream.insert("end", "\nImage complete.")
+    assert stream_has_media_card(stream, "response", {"new": {"frame": card}})
+    assert str(card) in stream.window_names()

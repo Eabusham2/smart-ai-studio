@@ -16,7 +16,7 @@ MEDIA_GENERATION_TOOLS = frozenset({
     "generate_image", "image_gen", "draw_image", "create_image",
     "generate_image_diffusion", "diffusion_image", "realvis", "z_image", "sdxl_image",
     "generate_video_diffusion", "video_gen", "ltx_video", "wan_video", "minimax_video",
-    "edit_image_rapid",
+    "edit_image_rapid", "image_edit", "qwen_edit",
 })
 
 
@@ -37,6 +37,15 @@ def media_artifacts(result):
                 visit(candidate.get("generation", candidate))
     visit(result)
     return records
+
+
+def stream_has_media_card(stream, mark, visuals):
+    """A full stream rewrite would delete these live Tk embedded windows."""
+    if not visuals or mark not in stream.mark_names():
+        return False
+    frames = {str(state["frame"]) for state in visuals.values() if state.get("frame") is not None}
+    return any(kind == "window" and value in frames
+               for kind, value, _index in stream.dump(mark, "end-1c", window=True))
 
 
 def fit_size(size, bounds):

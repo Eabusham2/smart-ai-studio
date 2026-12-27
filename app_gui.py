@@ -4577,6 +4577,8 @@ class SmartAIChatbotApp:
         else:
             self.chat_stream.configure(state="normal")
             for item in page.turns:
+                if item.get("media_context_only"):
+                    continue  # Actual model perception is context, not another user bubble.
                 role = item.get("role")
                 content = item.get("content", "")
                 if role == "user":
@@ -5116,9 +5118,11 @@ class SmartAIChatbotApp:
         title = title or kind.title()
         state = self._generation_visuals.get(visual_id) if visual_id else None
         if state is None:
-            visual_id = f"media_{time.time_ns()}"
+            visual_id = visual_id or f"media_{time.time_ns()}"
             self._create_generation_visual(visual_id, kind, title)
             state = self._generation_visuals[visual_id]
+        if record and state.get("completed_path") == str(source):
+            return  # Early delivery and final tool acknowledgement share one card.
         self._finish_generation_visual(visual_id, True, f"✓ {kind.title()} complete")
         if state.get("preview") is not None:
             state["preview"].destroy()
@@ -5132,6 +5136,7 @@ class SmartAIChatbotApp:
             state["status"].configure(text=f"Preview could not open: {error}", fg=self.C["accent_red"])
             from core.gui_media import open_media_file
             tk.Button(state["frame"], text="Open original", command=lambda: open_media_file(source)).pack(anchor="w")
+        state["completed_path"] = str(source)
         if record and hasattr(self, "chat_history"):
             self.chat_history[self.active_tab_id].append({
                 "role": "assistant", "content": f"Generated {kind}: {source}",
@@ -5291,7 +5296,8 @@ class SmartAIChatbotApp:
         for record in records:
             self._append_media_result(record["kind"], record["path"],
                                       str(record.get("title") or record.get("model_id") or ""),
-                                      visual_id=record.get("visual_id"))
+                                      visual_id=record.get("visual_id"),
+                                      record=not record.get("_archive_recorded", False))
         if not records or result.get("status") not in {"success", None}:
             message = result.get("error") or result.get("reason") or "Media generation did not produce an output file."
             self._append_ai_message("⚠️ " + str(message), studio_status=True)
@@ -6221,8 +6227,10 @@ class SmartAIChatbotApp:
                     if keep_position:
                         from core.gui_chat_scroll import capture_reader_position, restore_reader_position
                         reader_position = capture_reader_position(stream, mark_name)
+                    from core.gui_media import stream_has_media_card
+                    preserve_cards = stream_has_media_card(stream, mark_name, self._generation_visuals)
                     try:
-                        if mark_name in stream.mark_names():
+                        if not preserve_cards and mark_name in stream.mark_names():
                             stream.delete(mark_name, "end-1c")
                         self._last_context_snapshot = final_context
                         self._telemetry_request_pending = False
@@ -6230,15 +6238,20 @@ class SmartAIChatbotApp:
                             stream.insert("end", pro_summary + "\n\n", "ai_msg")
                         # Reuse IDs and expansion states. A completed thought the
                         # user reopened must stay open when the answer finishes.
-                        render_segments(self, segments, thought_durations=thought_durations, existing_ids=live_think_ids)
+                        # Media is already embedded at its actual tool position.
+                        # The incremental renderer has also painted all answer
+                        # text. Never rewrite that range over a finished card.
+                        if not preserve_cards:
+                            render_segments(self, segments, thought_durations=thought_durations, existing_ids=live_think_ids)
                         stream.insert("end", "\n" + stats_footer + "\n\n", "reply_stats")
                     except Exception:
                         import logging
                         logging.getLogger(__name__).exception("Failed to format the completed response")
-                        if mark_name in stream.mark_names():
-                            stream.delete(mark_name, "end-1c")
-                        plain = "".join(value for is_thought, value in segments if not is_thought)
-                        stream.insert("end", plain + "\n\n", "ai_msg")
+                        if not preserve_cards:
+                            if mark_name in stream.mark_names():
+                                stream.delete(mark_name, "end-1c")
+                            plain = "".join(value for is_thought, value in segments if not is_thought)
+                            stream.insert("end", plain + "\n\n", "ai_msg")
                     finally:
                         stream.configure(state="disabled")
                         if keep_position:

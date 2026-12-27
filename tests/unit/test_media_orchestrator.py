@@ -352,3 +352,133 @@ def test_media_pause_and_restore_notices_are_ui_only(env):
     assert c.call('media_generate', {'kind': 'image', 'prompt': 'test'})['status'] == 'success'
     assert len(notices) == 2
     assert all(flags.get('studio_status') is True for _, flags in notices)
+
+def test_completed_image_delivered_before_failed_text_restore(env):
+    c, a, _, _ = env
+    c._room = lambda needed: not a.engine.is_model_loaded
+    a.engine.fail_restore = True
+    seen = []
+    a._append_media_tool_result = lambda result: seen.append(result)
+    original = a.engine.load_model
+    def load(*args, **kwargs):
+        assert len(seen) == 1 and Path(seen[0]["path"]).is_file()
+        return original(*args, **kwargs)
+    a.engine.load_model = load
+    result = c.call("media_generate", {"kind": "image", "prompt": "test"})
+    assert result["status"] == "error"
+    assert len(seen) == 1 and len(c.artifacts) == 1
+    from core.gui_media import media_artifacts
+    assert media_artifacts(result)[0]["path"] == seen[0]["path"]
+
+
+def test_generation_unloads_media_even_when_main_model_stays_loaded(env):
+    c, a, _, _ = env
+    a.media_engine.unload_model = Mock()
+    result = c.call("media_generate", {"kind": "image", "prompt": "test"})
+    assert result["status"] == "success"
+    a.media_engine.unload_model.assert_called_once()
+    assert a.engine.is_model_loaded and not a.engine.loads
+
+
+def test_generated_image_is_perceived_by_restored_controller(env):
+    c, a, _, _ = env
+    c._room = lambda needed: not a.engine.is_model_loaded
+    a.models_config["text"]["input_modalities"] = ["text", "image"]
+    a.engine.supports_media_input = lambda kind: kind == "image"
+    delivered = []
+    a._append_media_tool_result = lambda result: delivered.append(result)
+    def review(path, kind, prompt):
+        assert a.engine.is_model_loaded and a.engine.loads
+        assert delivered[0]["path"] == path and Path(path).is_file()
+        return {"perception_available": True, "description": "The actual image is red."}
+    a.engine.review_media_input = review
+    result = c.call("media_generate", {"kind": "image", "prompt": "test"})
+    assert result["controller_image_context"]["review"]["description"] == "The actual image is red."
+
+def test_resident_text_worker_lost_during_media_reloads_after_cleanup(env):
+    c, a, _, _ = env
+    old_generate = a.media_engine.generate_image
+    def generate(*args, **kwargs):
+        a.engine.is_model_loaded = False
+        return old_generate(*args, **kwargs)
+    a.media_engine.generate_image = generate
+    a.media_engine.unload_model = Mock()
+    old_load = a.engine.load_model
+    def load(*args, **kwargs):
+        a.media_engine.unload_model.assert_called_once()
+        return old_load(*args, **kwargs)
+    a.engine.load_model = load
+    result = c.call("media_generate", {"kind": "image", "prompt": "test"})
+    assert result["status"] == "success" and a.engine.is_model_loaded
+    assert len(a.engine.loads) == 1
+
+
+def test_generated_image_observations_join_the_conversation_context(env):
+    c, a, _, _ = env
+    a.chat_history = {"text": []}
+    a.models_config["text"]["input_modalities"] = ["text", "image"]
+    a.engine.supports_media_input = lambda kind: kind == "image"
+    a.engine.review_media_input = lambda **kw: {
+        "perception_available": True, "description": "Real fixture pixels are red."}
+    a._append_media_tool_result = Mock()
+    histories = []
+    def stream(prompt, history=None, cancel_event=None):
+        histories.append(list(history))
+        yield ('<media_call>{"name":"media_generate","arguments":{"kind":"image","prompt":"test"}}</media_call>'
+               if len(histories) == 1 else "Done.")
+    a.engine.stream_solve = stream
+    assert "".join(c.stream_solve("generate an image")) == "Done."
+    assert "Real fixture pixels are red." in histories[1][-1]["content"]
+    assert any(turn.get("media_context_only") and "Real fixture pixels are red." in turn["content"]
+               for turn in a.chat_history["text"])
+    a._append_media_tool_result.assert_called_once()
+
+
+def test_validated_file_is_archived_before_ui_queue_and_restoration(env):
+    c, a, _, _ = env
+    c._room = lambda needed: not a.engine.is_model_loaded
+    a.chat_history = {"text": []}
+    a._ui_thread_ident = threading.get_ident()
+    a._event_queue = queue.Queue()
+    handler = Mock()
+    a._append_media_tool_result = handler
+    original = a.engine.load_model
+    def load(*args, **kwargs):
+        assert len(a.chat_history["text"]) == 1
+        assert Path(a.chat_history["text"][0]["media"]["path"]).is_file()
+        assert not handler.called
+        return original(*args, **kwargs)
+    a.engine.load_model = load
+    result = {}
+    def generate():
+        result.update(c.call("media_generate", {"kind": "image", "prompt": "test"}))
+        assert c.media_result_presenter("media_generate")(result)
+    worker = threading.Thread(target=generate)
+    worker.start(); worker.join(5)
+    assert not worker.is_alive() and result["status"] == "success"
+    while not a._event_queue.empty():
+        _, callback = a._event_queue.get_nowait()
+        callback()
+    handler.assert_called_once()
+    assert handler.call_args.args[0]["_archive_recorded"]
+    assert len(a.chat_history["text"]) == 1
+
+
+def test_restore_retries_transient_failure_but_not_memory_stop(env):
+    c, a, _, _ = env
+    c._room = lambda needed: not a.engine.is_model_loaded
+    original = a.engine.load_model
+    attempts = []
+    def load(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) <= 2:
+            return {"status": "error", "error": "Worker temporarily unavailable"}
+        return original(*args, **kwargs)
+    a.engine.load_model = load
+    assert c.call("media_generate", {"kind": "image", "prompt": "test"})["status"] == "success"
+    assert len(attempts) == 3
+    blocked = Mock(return_value={"status": "error", "error": "Studio memory limit reached"})
+    a.engine.load_model = blocked
+    result = c.call("media_generate", {"kind": "image", "prompt": "test"})
+    assert result["status"] == "error"
+    blocked.assert_called_once()

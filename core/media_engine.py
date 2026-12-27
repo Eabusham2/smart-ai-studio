@@ -319,10 +319,17 @@ class MediaGenerationEngine:
         details = validate_media_file(temporary, kind)
         self._check_cancelled(cancel_event)
         os.replace(temporary, output_path)
-        self._preview(output_path, kind, preview_callback)
-        if progress_callback:
-            progress_callback(1.0, f"{kind.title()} complete")
         result = {"status": "success", "path": output_path, "repo_id": repo_id, "backend": backend, **details}
+        # The validated, atomically published file is already complete.
+        # A final preview/progress notification (including late cancellation)
+        # cannot turn that successful artifact into a failed generation.
+        try:
+            self._preview(output_path, kind, preview_callback)
+            if progress_callback:
+                progress_callback(1.0, f"{kind.title()} complete")
+        except Exception:
+            import logging
+            logging.getLogger(__name__).debug("Final media UI notification did not complete", exc_info=True)
         if recurrent_depth is not None:
             from core.media_depth_policy import record_media_execution
             result["recurrent_depth"] = recurrent_depth
