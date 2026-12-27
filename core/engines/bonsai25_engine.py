@@ -75,6 +75,9 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
     publisher_chat_template = True
 
     def __init__(self, model_path, server_path=None, *, model_sha256=None, **kwargs):
+        self.kv_cache_precision = kwargs.pop("kv_cache_precision", "f16")
+        if self.kv_cache_precision not in ("f16", "q8_0"):
+            raise ValueError("Bonsai KV cache precision must be f16 or q8_0")
         self._managed_server = not server_path
         self._selected_model_sha256 = model_sha256
         self._auto_profile_enabled = bool(kwargs.pop("auto_profile_enabled", True))
@@ -137,6 +140,12 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         if result.returncode or not all(flag in help_text for flag in required):
             raise RuntimeError("This llama-server does not expose the required Bonsai 2.5 MTP flags")
         mode = "none" if self.mode == "none" else "mtp"
+        if self.kv_cache_precision == "q8_0":
+            kv_flags = {"--cache-type-k", "--cache-type-v", "--flash-attn", "q8_0"}
+            if mode == "mtp":
+                kv_flags.update({"--spec-draft-type-k", "--spec-draft-type-v"})
+            if not all(flag in help_text for flag in kv_flags):
+                raise RuntimeError("Selected Bonsai runtime does not support Q8 KV cache; choose FP16 or a compatible runtime")
         self._plan = SpeculativePlan(self.mode, mode, target_hash, None,
                                      (self.max_draft_tokens or BONSAI25_DEFAULT_DRAFT_TOKENS) if mode == "mtp" else 0,
                                      runtime_contract=PUBLISHER_CONTRACT)
@@ -401,7 +410,13 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         for flag, key in (("-b", "bonsai_batch"), ("-ub", "bonsai_ubatch")):
             if key in profile:
                 command[command.index(flag) + 1] = str(profile[key])
-        if profile.get("bonsai_flash") in (2, 3) and "--flash-attn" in self._native_help:
+        if self.kv_cache_precision == "q8_0":
+            command[command.index("--cache-type-k") + 1] = "q8_0"
+            command[command.index("--cache-type-v") + 1] = "q8_0"
+            command += ["--flash-attn", "on"]
+            if self._plan and self._plan.active_mode == "mtp":
+                command += ["--spec-draft-type-k", "q8_0", "--spec-draft-type-v", "q8_0"]
+        elif profile.get("bonsai_flash") in (2, 3) and "--flash-attn" in self._native_help:
             command += ["--flash-attn", "on" if profile["bonsai_flash"] == 2 else "off"]
         command += ["--jinja", "--no-webui"]
         if "--cache-reuse" in self._native_help:
@@ -660,6 +675,7 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
     def get_speculative_telemetry(self):
         result = super().get_speculative_telemetry()
         result["runtime_contract"] = PUBLISHER_CONTRACT
+        result["kv_cache_precision"] = self.kv_cache_precision
         result["native_prompt_reuse_enabled"] = self._native_prompt_reuse_enabled and self._native_prefix_supported()
         meter = getattr(self, "last_generation_metrics", {}) or {}
         result["ttft_s"] = (meter.get("request_ttft_s", meter.get("ttft_s"))

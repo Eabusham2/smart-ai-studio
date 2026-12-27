@@ -15,7 +15,7 @@ DEFAULT_OPTIONS = {
     "cache_dir": None, "speculative_mode": "auto", "max_draft_tokens": None,
     "speculative_server_path": None, "draft_model_path": None,
     "speculative_runtime_receipt_path": None,
-    "native_branch_count": 1,
+    "native_branch_count": 1, "bonsai_kv_precision": "f16",
     "eagle4_gguf_server_path": None, "eagle4_gguf_draft_path": None,
 }
 _BOOL_KEYS = {key for key, value in DEFAULT_OPTIONS.items() if type(value) is bool}
@@ -42,6 +42,8 @@ def normalize_options(options=None, *, base=None):
     from core.speculative_runtime import normalize_speculative_mode
     requested = str(result["speculative_mode"] or "").strip().lower()
     result["speculative_mode"] = requested if requested == "eagle4_gguf" else normalize_speculative_mode(result["speculative_mode"])
+    if result["bonsai_kv_precision"] not in ("f16", "q8_0"):
+        raise ValueError("Bonsai KV cache precision must be f16 or q8_0")
     count = result["max_draft_tokens"]
     if count is not None and (type(count) is not int or not 1 <= count <= 64):
         raise ValueError("Draft tokens must be blank for automatic, or an integer from 1 to 64")
@@ -171,13 +173,17 @@ def configure_speedups(engine, options):
                 backend_lock.release()
                 acquired = False
         previous = getattr(engine, "lossless_speed_options", DEFAULT_OPTIONS)
-        native_changed = any(selected[key] != previous[key] for key in (
+        native_changed = any(selected[key] != previous.get(key, DEFAULT_OPTIONS[key]) for key in (
             "speculative_mode", "speculative_server_path", "draft_model_path",
             "max_draft_tokens", "speculative_runtime_receipt_path", "enabled",
             "eagle4_gguf_server_path", "eagle4_gguf_draft_path",
         ))
+        kv_changed = selected["bonsai_kv_precision"] != previous.get("bonsai_kv_precision", "f16")
         result = apply_loaded_options(engine, selected)
-        if (native_changed and getattr(backend, "model", None) is not None
+        if (kv_changed and getattr(backend, "model", None) is not None
+                and hasattr(backend, "kv_cache_precision")):
+            result = {"status": "reload_required", "message": "KV cache precision saved. Reload Bonsai GGUF to apply it."}
+        elif (native_changed and getattr(backend, "model", None) is not None
                 and getattr(engine, "active_backend", None) == "gguf"):
             result = {"status": "reload_required", "message": "Options saved. Reload the model to apply native drafting changes."}
         engine.lossless_speed_options = selected

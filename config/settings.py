@@ -108,6 +108,7 @@ try:
         speedup_max_draft_tokens: Optional[int] = None
         speedup_speculative_runtime_receipt_path: Optional[str] = None
         speedup_native_branch_count: int = 1
+        speedup_bonsai_kv_precision: Literal["f16", "q8_0"] = "f16"
 
         # Reasoning & Test-Time Search
         entropy_low_threshold: float = Field(default=0.25, description="Low entropy cutoff for Instant (N=1)")
@@ -179,6 +180,7 @@ except ImportError:
         speedup_max_draft_tokens: Optional[int] = field(default_factory=lambda: int(os.environ["SPEEDUP_MAX_DRAFT_TOKENS"]) if os.getenv("SPEEDUP_MAX_DRAFT_TOKENS") else None)
         speedup_speculative_runtime_receipt_path: Optional[str] = os.getenv("SPEEDUP_SPECULATIVE_RUNTIME_RECEIPT_PATH", None)
         speedup_native_branch_count: int = int(os.getenv("SPEEDUP_NATIVE_BRANCH_COUNT", "1"))
+        speedup_bonsai_kv_precision: str = os.getenv("SPEEDUP_BONSAI_KV_PRECISION", "f16")
 
         entropy_low_threshold: float = float(os.getenv("ENTROPY_LOW_THRESHOLD", "0.25"))
         entropy_high_threshold: float = float(os.getenv("ENTROPY_HIGH_THRESHOLD", "0.70"))

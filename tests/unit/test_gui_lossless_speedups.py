@@ -197,6 +197,7 @@ def test_dialog_saves_all_controls_and_preserves_other_preferences(monkeypatch, 
     values["speculative_mode"].set("dflash2")
     values["max_draft_tokens"].set("8")
     values["native_branch_count"].set("16")
+    values["bonsai_kv_precision"].set("q8_0")
     for key, _, _ in gui._PATH_FIELDS:
         values[key].set(" /local/" + key + " ")
     app.engine.result = {"status": "reload_required", "message": "Options saved. Reload the model to apply native drafting changes."}
@@ -210,6 +211,7 @@ def test_dialog_saves_all_controls_and_preserves_other_preferences(monkeypatch, 
     assert options["speculative_mode"] == "dflash2"
     assert options["max_draft_tokens"] == 8
     assert options["native_branch_count"] == 16
+    assert options["bonsai_kv_precision"] == "q8_0"
     assert options["cache_dir"] == "/local/cache_dir"
     assert options["prompt_reuse"] is False
     assert "Reload" in app._speedups_dialog_status.cget("text")

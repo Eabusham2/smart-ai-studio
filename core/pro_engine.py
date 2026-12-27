@@ -585,6 +585,7 @@ class ProReasoningEngine:
                             "mode": speed_options.get("speculative_mode", "auto")
                             if speed_options.get("enabled", True) else "none",
                             "max_draft_tokens": speed_options.get("max_draft_tokens"),
+                            "kv_cache_precision": speed_options.get("bonsai_kv_precision", "f16"),
                             "auto_profile_enabled": getattr(self, "auto_speed_enabled", True),
                             "prompt_reuse": speed_options.get("enabled", True) and speed_options.get("prompt_reuse", True),
                         }

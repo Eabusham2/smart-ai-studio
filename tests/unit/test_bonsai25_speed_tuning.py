@@ -398,3 +398,23 @@ def test_measure_uses_publisher_thinking_sampling_on_actual_native_payload(monke
     assert sample.output_digest == hashlib.sha256(b'sampled output').hexdigest()
     assert sample.prompt_tokens == 849 and sample.generated_tokens == 24
     assert 'publisher-sampled' in tune._VERSION
+
+@pytest.mark.parametrize("precision", ["f16", "q8_0"])
+def test_bonsai_explicit_kv_precision_preserves_context_and_mtp(tmp_path, precision):
+    backend = Bonsai25ReasoningBackend(str(tmp_path / "model.gguf"), str(tmp_path / "llama-server"),
+                                      n_ctx=65536, kv_cache_precision=precision)
+    backend._plan = SpeculativePlan("auto", "mtp", "target_digest", None, 4)
+    backend._native_help = "--cache-type-k --cache-type-v --spec-draft-type-k --spec-draft-type-v --flash-attn q8_0"
+    backend._execution_profile = tune.baseline_profile(backend)
+    cmd = backend._build_command(8123)
+    assert cmd[cmd.index("-c") + 1] == "65536"
+    assert cmd[cmd.index("--cache-type-k") + 1] == precision
+    assert cmd[cmd.index("--cache-type-v") + 1] == precision
+    assert cmd[cmd.index("--spec-draft-n-max") + 1] == "4"
+    if precision == "q8_0":
+        assert cmd[cmd.index("--spec-draft-type-k") + 1] == precision
+        assert cmd[cmd.index("--spec-draft-type-v") + 1] == precision
+        assert cmd[cmd.index("--flash-attn") + 1] == "on"
+    else:
+        assert "--spec-draft-type-k" not in cmd
+    assert backend.get_speculative_telemetry()["kv_cache_precision"] == precision

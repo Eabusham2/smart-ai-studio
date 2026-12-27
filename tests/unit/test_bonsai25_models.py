@@ -228,6 +228,7 @@ def test_model_load_keeps_legacy_native_paths_out_of_bonsai25(tmp_path, monkeypa
     engine.settings = SimpleNamespace(use_mock=False, auto_download=False, learning_implementation="legacy")
     engine.lossless_speed_options = {
         "enabled": enabled, "speculative_mode": mode, "max_draft_tokens": 3,
+        "bonsai_kv_precision": "q8_0",
         "speculative_server_path": str(tmp_path / "old-server"),
         "draft_model_path": str(tmp_path / "old-dflash.gguf"),
         "speculative_runtime_receipt_path": str(tmp_path / "old-receipt.json"),
@@ -254,10 +255,12 @@ def test_model_load_keeps_legacy_native_paths_out_of_bonsai25(tmp_path, monkeypa
     if bonsai25:
         assert isinstance(backend, Bonsai25ReasoningBackend)
         assert backend._managed_server is True
+        assert backend.kv_cache_precision == "q8_0"
         assert backend.draft_model_path is None
         assert backend.runtime_receipt_path is None
     else:
         assert type(backend) is PrismSpeculativeReasoningBackend
+        assert not hasattr(backend, "kv_cache_precision")
         selected = resolved if included_runtime else engine.lossless_speed_options
         assert backend.server_path == selected["speculative_server_path"]
         assert backend.draft_model_path == engine.lossless_speed_options["draft_model_path"]
@@ -459,3 +462,12 @@ http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()
     finally:
         backend.unload_model()
     assert backend.owned_process_ids() == []
+
+def test_q8_requires_explicit_runtime_support(tmp_path, monkeypatch):
+    backend = _native_backend(tmp_path, monkeypatch)
+    backend.kv_cache_precision = "q8_0"
+    with pytest.raises(RuntimeError, match="does not support Q8"):
+        backend.preflight()
+    monkeypatch.setattr("core.engines.bonsai25_engine.subprocess.run", lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout="--spec-type draft-mtp --spec-draft-n-max --jinja --cache-type-k --cache-type-v --flash-attn q8_0 --spec-draft-type-k --spec-draft-type-v", stderr=""))
+    assert backend.preflight()["status"] == "ready"

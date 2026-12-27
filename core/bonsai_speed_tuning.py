@@ -38,7 +38,7 @@ def baseline_profile(backend):
     if backend.mode in {'auto', 'mtp'}:
         result['bonsai_draft'] = backend.max_draft_tokens or BONSAI25_DEFAULT_DRAFT_TOKENS
         result['bonsai_draft_pmin_pct'] = BONSAI25_DEFAULT_DRAFT_PMIN_PERCENT + 1
-    result['bonsai_flash'] = 1  # publisher default: auto; no override
+    result['bonsai_flash'] = 2 if getattr(backend, "kv_cache_precision", "f16") == "q8_0" else 1  # Q8 V requires flash attention; FP16 retains publisher auto
     return result
 
 
@@ -81,6 +81,7 @@ def _fingerprint(backend):
             extra={'runtime_sha256': sha256_file(backend.server_path),
                    'model_sha256': backend._plan.target_sha256,
                    'mode': backend.mode, 'initial': baseline_profile(backend),
+                   **({'kv_cache_precision': 'q8_0'} if getattr(backend, 'kv_cache_precision', 'f16') == 'q8_0' else {}),
                    'calibration_sampling': {**publisher_defaults(True), 'seed': _SEED},
                    'gpu_layers': backend.n_gpu_layers, 'threads': backend.n_threads,
                    'batch_threads': backend.n_threads_batch,

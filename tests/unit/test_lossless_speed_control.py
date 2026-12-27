@@ -179,3 +179,18 @@ def test_owned_native_unload_cancels_before_waiting_and_retains_failed_owner():
     assert results[0]["status"] == "error"
     assert engine.gguf_backend is owner and owner.model is not None
     assert engine.speed_status["status"] == "error"
+
+def test_bonsai_kv_precision_is_persisted_and_load_time_only(tmp_path):
+    assert normalize_options({})["bonsai_kv_precision"] == "f16"
+    with pytest.raises(ValueError, match="KV"):
+        normalize_options({"bonsai_kv_precision": "q4_0"})
+    backend = SimpleNamespace(model=object(), runtime="prism_speculative",
+                              get_speculative_telemetry=lambda: {"mode": "mtp"},
+                              kv_cache_precision="f16")
+    engine = engine_with(backend, "gguf")
+    result = configure_speedups(engine, {"bonsai_kv_precision": "q8_0"})
+    assert result["status"] == "reload_required"
+    assert backend.kv_cache_precision == "f16"
+    path = tmp_path / "prefs.json"
+    save_preferences(path, engine.lossless_speed_options)
+    assert load_preferences(path)["bonsai_kv_precision"] == "q8_0"

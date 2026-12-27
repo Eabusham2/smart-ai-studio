@@ -100,6 +100,11 @@ to its publisher's target-verified MTP on MLX and GGUF. MLX prompt-state reuse a
 shared branch prefill pause while MTP is active because their snapshots do not
 include draft state; tokenizer memoization remains available. Turning MTP off
 restores the ordinary compatible cache paths.
+The **Bonsai GGUF KV cache precision** selector defaults to FP16 (f16); Q8
+(q8_0) is opt-in for the target and embedded MTP draft cache, preserving the
+selected context capacity. Q8 requires compatible Flash Attention, may change
+output or performance, and takes effect on the next model load. Other runtimes
+and strict native verifier contracts are unchanged.
 
 The original Bonsai 2 PQ2_0 artifacts retain their separate patched native
 lookup/MTP/DFlash2 path and TensorFold-inspired target-row policy. Its matching
