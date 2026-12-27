@@ -414,7 +414,9 @@ def test_actual_gui_generation_pipeline_uses_incremental_renderer_and_keeps_reop
         assert "first thought" not in visible(app.chat_stream)
         turn = app.chat_history[app.active_tab_id][-1]
         assert turn["content"] == "Final answer."
-        assert turn["display_thoughts"] == [{"offset": 0, "text": "first thought"}]
+        assert turn["display_thoughts"][0]["offset"] == 0
+        assert turn["display_thoughts"][0]["text"] == "first thought"
+        assert turn["display_thoughts"][0]["duration_s"] >= 0
         app._show_transcript_page()
         restored = next(tid for tid, thought in app.thinking_cache.items() if thought == "first thought")
         app._on_toggle_thinking_dropdown(restored)
@@ -451,3 +453,23 @@ def test_failed_generation_finishes_reasoning_and_keeps_its_reopenable_toggle(tm
         assert "reasoning before failure" not in visible(app.chat_stream)
     finally:
         root.destroy()
+
+
+def test_worker_thought_duration_survives_archive_and_unknown_never_says_zero(tmp_path):
+    from core.gui_thinking import ThinkingTiming, completed_display_segments, thought_title, transcript_payload
+    from core.context_memory import ChatArchive
+    from core.chat_paging import transcript_page
+    timer=ThinkingTiming(True)
+    timer.feed("some", 2.0)
+    timer.feed(" thought</think>", 4.25)
+    timer.feed("Answer", 9.0)
+    timer.feed("", 9.0, final=True)
+    segments=completed_display_segments("some thought</think>Answer", starts_in_thought=True)
+    durations=timer.durations(segments)
+    assert durations == [4.25]
+    arc=ChatArchive(tmp_path / "time.sqlite", "tab")
+    arc.append(transcript_payload(segments, thought_durations=durations))
+    assert transcript_page(arc).turns[0]["display_thoughts"][0]["duration_s"] == 4.25
+    assert thought_title(None) == "Thought (time unavailable)"
+    assert thought_title(.02) == "Thought for <0.1s"
+    assert thought_title(4.25).startswith("Thought for 4.")

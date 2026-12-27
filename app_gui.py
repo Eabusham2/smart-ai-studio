@@ -1829,14 +1829,14 @@ class SmartAIChatbotApp:
         if getattr(self, "_sleep_consolidating", False) or getattr(learning, "is_consolidating", False):
             return
         if getattr(getattr(self, "multimodal", None), "busy", False):
-            self._append_ai_message("A media tool is using this model session. Finish or cancel it before switching or unloading.")
+            self._append_ai_message("A media tool is using this model session. Finish or cancel it before switching or unloading.", studio_status=True)
             return
         info = self.models_config.get(model_id)
         if (not info or not model_id.startswith("custom_")
                 or (info.get("source_kind") != "hf_fetch" and info.get("source_origin") != "hf_fetch")):
             return
         if getattr(self, "_model_load_in_progress", False) or model_id in getattr(self, "_hf_download_in_progress", set()):
-            self._append_ai_message("Finish or cancel model setup before removing its downloaded files.")
+            self._append_ai_message("Finish or cancel model setup before removing its downloaded files.", studio_status=True)
             return
 
         short_name = str(info.get("short_name") or info.get("name") or "Hugging Face model")
@@ -1882,7 +1882,7 @@ class SmartAIChatbotApp:
                 fallback_id = "model_1" if "model_1" in self.models_config else next(iter(self.models_config), None)
                 if fallback_id:
                     self._on_switch_model_tab(fallback_id)
-            self._append_ai_message(f"➖ **Removed model entry**: `{short_name}`.{cache_note}")
+            self._append_ai_message(f"➖ **Removed model entry**: `{short_name}`.{cache_note}", studio_status=True)
 
         if was_active:
             if self._unload_strata_async(on_complete=_finish_removal):
@@ -1894,7 +1894,7 @@ class SmartAIChatbotApp:
                 self.audio_engine.unload_model()
                 self.media_engine.unload_model()
             except Exception as error:
-                self._append_ai_message(f"Model files were kept because unload failed: {error}")
+                self._append_ai_message(f"Model files were kept because unload failed: {error}", studio_status=True)
                 return
             self.is_model_loaded = False
             self._sync_memory_watchdog(force_stop=True)
@@ -2006,7 +2006,8 @@ class SmartAIChatbotApp:
                 f"✓ **Hugging Face Custom Model Fetched**: `{repo_id}`\n\n"
                 f"• Cached at: `{local_dir}`\n"
                 f"• Added to the model dropdown as **{short_name}**\n"
-                f"• Click **Load** to initialize it."
+                f"• Click **Load** to initialize it.",
+                studio_status=True,
             )
             self._update_model_action_buttons()
 
@@ -2250,7 +2251,8 @@ class SmartAIChatbotApp:
                 f"🧩 **Custom Model Imported**: Registered `{new_model['short_name']}`.\n\n"
                 f"• **Source**: `{source}`\n"
                 f"• **Precision**: {new_model['precision']}\n"
-                f"• Use **Install** or **Load** to initialize the selected model."
+                f"• Use **Install** or **Load** to initialize the selected model.",
+                studio_status=True,
             )
 
         def _save_imported_model():
@@ -2844,7 +2846,7 @@ class SmartAIChatbotApp:
             if not webbrowser.open(uri):
                 messagebox.showwarning("Canvas Browser", f"Could not open the default browser. Preview saved at {preview_file}.")
                 return
-            self._append_ai_message(f"🌐 **Browser Preview Opened**: Interactive visualizer launched at [`{preview_file}`]({uri}).")
+            self._append_ai_message(f"🌐 **Browser Preview Opened**: Interactive visualizer launched at [`{preview_file}`]({uri}).", studio_status=True)
         except (OSError, webbrowser.Error) as error:
             messagebox.showerror("Canvas Browser", str(error))
 
@@ -2884,7 +2886,7 @@ class SmartAIChatbotApp:
         if path:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(content)
-            self._append_ai_message(f"💾 **Canvas Saved**: File written to `{path}`.")
+            self._append_ai_message(f"💾 **Canvas Saved**: File written to `{path}`.", studio_status=True)
 
     # ─────────────────────────────────────────────────────
     #  4. ROCK-SOLID BOTTOM INPUT AREA (BEAUTIFUL CARD LAYOUT)
@@ -3297,7 +3299,8 @@ class SmartAIChatbotApp:
         self.attachment_bar.pack(fill="x", side="bottom", padx=20, pady=(0, 4), before=self.input_container)
         self._append_ai_message(
             f"📎 **{kind} attached**: `{name}`. "
-            "Use /learn to train from supported text/structured content; media files can be routed to a generator Learn target."
+            "Use /learn to train from supported text/structured content; media files can be routed to a generator Learn target.",
+            studio_status=True,
         )
 
     def _on_upload_file(self):
@@ -3405,9 +3408,9 @@ class SmartAIChatbotApp:
         self.engine.settings.npu_acceleration = value
         remember_session_preferences(self, npu_acceleration=value)
         if not value:
-            self._append_ai_message("NPU acceleration off. Existing native model paths are unchanged.")
+            self._append_ai_message("NPU acceleration off. Existing native model paths are unchanged.", studio_status=True)
             return
-        self._append_ai_message("NPU acceleration requested. Checking installed vendor runtimes; existing unsupported models retain their usual backend.")
+        self._append_ai_message("NPU acceleration requested. Checking installed vendor runtimes; existing unsupported models retain their usual backend.", studio_status=True)
         def detect():
             import subprocess, sys, json
             from accelerator_runtime import gui_child_options
@@ -3423,7 +3426,7 @@ class SmartAIChatbotApp:
                 message += " Detection alone does not verify model execution."
             except Exception as exc:
                 message = f"NPU detection unavailable: {exc}"
-            self._event_queue.put(("model_load_complete", lambda: self._append_ai_message(message)
+            self._event_queue.put(("model_load_complete", lambda: self._append_ai_message(message, studio_status=True)
                                    if self.npu_acceleration_var.get() else None))
         threading.Thread(target=detect, name="studio-npu-detection", daemon=True).start()
 
@@ -3443,11 +3446,11 @@ class SmartAIChatbotApp:
         if getattr(getattr(self, "agent_runtime", None), "busy", False):
             return
         if getattr(getattr(self, "multimodal", None), "busy", False):
-            self._append_ai_message("A media tool is using this model session. Finish or cancel it before switching or unloading.")
+            self._append_ai_message("A media tool is using this model session. Finish or cancel it before switching or unloading.", studio_status=True)
             return
         target_info = self.models_config[self.active_tab_id]
         if getattr(self, "_model_load_in_progress", False) or self.active_tab_id in getattr(self, "_hf_download_in_progress", set()):
-            self._append_ai_message("Finish or cancel model setup before resetting its files.")
+            self._append_ai_message("Finish or cancel model setup before resetting its files.", studio_status=True)
             return
         if target_info.get("controller_runtime") == "strata":
             self._show_strata_model_info()
@@ -3486,7 +3489,7 @@ class SmartAIChatbotApp:
                 else:
                     self.media_engine.unload_model()
             except Exception as error:
-                self._append_ai_message(f"Model files were kept because unload failed: {error}")
+                self._append_ai_message(f"Model files were kept because unload failed: {error}", studio_status=True)
                 return
             self.is_model_loaded = False
             self._sync_memory_watchdog(force_stop=True)
@@ -3514,7 +3517,7 @@ class SmartAIChatbotApp:
         size = target_info.get("download_bytes")
         size_note = f"\n\nSelected files: **{int(size) / 1_000_000_000:.1f} GB**, including required components." if size else ""
         memory_note = f"\n\n{target_info['memory_note']}" if target_info.get("memory_note") else ""
-        self._append_ai_message(f"⬇️ **HuggingFace Downloader**: Initializing download for `{repo_id}` ({target_info['name']})...{size_note}{memory_note}")
+        self._append_ai_message(f"⬇️ **HuggingFace Downloader**: Initializing download for `{repo_id}` ({target_info['name']})...{size_note}{memory_note}", studio_status=True)
         self.lbl_model_status.configure(text=f"⬇️ Connecting to HF: {target_info['short_name']}...", fg=self.C["accent_yellow"])
 
         if target_info.get("requires_local_validation") or (
@@ -3568,7 +3571,7 @@ class SmartAIChatbotApp:
                         return
                     if download_cancel.is_set():
                         if self.active_tab_id == target_id:
-                            self._append_ai_message("Model import cancelled. Completed cache files were kept; no new selection was registered.")
+                            self._append_ai_message("Model import cancelled. Completed cache files were kept; no new selection was registered.", studio_status=True)
                             self.lbl_model_status.configure(text="○ Import cancelled", fg=self.C["accent_yellow"])
                             self._update_model_action_buttons()
                         return
@@ -3614,7 +3617,7 @@ class SmartAIChatbotApp:
                     self._update_model_action_buttons()
                 return
             if download_cancel.is_set() or result.get("status") == "cancelled":
-                self._append_ai_message("Model download cancelled. Completed cache files were kept for retry.")
+                self._append_ai_message("Model download cancelled. Completed cache files were kept for retry.", studio_status=True)
                 self.lbl_model_status.configure(text="○ Download cancelled", fg=self.C["accent_yellow"])
                 self._update_model_action_buttons()
             elif result.get("status") == "success":
@@ -3697,13 +3700,14 @@ class SmartAIChatbotApp:
             return
         self._append_ai_message(
             f"✓ **Download Complete**: `{target_info['name']}` is ready.\n\n"
-            f"• Click **'⚡ Load'** to initialize the selected model with its compatible runtime."
+            f"• Click **'⚡ Load'** to initialize the selected model with its compatible runtime.",
+            studio_status=True,
         )
         self.lbl_model_status.configure(text=f"⚡ Ready to Load ({target_info['short_name']})", fg=self.C["accent_cyan"])
         self._update_model_action_buttons()
 
     def _on_download_hf_failed(self, target_info: Dict[str, Any], error: str):
-        self._append_ai_message(f"⚠️ **Download Failed** for `{target_info['name']}`: {error}")
+        self._append_ai_message(f"⚠️ **Download Failed** for `{target_info['name']}`: {error}", studio_status=True)
         self.lbl_model_status.configure(text=f"✗ Download Failed ({target_info['short_name']})", fg=self.C["accent_red"])
         self._update_model_action_buttons()
 
@@ -4054,7 +4058,7 @@ class SmartAIChatbotApp:
         if getattr(self, "_model_load_in_progress", False) or self.active_tab_id in getattr(self, "_hf_download_in_progress", set()):
             return
         if getattr(getattr(self, "multimodal", None), "busy", False):
-            self._append_ai_message("A media tool is using this model session. Finish or cancel it before switching or unloading.")
+            self._append_ai_message("A media tool is using this model session. Finish or cancel it before switching or unloading.", studio_status=True)
             return
         target_info = self.models_config[self.active_tab_id]
         load_tab_id = self.active_tab_id
@@ -4085,7 +4089,7 @@ class SmartAIChatbotApp:
                 self.lbl_model_status.configure(text="⚠ Cleanup incomplete — Retry unload", fg=self.C["accent_red"])
                 self._update_model_action_buttons()
                 self._update_input_lock_state()
-                self._append_ai_message(f"⚠️ **Unload incomplete**: {error}. Retry unload before starting another model.")
+                self._append_ai_message(f"⚠️ **Unload incomplete**: {error}. Retry unload before starting another model.", studio_status=True)
                 return
             self._model_unload_pending = False
             self.is_model_loaded = False
@@ -4097,7 +4101,7 @@ class SmartAIChatbotApp:
             self._update_model_action_buttons()
             self._update_resource_view_metrics()
             self._update_input_lock_state()
-            self._append_ai_message(f"⏏ **Model Unloaded**: `{target_info['name']}`.")
+            self._append_ai_message(f"⏏ **Model Unloaded**: `{target_info['name']}`.", studio_status=True)
             return
 
         if target_info.get("download_unavailable_reason"):
@@ -4241,13 +4245,14 @@ class SmartAIChatbotApp:
                            + " This connection does not run Pro branches or weight training."
                            if target_info.get("qwen4_server") else "")
                         + (f"\n\n{migration_note}" if migration_note else "")
-                        + (f"\n\n{self._active_memory_placement['message']}" if self._active_memory_placement.get("message") else "")
+                        + (f"\n\n{self._active_memory_placement['message']}" if self._active_memory_placement.get("message") else ""),
+                        studio_status=True,
                     )
                 elif load_res.get("status") == "cancelled":
                     self.is_model_loaded = False
                     self._sync_memory_watchdog(force_stop=True)
                     self.lbl_model_status.configure(text=f"○ Setup cancelled ({target_info['short_name']})", fg=self.C["accent_yellow"])
-                    self._append_ai_message("Model setup cancelled. Prepared files are kept for the next load.")
+                    self._append_ai_message("Model setup cancelled. Prepared files are kept for the next load.", studio_status=True)
                 else:
                     self.is_model_loaded = False
                     self._sync_memory_watchdog(force_stop=True)
@@ -4255,10 +4260,10 @@ class SmartAIChatbotApp:
                     self.lbl_model_status.configure(
                         text=f"⚠ Load Failed ({target_info['short_name']})", fg=self.C["accent_red"]
                     )
-                    self._append_ai_message(f"⚠️ **Load failed**: {error}")
+                    self._append_ai_message(f"⚠️ **Load failed**: {error}", studio_status=True)
                     if migration.get("status") == "legacy_adapter_required":
                         self._append_ai_message("Your previous learned state is still saved. Open **Memory Explorer** "
-                                                "and choose **Restore learned state…** on its original base model.")
+                                                "and choose **Restore learned state…** on its original base model.", studio_status=True)
 
                 backend = getattr(self.engine, "controller_backend", None)
                 self._strata_unload_pending = bool(
@@ -4351,11 +4356,11 @@ class SmartAIChatbotApp:
                     self.lbl_model_status.configure(
                         text=f"○ Unloaded ({target_info['short_name']})", fg=self.C["accent_yellow"],
                     )
-                    self._append_ai_message(f"⏏ **Model Unloaded**: `{target_info['name']}`.")
+                    self._append_ai_message(f"⏏ **Model Unloaded**: `{target_info['name']}`.", studio_status=True)
                 else:
                     self.lbl_model_status.configure(text=f"⚠ {runtime_label} cleanup incomplete — Retry unload", fg=self.C["accent_red"])
                     error = str(result.get("error") or "The owned native runtime has not stopped.")
-                    self._append_ai_message(f"⚠️ **Unload incomplete**: {error}\nUse **Retry unload** before loading another model.")
+                    self._append_ai_message(f"⚠️ **Unload incomplete**: {error}\nUse **Retry unload** before loading another model.", studio_status=True)
                 self._update_memory_hud_badge()
                 self._update_model_action_buttons()
                 self._update_resource_view_metrics()
@@ -4373,11 +4378,12 @@ class SmartAIChatbotApp:
         self.chat_stream.insert("end", f"\n👤 You\n", "user_header")
         self.chat_stream.insert("end", f"{text.strip()}\n\n", "user_msg")
 
-    def _append_rendered_ai_turn(self, text: str, display_thoughts=None):
+    def _append_rendered_ai_turn(self, text: str, display_thoughts=None, *, thought_durations=None, studio_status=False):
         from core.gui_thinking import render_segments, transcript_segments
         info = self.models_config[self.active_tab_id]
-        self.chat_stream.insert("end", f"\n✦ {info['short_name']}\n", "ai_header")
-        render_segments(self, transcript_segments({"content": text, "display_thoughts": display_thoughts}))
+        self.chat_stream.insert("end", f"\n✦ {'Studio' if studio_status else info['short_name']}\n", "ai_header")
+        durations = thought_durations if thought_durations is not None else [t.get("duration_s") for t in (display_thoughts or ())]
+        render_segments(self, transcript_segments({"content": text, "display_thoughts": display_thoughts}), thought_durations=durations)
 
     def _learning_implementation_changed(self, previous):
         selected = getattr(self.settings, "learning_implementation", "legacy")
@@ -4486,7 +4492,7 @@ class SmartAIChatbotApp:
                     if isinstance(media, dict) and media.get("kind") in {"image", "video", "audio"} and media.get("path"):
                         self._append_media_result(media["kind"], media["path"], media.get("title", ""), record=False)
                     else:
-                        self._append_rendered_ai_turn(content, item.get("display_thoughts"))
+                        self._append_rendered_ai_turn(content, item.get("display_thoughts"), thought_durations=item.get("display_thought_durations"), studio_status=item.get("studio_status", False))
             self.chat_stream.configure(state="disabled")
             self._scroll_chat_to_bottom()
 
@@ -4503,7 +4509,7 @@ class SmartAIChatbotApp:
         if getattr(self, "_sleep_consolidating", False) or getattr(learning, "is_consolidating", False):
             return
         if getattr(getattr(self, "multimodal", None), "busy", False):
-            self._append_ai_message("A media tool is using this model session. Finish or cancel it before switching or unloading.")
+            self._append_ai_message("A media tool is using this model session. Finish or cancel it before switching or unloading.", studio_status=True)
             return
         if target_tab_id not in self.models_config:
             return
@@ -4535,7 +4541,7 @@ class SmartAIChatbotApp:
             self.lbl_model_status.configure(text="⚠ Switch stopped — Retry unload", fg=self.C["accent_red"])
             self._update_model_action_buttons()
             self._update_input_lock_state()
-            self._append_ai_message(f"⚠️ **Model switch stopped**: {error}. The original model and memory remain selected.")
+            self._append_ai_message(f"⚠️ **Model switch stopped**: {error}. The original model and memory remain selected.", studio_status=True)
             return
         self._model_unload_pending = False
         self.is_model_loaded = False
@@ -4716,7 +4722,7 @@ class SmartAIChatbotApp:
                 if not getattr(self, "_model_unload_in_progress", False):
                     reason = (f"Studio and its native runtime reached the {cap:.1f} GiB RAM limit ({process_gb:.1f} GiB)."
                               if cap_reached else "The system reached critical RAM pressure.")
-                    self._append_ai_message(f"🛡️ {reason} Stopping the owned native runtime; prepared model files are kept.")
+                    self._append_ai_message(f"🛡️ {reason} Stopping the owned native runtime; prepared model files are kept.", studio_status=True)
                 self._unload_strata_async()
             return
         # Proactively trim transient caches without unloading active model
@@ -4748,7 +4754,7 @@ class SmartAIChatbotApp:
             self._update_resource_view_metrics()
             reason = (f"AI RAM reached the {cap:.1f} GiB limit ({process_gb:.1f} GiB)."
                       if cap_reached else "The system reached critical RAM pressure.")
-            self._append_ai_message(f"🛡️ {reason} Model placed on standby.")
+            self._append_ai_message(f"🛡️ {reason} Model placed on standby.", studio_status=True)
 
     def _on_remove_workspace_folder(self):
         self.workspace_dir = None
@@ -4757,7 +4763,7 @@ class SmartAIChatbotApp:
         if hasattr(self, "btn_remove_folder") and self.btn_remove_folder.winfo_ismapped():
             self.btn_remove_folder.pack_forget()
         self._update_resource_view_metrics()
-        self._append_ai_message("✓ Workspace folder removed (no local folder selected).")
+        self._append_ai_message("✓ Workspace folder removed (no local folder selected).", studio_status=True)
 
     def _on_select_workspace_folder(self):
         chosen = filedialog.askdirectory(
@@ -4772,7 +4778,7 @@ class SmartAIChatbotApp:
             if hasattr(self, "btn_remove_folder") and not self.btn_remove_folder.winfo_ismapped():
                 self.btn_remove_folder.pack(side="left", padx=(2, 0))
             self._update_resource_view_metrics()
-            self._append_ai_message(f"✓ Workspace folder set to: `{self.workspace_dir}`")
+            self._append_ai_message(f"✓ Workspace folder set to: `{self.workspace_dir}`", studio_status=True)
 
     # ─────────────────────────────────────────────────────
     #  RICH TEXT & MARKDOWN FORMATTING RENDERER
@@ -5009,7 +5015,7 @@ class SmartAIChatbotApp:
             if visual_id:
                 self._finish_generation_visual(visual_id, False, message)
             elif record:
-                self._append_ai_message(message)
+                self._append_ai_message(message, studio_status=True)
             else:
                 self._append_rendered_ai_turn(message)
             return
@@ -5044,8 +5050,9 @@ class SmartAIChatbotApp:
         text: str,
         thinking_text: Optional[str] = None,
         thinking_tokens: int = 0,
-        duration_s: float = 0.0,
-        tok_per_sec: float = 0.0
+        duration_s: Optional[float] = None,
+        tok_per_sec: float = 0.0,
+        *, studio_status: bool = False,
     ):
         from core.gui_thinking import reasoning_segments, render_segments, transcript_payload
         segments = reasoning_segments(text)
@@ -5053,11 +5060,14 @@ class SmartAIChatbotApp:
             segments.insert(0, (True, thinking_text))
         is_warning = "weights are not currently loaded" in text or "Click '⬇️ Download" in text
         if not is_warning and hasattr(self, "chat_history") and self.active_tab_id in self.chat_history:
-            self.chat_history[self.active_tab_id].append(transcript_payload(segments))
+            payload = transcript_payload(segments, thought_durations=[duration_s for is_thought, _ in segments if is_thought])
+            if studio_status:
+                payload["studio_status"] = True
+            self.chat_history[self.active_tab_id].append(payload)
 
         self.chat_stream.configure(state="normal")
         info = self.models_config[self.active_tab_id]
-        self.chat_stream.insert("end", f"\n✦ {info['short_name']}  •  {datetime.now().strftime('%H:%M')}\n", "ai_header")
+        self.chat_stream.insert("end", f"\n✦ {'Studio' if studio_status else info['short_name']}  •  {datetime.now().strftime('%H:%M')}\n", "ai_header")
 
         first_thought = f"think_{self._think_counter + 1}"
         render_segments(self, segments, duration_s=duration_s, open_canvas=True)
@@ -5135,7 +5145,7 @@ class SmartAIChatbotApp:
         self.thinking_expanded[think_id] = not is_exp
         content = self.thinking_cache[think_id]
         meta = self.thinking_meta.get(think_id, {})
-        duration_s = meta.get("duration_s", 0.2)
+        duration_s = meta.get("duration_s")
         t_toks = meta.get("tokens")
         token_hint = f" ({t_toks} tokens)" if type(t_toks) is int and t_toks >= 0 else ""
         speed_str = meta.get("speed_str", "")
@@ -5149,7 +5159,9 @@ class SmartAIChatbotApp:
         if btn_ranges:
             arrow = "▼" if not is_exp else "▶"
             action_lbl = "[Click to Collapse]" if not is_exp else "[Click to Expand]"
-            new_btn_text = f"  {arrow} 💭 Thought for {duration_s:.1f}s{token_hint}{speed_str} {action_lbl}  "
+            from core.gui_thinking import thought_title
+            title = "Thinking…" if meta.get("live") else thought_title(duration_s)
+            new_btn_text = f"  {arrow} 💭 {title}{token_hint}{speed_str} {action_lbl}  "
             start_pos = btn_ranges[0]
             self.chat_stream.delete(btn_ranges[0], btn_ranges[1])
             self.chat_stream.insert(start_pos, new_btn_text, ("think_dropdown_btn", btn_tag))
@@ -5179,7 +5191,7 @@ class SmartAIChatbotApp:
                 self._append_ai_message(result)
                 return
         if not isinstance(result, dict):
-            self._append_ai_message("⚠️ Media generation returned an invalid result.")
+            self._append_ai_message("⚠️ Media generation returned an invalid result.", studio_status=True)
             return
         records = media_artifacts(result)
         for record in records:
@@ -5188,7 +5200,7 @@ class SmartAIChatbotApp:
                                       visual_id=record.get("visual_id"))
         if not records or result.get("status") not in {"success", None}:
             message = result.get("error") or result.get("reason") or "Media generation did not produce an output file."
-            self._append_ai_message("⚠️ " + str(message))
+            self._append_ai_message("⚠️ " + str(message), studio_status=True)
 
     def _append_tool_call(self, tool_name: str, args_str: str, result_str: str):
         from core.gui_media import MEDIA_GENERATION_TOOLS
@@ -5294,7 +5306,7 @@ class SmartAIChatbotApp:
             from core.gui_qwen4 import QWEN4_IMAGE_EXTENSIONS, qwen4_image_available
             if os.path.splitext(attached)[1].lower() in QWEN4_IMAGE_EXTENSIONS:
                 if not qwen4_image_available(self.engine):
-                    self._append_ai_message("Image input is not verified for this Qwen4 connection.")
+                    self._append_ai_message("Image input is not verified for this Qwen4 connection.", studio_status=True)
                     return
                 image_source_path = attached
                 self._on_remove_attachment()
@@ -5318,7 +5330,8 @@ class SmartAIChatbotApp:
                 self._on_remove_attachment()
             except Exception as exc:
                 self._append_ai_message(
-                    f"⚠️ Could not inspect the attached Learn source: {type(exc).__name__}: {exc}"
+                    f"⚠️ Could not inspect the attached Learn source: {type(exc).__name__}: {exc}",
+                    studio_status=True,
                 )
                 return
         elif attached and self.models_config.get(self.active_tab_id, {}).get("supports_image_edit"):
@@ -5329,7 +5342,7 @@ class SmartAIChatbotApp:
                 image_source_path = attached
                 self._on_remove_attachment()
             except Exception as exc:
-                self._append_ai_message(f"Could not open the attached image: {exc}")
+                self._append_ai_message(f"Could not open the attached image: {exc}", studio_status=True)
                 return
         elif attached:
             # Preserve the old ordinary-chat attachment behavior for normal text files.
@@ -5461,7 +5474,8 @@ class SmartAIChatbotApp:
             if active_type == "audio":
                 if not self.is_model_loaded:
                     _post(0, lambda: self._append_ai_message(
-                        "⚠️ Load the selected audio model before generating."
+                        "⚠️ Load the selected audio model before generating.",
+                        studio_status=True,
                     ))
                     return
 
@@ -5514,17 +5528,19 @@ class SmartAIChatbotApp:
                         ),
                     )
                     _post(0, lambda e=error: self._append_ai_message(
-                        f"⚠️ **Audio generation failed**: {e}"
+                        f"⚠️ **Audio generation failed**: {e}",
+                        studio_status=True,
                     ))
                 return
 
             if active_type in ("image", "video"):
                 if active_info.get("download_unavailable_reason"):
-                    _post(0, lambda: self._append_ai_message(active_info["download_unavailable_reason"]))
+                    _post(0, lambda: self._append_ai_message(active_info["download_unavailable_reason"], studio_status=True))
                     return
                 if not self.is_model_loaded:
                     _post(0, lambda: self._append_ai_message(
-                        "Install and Load the selected media model before generating."
+                        "Install and Load the selected media model before generating.",
+                        studio_status=True,
                     ))
                     return
                 visual_id = f"{active_type}_gen_{time.time_ns()}"
@@ -5566,7 +5582,7 @@ class SmartAIChatbotApp:
                     error = str(media_res.get("error") or f"{active_type.title()} generation failed.")
                     _post(0, lambda: self._finish_generation_visual(
                         visual_id, False, f"{active_type.title()} generation stopped"))
-                    _post(0, lambda e=error: self._append_ai_message(f"⚠️ Media generation failed: {e}"))
+                    _post(0, lambda e=error: self._append_ai_message(f"⚠️ Media generation failed: {e}", studio_status=True))
                 return
 
             # 1. Autonomous Learning Mode (/learn or learn <topic>)
@@ -5619,7 +5635,8 @@ class SmartAIChatbotApp:
                         if active_info.get("eagle4_server") else
                         "Qwen4 server connections are inference-only. Select a trainable model to update text weights."
                         if active_info.get("qwen4_server") else
-                        "This Strata model supports text inference only. Select a trainable model to update text weights with Learn."
+                        "This Strata model supports text inference only. Select a trainable model to update text weights with Learn.",
+                        studio_status=True,
                     ))
                 elif has_text:
                     origin_learner.run_learning_session(
@@ -5634,7 +5651,8 @@ class SmartAIChatbotApp:
                         0,
                         lambda: self._append_ai_message(
                             "⚠️ The attached Learn source contains no extractable text, "
-                            "and no media generator was selected for training."
+                            "and no media generator was selected for training.",
+                            studio_status=True,
                         ),
                     )
 
@@ -5749,7 +5767,7 @@ class SmartAIChatbotApp:
                             self._update_telemetry(0.0)
                         _post(0, cancelled_before_stream)
                     else:
-                        _post(0, lambda: self._append_ai_message("⏹ Generation stopped."))
+                        _post(0, lambda: self._append_ai_message("⏹ Generation stopped.", studio_status=True))
                     return
 
                 # 1. Initialize streaming container in chat
@@ -5761,9 +5779,10 @@ class SmartAIChatbotApp:
                 best_work_ui = {"label": None, "panel": None, "done": 0, "total": 0,
                                 "pass_index": 1, "passes": 1, "refinement_skipped": False}
                 mark_name = f"stream_ai_{int(time.time() * 1000)}"
-                from core.gui_thinking import ThinkingStream, starts_in_thinking
+                from core.gui_thinking import ThinkingStream, ThinkingTiming, starts_in_thinking
                 initial_thinking = starts_in_thinking(self.engine, info)
                 thought_stream = ThinkingStream(self, starts_in_thought=initial_thinking)
+                thought_timing = ThinkingTiming(initial_thinking)
 
                 def _init_ai_stream():
                     self._live_generation_snapshot = None
@@ -5988,6 +6007,7 @@ class SmartAIChatbotApp:
                             accumulated.append(part)
                             ui_pending.append(part)
                             now = time.perf_counter()
+                            thought_timing.feed(part, now-start_time)
                             # Paint the first observed text and each selected
                             # handoff immediately, before advancing to execution.
                             if len(accumulated) == 1 or use_pro_branches or len(ui_pending) >= 8 or now-last_ui_flush >= 0.04:
@@ -6034,6 +6054,7 @@ class SmartAIChatbotApp:
                 if not _owns_request():
                     return
 
+                thought_timing.feed("", time.perf_counter()-start_time, final=True)
                 full_ans = "".join(accumulated)
                 if not use_pro_branches:
                     full_ans = full_ans.strip()
@@ -6090,8 +6111,14 @@ class SmartAIChatbotApp:
                 # display segments must not rewrite literal tags in tool arguments.
                 from core.gui_thinking import completed_display_segments, render_segments, transcript_payload
                 segments = completed_display_segments(full_ans, starts_in_thought=initial_thinking)
-                origin_history.append({"role": "assistant", "content": full_ans} if use_pro_branches
-                                      else transcript_payload(segments))
+                thought_durations = thought_timing.durations(segments)
+                if use_pro_branches:
+                    payload = {"role": "assistant", "content": full_ans}
+                    if thought_durations:
+                        payload["display_thought_durations"] = thought_durations
+                else:
+                    payload = transcript_payload(segments, thought_durations=thought_durations)
+                origin_history.append(payload)
 
                 def _finalize_ai_msg(dur=duration_s):
                     stream = self.chat_stream
@@ -6109,7 +6136,7 @@ class SmartAIChatbotApp:
                             stream.insert("end", pro_summary + "\n\n", "ai_msg")
                         # Reuse IDs and expansion states. A completed thought the
                         # user reopened must stay open when the answer finishes.
-                        render_segments(self, segments, duration_s=dur, existing_ids=live_think_ids)
+                        render_segments(self, segments, thought_durations=thought_durations, existing_ids=live_think_ids)
                         stream.insert("end", "\n" + stats_footer + "\n\n", "reply_stats")
                     except Exception:
                         import logging
@@ -6156,7 +6183,7 @@ class SmartAIChatbotApp:
                         self.chat_stream.configure(state="disabled")
                     self._scroll_chat_to_bottom()
                 _post(0, _finish_failed_thought)
-            _post(0, lambda em=err_msg: self._append_ai_message(f"⚠️ Error executing query: {em}"))
+            _post(0, lambda em=err_msg: self._append_ai_message(f"⚠️ Error executing query: {em}", studio_status=True))
 
         finally:
             _post(0, lambda: self._set_generating_state(False))

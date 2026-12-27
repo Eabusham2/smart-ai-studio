@@ -10,11 +10,13 @@ output-cap authority.
 """
 from __future__ import annotations
 
+from core.context_memory import is_studio_status
+
 
 def structured_server_prompt(controller, prompt, history):
     # The server owns its chat template. Never guess or wrap this a second time.
-    messages = [{key: value for key, value in turn.items() if key != "display_thoughts"}
-                for turn in (history or [])]
+    messages = [{key: value for key, value in turn.items() if key not in {"display_thoughts", "display_thought_durations", "studio_status"}}
+                for turn in (history or []) if not is_studio_status(turn)]
     if (not messages or messages[-1].get("role") != "user"
             or messages[-1].get("content") != prompt):
         messages.append({"role": "user", "content": prompt})
@@ -37,8 +39,8 @@ def install(cls) -> None:
             # before the legacy native-only whitespace/warning filters below.
             # GUI-only collapsible reasoning is persisted with a transcript,
             # but is never a model/API field. Preserve all real message fields.
-            messages = [{key: value for key, value in turn.items() if key != "display_thoughts"}
-                        for turn in (history or [])]
+            messages = [{key: value for key, value in turn.items() if key not in {"display_thoughts", "display_thought_durations", "studio_status"}}
+                        for turn in (history or []) if not is_studio_status(turn)]
             if (not messages or messages[-1].get("role") != "user"
                     or messages[-1].get("content") != prompt):
                 messages.append({"role": "user", "content": prompt})
@@ -55,6 +57,8 @@ def install(cls) -> None:
         tok = getattr(selected, "tokenizer", None) or getattr(self, "tokenizer", None)
         messages = []
         for turn in (history or []):
+            if is_studio_status(turn):
+                continue
             role = str(turn.get("role", "user"))
             content = str(turn.get("content", "")).strip()
             if not content:

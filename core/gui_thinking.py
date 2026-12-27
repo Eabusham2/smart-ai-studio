@@ -6,6 +6,7 @@ thinking section. Ordinary prose is never guessed to be private reasoning.
 from __future__ import annotations
 
 import re
+import math
 
 
 _PAIRS = (
@@ -178,11 +179,66 @@ def starts_in_thinking(engine, info=None):
         return False
 
 
+def thought_duration(value):
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0 else None
+
+
+def thought_title(duration):
+    duration = thought_duration(duration)
+    if duration is None:
+        return "Thought (time unavailable)"
+    if duration < .1:
+        return "Thought for <0.1s"
+    return f"Thought for {duration:.1f}s"
+
+
+class ThinkingTiming:
+    """Capture reasoning boundary timestamps on the inference thread, not Tk."""
+    def __init__(self, starts_in_thought=False):
+        self.parser = ReasoningParser(starts_in_thought)
+        self.started = 0.0 if starts_in_thought else None
+        self.text = ""
+        self.prefix = ""
+        self.seen_control = False
+        self.completed = []
+        self.previous = 0.0
+
+    def feed(self, text, elapsed_s, *, final=False):
+        elapsed = max(self.previous, float(elapsed_s))
+        for kind, value in self.parser.feed(text, final=final):
+            if kind == "open":
+                if self.started is None:
+                    self.started = self.previous
+                self.text = ""
+                self.seen_control = True
+            elif kind == "thought":
+                self.text += value
+            elif kind == "close" and self.started is not None:
+                self.completed.append((self.text, max(0.0, elapsed-self.started)))
+                self.started = None
+            elif kind == "text" and not self.seen_control:
+                self.prefix += value
+            elif kind == "close_unopened" and not self.seen_control:
+                self.completed.append((self.prefix, elapsed))
+                self.seen_control = True
+        self.previous = elapsed
+
+    def durations(self, segments):
+        remaining = list(self.completed)
+        result = []
+        for thought, text in segments:
+            if not thought:
+                continue
+            match = next((i for i, (body, _) in enumerate(remaining) if body.strip() == text.strip()), None)
+            result.append(remaining.pop(match)[1] if match is not None else None)
+        return result
+
+
 def _label(app, thought_id):
     meta = app.thinking_meta[thought_id]
     expanded = app.thinking_expanded[thought_id]
     arrow, action = ("▼", "Collapse") if expanded else ("▶", "Expand")
-    title = "Thinking…" if meta.get("live") else f"Thought for {meta.get('duration_s', 0.0):.1f}s"
+    title = "Thinking…" if meta.get("live") else thought_title(meta.get("duration_s"))
     tokens = meta.get("tokens")
     hint = f" ({tokens} tokens)" if type(tokens) is int and tokens >= 0 else ""
     return f"  {arrow} 💭 {title}{hint}{meta.get('speed_str', '')} [Click to {action}]  "
@@ -201,14 +257,14 @@ def update_thought(app, thought_id):
     stream.tag_configure(f"tag_body_{thought_id}", elide=not app.thinking_expanded[thought_id])
 
 
-def add_thought(app, content="", *, duration_s=0.0, live=False, thought_id=None, expanded=None):
+def add_thought(app, content="", *, duration_s=None, live=False, thought_id=None, expanded=None):
     stream = app.chat_stream
     if thought_id is None:
         app._think_counter += 1
         thought_id = f"think_{app._think_counter}"
     app.thinking_cache[thought_id] = content
     app.thinking_expanded[thought_id] = bool(live) if expanded is None else bool(expanded)
-    app.thinking_meta[thought_id] = {"duration_s": float(duration_s), "tokens": None,
+    app.thinking_meta[thought_id] = {"duration_s": thought_duration(duration_s), "tokens": None,
                                    "speed_str": "", "live": bool(live), "stream": stream}
     tag, body = f"tag_btn_{thought_id}", f"tag_body_{thought_id}"
     stream.insert("end", _label(app, thought_id), ("think_dropdown_btn", tag))
@@ -232,11 +288,13 @@ class ThinkingStream:
         self.parser = ReasoningParser(starts_in_thought)
         self.ids = []
         self.active_id = None
+        self.started = None
 
     def feed(self, text, elapsed_s=0.0, *, final=False):
         app, stream = self.app, self.app.chat_stream
         for kind, value in self.parser.feed(text, final=final):
             if kind == "open":
+                self.started = float(elapsed_s)
                 self.active_id = add_thought(app, live=True)
                 self.ids.append(self.active_id)
             elif kind == "thought":
@@ -245,7 +303,7 @@ class ThinkingStream:
                 stream.insert(f"thought_end_{tid}", value, ("think_body", f"tag_body_{tid}"))
             elif kind == "close" and self.active_id is not None:
                 tid = self.active_id
-                app.thinking_meta[tid].update(live=False, duration_s=float(elapsed_s))
+                app.thinking_meta[tid].update(live=False, duration_s=max(0.0, float(elapsed_s)-(self.started or 0.0)))
                 app.thinking_expanded[tid] = False
                 update_thought(app, tid)
                 stream.mark_unset(f"thought_end_{tid}")
@@ -254,12 +312,17 @@ class ThinkingStream:
                 stream.insert("end", value, "ai_msg")
 
 
-def transcript_payload(segments):
+def transcript_payload(segments, *, thought_durations=None):
     """Keep display reasoning outside the answer passed back to the model."""
     content, thoughts = "", []
+    times = iter(thought_durations or ())
     for is_thought, value in segments:
         if is_thought:
-            thoughts.append({"offset": len(content), "text": value})
+            entry = {"offset": len(content), "text": value}
+            duration = thought_duration(next(times, None))
+            if duration is not None:
+                entry["duration_s"] = duration
+            thoughts.append(entry)
         else:
             content += value
     result = {"role": "assistant", "content": content}
@@ -282,9 +345,10 @@ def transcript_segments(turn):
     return result
 
 
-def render_segments(app, segments, *, duration_s=0.0, existing_ids=(), open_canvas=False):
+def render_segments(app, segments, *, duration_s=None, thought_durations=None, existing_ids=(), open_canvas=False):
     """Final/replayed markup shares the same stable thinking-button behavior."""
     available = list(existing_ids)
+    times = iter(thought_durations or ())
     stream = app.chat_stream
     for is_thought, value in segments:
         if is_thought:
@@ -295,7 +359,8 @@ def render_segments(app, segments, *, duration_s=0.0, existing_ids=(), open_canv
             if tid is not None:
                 available.remove(tid)
             expanded = app.thinking_expanded.get(tid, False) if tid else False
-            duration = app.thinking_meta.get(tid, {}).get("duration_s", duration_s) if tid else duration_s
+            measured = thought_duration(next(times, None))
+            duration = measured if measured is not None else (app.thinking_meta.get(tid, {}).get("duration_s", duration_s) if tid else duration_s)
             add_thought(app, value, duration_s=duration, thought_id=tid, expanded=expanded)
             continue
         for index, part in enumerate(value.split("```")):

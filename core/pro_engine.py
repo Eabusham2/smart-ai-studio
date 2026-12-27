@@ -949,6 +949,7 @@ class ProReasoningEngine:
 
     def _format_prompt_with_history(self, prompt: str, history: Optional[List[Dict[str, str]]] = None) -> str:
         """Packs previous conversational turns within context window with dynamic RAM pressure scaling."""
+        from core.context_memory import is_studio_status
         controller = getattr(self, "controller_backend", None)
         if getattr(controller, "runtime", None) in {"eagle4", "qwen4_server"}:
             from core.full_context_hardening import structured_server_prompt
@@ -985,6 +986,8 @@ class ProReasoningEngine:
             try:
                 msgs = []
                 for turn in (history or []):
+                    if is_studio_status(turn):
+                        continue
                     r = turn.get("role", "user")
                     c = turn.get("content", "").strip()
                     if c and "weights are not" not in c and "Click '⬇️" not in c:
@@ -1001,6 +1004,8 @@ class ProReasoningEngine:
         retained_turns = []
         curr_chars = 0
         for item in reversed(history[:-1]):
+            if is_studio_status(item):
+                continue
             role = item.get("role", "user")
             content = item.get("content", "").strip()
             # Prevent poisoning model with previous warning messages
