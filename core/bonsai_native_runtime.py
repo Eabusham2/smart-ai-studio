@@ -103,6 +103,49 @@ ARTIFACTS = {
     }
 }
 _INSTALL_LOCK = threading.Lock()
+COMPACT_SYCL_DLL_SHA256 = "190b07a8df924fcd68b321396c6bbaa0a319320b20f2db5290d4b75652ad3ba7"
+COMPACT_SYCL_DIR = "bin-win-sycl-compact-x64"
+
+
+def available_ram_gib():
+    try:
+        import psutil
+        return psutil.virtual_memory().available / (1024 ** 3)
+    except (ImportError, OSError, AttributeError):
+        return 0.0
+
+
+def verified_compact_sycl_server(original, cancelled=None):
+    """Optional local overlay; only the measured single Arc 140V is admitted."""
+    if (platform.system() != "Windows" or platform.machine().lower() not in {"x86_64", "amd64"}
+            or not is_managed_auto_sycl_server(original)):
+        return None
+    original = Path(original).resolve()
+    candidate = original.parent.with_name(COMPACT_SYCL_DIR) / original.name
+    if not candidate.is_file() or not candidate.with_name("ggml-sycl.dll").is_file():
+        return None
+    try:
+        _check_cancelled(cancelled)
+        if sha256_file(str(candidate.with_name("ggml-sycl.dll")), cancelled) != COMPACT_SYCL_DLL_SHA256:
+            raise ValueError("Compact SYCL DLL checksum mismatch")
+        # The experiment changes exactly one DLL; require the original server
+        # and every co-located native dependency to have identical bytes.
+        for original_file in original.parent.iterdir():
+            if original_file.is_file() and original_file.suffix.lower() in {".dll", ".exe", ".spv"} and original_file.name != "ggml-sycl.dll":
+                candidate_file = candidate.parent / original_file.name
+                if (not candidate_file.is_file()
+                        or sha256_file(str(candidate_file), cancelled) != sha256_file(str(original_file), cancelled)):
+                    raise ValueError("Compact SYCL base runtime mismatch: " + original_file.name)
+        output = _probe_sycl(str(candidate), cancelled)
+        devices = re.findall(r"(?im)^\s*SYCL[\w.-]*:\s*([^\n]+)", output)
+        if len(devices) != 1 or not re.match(r"Intel\(R\) Arc\(TM\) 140V GPU(?:\s|$)", devices[0], re.I):
+            return None
+        return str(candidate)
+    except (OSError, ValueError, RuntimeError) as exc:
+        _check_cancelled(cancelled)
+        logging.getLogger(__name__).warning("Optional compact SYCL unavailable: %s", exc)
+        return None
+
 
 
 def _requested_variant():
@@ -242,6 +285,7 @@ def _probe_sycl(server, cancelled):
     output = (result.stdout or "") + "\n" + (result.stderr or "")
     if result.returncode or not re.search(r"(?im)^\s*SYCL[\w.-]*:\s*[^\n]*Intel[^\n]*(?:GPU|Arc|Graphics)", output):
         raise RuntimeError("Bonsai SYCL has no verified Intel GPU device; install Intel GPU drivers and matching oneAPI runtime prerequisites, then retry or choose Vulkan")
+    return output
 
 
 def _probe_cuda(server, cancelled):

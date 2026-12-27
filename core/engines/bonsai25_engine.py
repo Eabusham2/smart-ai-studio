@@ -18,7 +18,8 @@ import time
 
 from config.bonsai_models import (GGUF_MTP_HASHES, MMPROJ_SHA256,
                                   BONSAI25_DEFAULT_DRAFT_TOKENS, BONSAI25_DEFAULT_DRAFT_PMIN_PERCENT)
-from core.bonsai_native_runtime import ensure_bonsai_server, is_managed_auto_sycl_server
+from core.bonsai_native_runtime import (ensure_bonsai_server, is_managed_auto_sycl_server,
+                                        available_ram_gib, verified_compact_sycl_server)
 from core.engines.gguf_engine import GGUFReasoningBackend
 from core.engines.prism_speculative_engine import PrismSpeculativeReasoningBackend, _NativeModelProxy
 from core.speculative_runtime import SpeculativePlan, sha256_file
@@ -56,7 +57,14 @@ class _BonsaiModelProxy(_NativeModelProxy):
 
     def create_chat_completion(self, **payload):
         payload.setdefault("stream", False)
-        return self.backend._request("/v1/chat/completions", payload, timeout=1800.0)
+        messages = payload.get("messages") or []
+        with self.backend._io_lock:
+            if self.backend._compact_text_only and any(
+                    isinstance(part, dict) and part.get("type") in {"image_url", "input_image", "video_url"}
+                    for message in messages if isinstance(message, dict)
+                    for part in (message.get("content") if isinstance(message.get("content"), list) else [])):
+                self.backend._switch_to_vulkan()
+            return self.backend._request("/v1/chat/completions", payload, timeout=1800.0)
 
 
 class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
@@ -84,6 +92,11 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         self._load_cancel_request = None
         self._cleanup_thread = None
         self._last_cache_prompt_requested = False
+        self._compact_candidate = None
+        self._compact_text_only = False
+        self._sycl_guard_stop = None
+        self._sycl_guard_thread = None
+        self._sycl_memory_pressure = False
         defaults = {"top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0}
         defaults.update(kwargs.pop("sampling_defaults", {}) or {})
         super().__init__(model_path, server_path or "unprepared-bonsai-server",
@@ -169,6 +182,18 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         self._tune_devices = None
         self._last_native_load_seconds = None
 
+    def _compact_eligible(self):
+        return (self._managed_server and self.mode in {"auto", "mtp"}
+                and self.n_ctx == 65536 and self.n_gpu_layers == -1
+                and self.max_draft_tokens in {None, 4}
+                and any(self.model_path.endswith(name) for name, digest in GGUF_MTP_HASHES.items()
+                        if digest in _PTQ1_HASHES))
+
+    def _use_compact(self):
+        self.server_path = self._compact_candidate
+        self._compact_text_only = True
+        self._reset_native_profile(use_cache=False)
+
     def _load_selected_model(self, cancelled):
         # A failed startup cleans up via unload_model(), which sets the normal
         # generation cancellation event. Track real external cancellation
@@ -184,6 +209,8 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
 
         try:
             self._raw_t2_disabled = False
+            self._compact_candidate = None
+            self._compact_text_only = False
             self._managed_runtime_verified = False
             if self._managed_server:
                 try:
@@ -193,6 +220,16 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
                     self.last_error = str(exc)
                     return False
             self._reset_native_profile(use_cache=True)
+            if self._compact_eligible() and is_managed_auto_sycl_server(self.server_path):
+                self._compact_candidate = verified_compact_sycl_server(self.server_path, install_cancelled)
+                if self._compact_candidate:
+                    free = available_ram_gib()
+                    if free < 18.9:
+                        self.server_path = ensure_bonsai_server(install_cancelled, prefer_sycl=False)
+                    elif free < 20.5:
+                        # Avoid the known transient expansion when current
+                        # headroom is marginal; preserve the entire context.
+                        self._use_compact()
             loaded = super()._load_selected_model(was_cancelled)
             if not loaded and self._startup_retryable and self._raw_t2_auto and not was_cancelled():
                 # Retry the same SYCL runtime once without our automatic
@@ -202,19 +239,26 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
                 self._reset_native_profile(use_cache=True)
                 self._cancelled.clear()
                 loaded = super()._load_selected_model(was_cancelled)
-            if not loaded and self._startup_retryable and self._cached_profile and not was_cancelled():
+            if not loaded and self._startup_retryable and self._cached_profile and not self._sycl_memory_pressure and not was_cancelled():
                 # A cached profile may become infeasible under live memory
                 # pressure. Retry the baseline once, never swap artifacts.
                 self._reset_native_profile(use_cache=False)
                 self._cancelled.clear()
                 loaded = super()._load_selected_model(was_cancelled)
             if (not loaded and self._startup_retryable and not was_cancelled()
-                    and self._managed_server and is_managed_auto_sycl_server(self.server_path)):
+                    and self._compact_candidate and not self._compact_text_only
+                    and is_managed_auto_sycl_server(self.server_path) and available_ram_gib() >= 18.9):
+                self._use_compact()
+                self._cancelled.clear()
+                loaded = super()._load_selected_model(was_cancelled)
+            if (not loaded and self._startup_retryable and not was_cancelled()
+                    and self._managed_server and (self._compact_text_only or is_managed_auto_sycl_server(self.server_path))):
                 sycl_error = self.last_error
                 # Same model/context/artifacts, one alternate runtime on AUTO
                 # only. Failed preflight, explicit settings and cancellation
                 # never enter this branch. The preceding attempt is unloaded.
                 logging.getLogger(__name__).warning("Bonsai AUTO SYCL startup failed; retrying Vulkan: %s", sycl_error)
+                self._compact_text_only = False
                 self._reset_native_profile(use_cache=True)
                 self._cancelled.clear()
                 try:
@@ -243,6 +287,29 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
     def _start_verified_server(self, cancelled_now, *, startup_timeout=180.0):
         started = time.monotonic()
         self._startup_retryable = False
+        self._sycl_memory_pressure = False
+        if self._compact_candidate and (self._compact_text_only or is_managed_auto_sycl_server(self.server_path)):
+            stop = threading.Event()
+            self._sycl_guard_stop = stop
+            def guard():
+                process = None
+                while not stop.wait(0.10):
+                    if process is None:
+                        process = self._process
+                        if process is None:
+                            continue
+                    if self._process is not process or process.poll() is not None:
+                        return
+                    free = available_ram_gib()
+                    if free < 1.4:
+                        self._sycl_memory_pressure = True
+                        try:
+                            process.terminate()
+                        except OSError:
+                            pass
+                        return
+            self._sycl_guard_thread = threading.Thread(target=guard, daemon=True)
+            self._sycl_guard_thread.start()
         try:
             result = super()._start_verified_server(cancelled_now, startup_timeout=startup_timeout)
         except Exception:
@@ -293,7 +360,9 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
             if "--spec-draft-p-min" in command:
                 encoded = profile.get("bonsai_draft_pmin_pct", BONSAI25_DEFAULT_DRAFT_PMIN_PERCENT + 1)
                 command[command.index("--spec-draft-p-min") + 1] = format((encoded - 1) / 100, ".2g")
-        if self.mmproj_path:
+        if self._compact_text_only:
+            command += ["--no-mmproj", "--fit", "off"]
+        elif self.mmproj_path:
             command += ["--mmproj", self.mmproj_path]
         return command
 
@@ -341,7 +410,15 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
                     iterator.close()
 
             try:
-                yield from relay()
+                for attempt in range(3):
+                    try:
+                        yield from relay()
+                        break
+                    except (RuntimeError, OSError):
+                        if (attempt == 2 or emitted or not self._sycl_memory_pressure or self._cancelled.is_set()
+                                or self._external_cancelled(cancelled)):
+                            raise
+                        self._switch_to_vulkan(cancelled, allow_compact=True)
                 generation = self.last_generation
                 timings = generation.get("timings") or {}
                 cache_n = timings.get("cache_n")
@@ -386,6 +463,10 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         return super().cancel_generation()
 
     def _unload_locked(self):
+        if self._sycl_guard_stop is not None:
+            self._sycl_guard_stop.set()
+        self._sycl_guard_stop = None
+        self._sycl_guard_thread = None
         previous = self._cleanup_thread
         self._cleanup_thread = threading.get_ident()
         try:
@@ -393,9 +474,51 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         finally:
             self._cleanup_thread = previous
 
+    def _switch_to_vulkan(self, cancelled=None, *, allow_compact=False):
+        """Unload the owned worker; optionally try compact before projected Vulkan."""
+        if self._external_cancelled(cancelled):
+            raise RuntimeError("Native request cancelled")
+        request = threading.Event()
+        previous = self._load_cancel_request
+        self._load_cancel_request = request
+        def cancelled_now():
+            return request.is_set() or self._external_cancelled(cancelled)
+        try:
+            was_compact = self._compact_text_only
+            self._unload_locked()
+            if cancelled_now():
+                raise RuntimeError("Native request cancelled")
+            if (allow_compact and not was_compact and self._compact_candidate
+                    and available_ram_gib() >= 18.9):
+                self._use_compact()
+                self._cancelled.clear()
+                try:
+                    self.preflight(cancelled_now)
+                    self._start_verified_server(cancelled_now)
+                    self._install_proxy()
+                    return
+                except Exception:
+                    self._unload_locked()
+                    if cancelled_now():
+                        raise
+            self._compact_text_only = False
+            self._reset_native_profile(use_cache=True)
+            self._cancelled.clear()
+            self.server_path = ensure_bonsai_server(cancelled_now, prefer_sycl=False)
+            self.preflight(cancelled_now)
+            self._start_verified_server(cancelled_now)
+            self._install_proxy()
+        except BaseException:
+            self._unload_locked()
+            raise
+        finally:
+            self._load_cancel_request = previous
+
     def prepare_request(self):
         """Reset a completed cancellation before template/tokenizer API calls."""
         with self._io_lock:
+            if self._sycl_memory_pressure and self._process is not None and self._process.poll() is not None:
+                self._switch_to_vulkan(allow_compact=True)
             if not self.is_loaded or self._process is None or self._process.poll() is not None:
                 raise RuntimeError("The selected Bonsai server is not running")
             self._cancelled.clear()
@@ -431,6 +554,8 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
 
     def review_media_input(self, path, kind, prompt=""):
         with self._io_lock:
+            if self._compact_text_only:
+                self._switch_to_vulkan()
             self.prepare_request()
             try:
                 return GGUFReasoningBackend.review_media_input(self, path, kind, prompt)
