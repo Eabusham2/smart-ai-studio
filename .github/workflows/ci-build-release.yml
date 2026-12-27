@@ -347,7 +347,7 @@ jobs:
               // must match exactly, so package-only fixes do not recompile Pro.
               const {data:toolFiles} = await github.rest.git.getTree({owner,repo,tree_sha:toolTree.sha});
               if (toolFiles.truncated || !toolFiles.tree.some(entry => entry.path === 'build_release_package.py' && entry.type === 'blob')) throw Error('Unverifiable tool tree');
-              const compiledInputs = toolFiles.tree.filter(entry => entry.path !== 'build_release_package.py')
+              const compiledInputs = toolFiles.tree.filter(entry => !['build_release_package.py','build_incremental_packages.py','verify_release_packages.py'].includes(entry.path))
                 .map(({path,type,mode,sha}) => ({path,type,mode,sha})).sort((a,b) => a.path.localeCompare(b.path));
               if (!compiledInputs.length || compiledInputs.some(entry => !/^[a-f0-9]{40}$/.test(entry.sha))) throw Error('Unverifiable tool entries');
               return JSON.stringify([compiledInputs, media.sha]);
@@ -1215,6 +1215,11 @@ jobs:
           else
             python tools/build_release_package.py --target "${{ matrix.target }}" --output release-packages
           fi
+      - name: Create verified optional incremental download assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python -m tools.build_incremental_packages release-packages --target "${{ matrix.target }}" --commit "$GITHUB_SHA" --optional
       - uses: actions/upload-artifact@v4
         with:
           name: SmartAI-ready-${{ matrix.target }}
@@ -1409,7 +1414,7 @@ jobs:
             const manifest = JSON.parse(await fs.readFile('release-assets.json', 'utf8'));
             const expected = manifest.assets;
             if (manifest.schema !== 1 || manifest.commit !== context.sha || !Array.isArray(expected) ||
-                expected.length < 10 || expected.length > 19 || new Set(expected.map(item => item.name)).size !== expected.length) {
+                expected.length < 10 || expected.length > 31 || new Set(expected.map(item => item.name)).size !== expected.length) {
               throw new Error('Invalid canonical release asset manifest.');
             }
             let release;

@@ -292,3 +292,25 @@ def test_windows_large_cuda_portable_has_verified_split_download(tmp_path):
     assert 'Get-FileHash' in helper.read_text()
     notes = render_notes('Eabusham2/smart-ai-studio', SHA, 'v2.3.10', Path('docs/releases'), root)
     assert 'Download-SmartAI-Windows.ps1' in notes
+
+def test_verified_optional_incremental_assets_do_not_replace_full_installers(tmp_path):
+    from tools.build_incremental_packages import emit_incremental_assets
+    root=tmp_path/'dist'
+    package_fixture(root,split_linux=False)
+    target='Windows-x86_64'
+    for kind in ('portable','Setup'):
+        path=root/f'SmartAI-{target}-{kind}.zip'
+        with zipfile.ZipFile(path,'w') as z:
+            z.writestr('SmartAI-Windows/app.py',b'new')
+    receipt=root/f'SmartAI-{target}.receipt.json'
+    value=json.loads(receipt.read_text())
+    value['files']=[file_record(root/row['name']) for row in value['files']]
+    receipt.write_text(json.dumps(value))
+    emit_incremental_assets(root,target,SHA)
+    result=verify(root,SHA,include_installer=True)
+    names={row['name'] for row in result}
+    assert f'SmartAI-{target}-portable.zip' in names
+    assert f'SmartAI-{target}-portable.inventory.json.gz' in names
+    (root/f'SmartAI-{target}-portable.zip').unlink()
+    with pytest.raises(RuntimeError,match='missing'):
+        verify(root,SHA,include_installer=True)

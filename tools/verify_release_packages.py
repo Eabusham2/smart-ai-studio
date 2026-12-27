@@ -2,6 +2,8 @@
 from pathlib import Path
 import argparse
 import hashlib
+import gzip
+import importlib.util
 import json
 import re
 import stat
@@ -13,7 +15,7 @@ INSTALLER = 'Install-SmartAI-macOS-Full.zip'
 INSTALLER_COMMAND = 'Install-SmartAI-macOS-Full.command'
 LINUX_DOWNLOADER = 'Download-SmartAI-Linux.sh'
 WINDOWS_DOWNLOADER = 'Download-SmartAI-Windows.ps1'
-MAX_RELEASE_ASSETS = 19
+MAX_RELEASE_ASSETS = 31
 HASH = re.compile(r'^[a-f0-9]{64}$')
 
 
@@ -24,6 +26,70 @@ def file_record(path):
         for block in iter(lambda: source.read(8 * 1024 * 1024), b''):
             h.update(block)
     return {'name': path.name, 'size': path.stat().st_size, 'sha256': h.hexdigest()}
+
+
+def optional_asset_names(record, target, commit):
+    names=set()
+    kinds={'portable','setup'}
+    inventories=record.get('inventories',[])
+    incrementals=record.get('incremental',[])
+    if not isinstance(inventories,list) or not isinstance(incrementals,list):
+        raise RuntimeError('Invalid incremental metadata')
+    for rows,inventory in ((inventories,True),(incrementals,False)):
+        seen=set()
+        for row in rows:
+            if not isinstance(row,dict) or row.get('package_kind') not in kinds or row['package_kind'] in seen:
+                raise RuntimeError('Invalid incremental asset metadata')
+            kind=row['package_kind'];seen.add(kind)
+            if inventory:
+                name=f'SmartAI-{target}-{kind}.inventory.json.gz'
+            else:
+                base=row.get('base_commit','')
+                if not isinstance(base,str) or not re.fullmatch(r'[a-f0-9]{40}',base) or base==commit:
+                    raise RuntimeError('Invalid incremental base identity')
+                name=f'SmartAI-{target}-{kind}-from-{base}.delta.zip'
+                if not any(item.get('package_kind')==kind for item in inventories):
+                    raise RuntimeError('Incremental asset requires target inventory')
+            if row.get('name')!=name or name in names:
+                raise RuntimeError('Invalid incremental asset name')
+            names.add(name)
+    return names
+
+
+def verify_incremental_assets(root,record,target,commit):
+    spec=importlib.util.spec_from_file_location('_package_delta_verify',Path(__file__).resolve().parents[1]/'core/package_delta.py')
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    manifests={}
+    for row in record.get('inventories',[]):
+        with gzip.open(root/row['name'],'rb') as src:
+            raw=src.read(module.MAX_MANIFEST+1)
+        if len(raw)>module.MAX_MANIFEST:raise RuntimeError('Oversized inventory')
+        inventory=json.loads(raw)
+        module._validate(inventory,target,row['package_kind'],commit)
+        manifests[row['package_kind']]=inventory
+    for row in record.get('incremental',[]):
+        with zipfile.ZipFile(root/row['name']) as archive:
+            infos=archive.infolist();names={i.filename:i for i in infos}
+            info=names.get('manifest.json')
+            if not info or info.file_size>module.MAX_MANIFEST or len(infos)!=len(names):
+                raise RuntimeError('Invalid delta archive')
+            patch=json.loads(archive.read(info))
+            inventory=manifests[row['package_kind']]
+            if patch.get('schema')!=1 or patch.get('base_commit')!=row['base_commit'] or patch.get('target')!=inventory:
+                raise RuntimeError('Delta identity mismatch')
+            changed=patch.get('changed')
+            if not isinstance(changed,list) or any(not isinstance(n,str) or n not in inventory['files'] for n in changed) or len(set(changed))!=len(changed):
+                raise RuntimeError('Invalid delta members')
+            if set(names)!={'manifest.json',*('files/'+n for n in changed)}:
+                raise RuntimeError('Unexpected delta members')
+            for name in changed:
+                item=inventory['files'][name];member=names['files/'+name]
+                if member.file_size!=item['size'] or stat.S_IFMT(member.external_attr>>16) not in (0,stat.S_IFREG):
+                    raise RuntimeError('Invalid delta member size/type')
+                digest=hashlib.sha256()
+                with archive.open(member) as stream:
+                    for block in iter(lambda:stream.read(1024*1024),b''):digest.update(block)
+                if digest.hexdigest()!=item['sha256']:raise RuntimeError('Delta member hash mismatch')
 
 
 def verify(root, commit, *, include_installer=False, require_cuda=False):
@@ -57,7 +123,8 @@ def verify(root, commit, *, include_installer=False, require_cuda=False):
             raise RuntimeError('Package files missing: ' + target)
         portable = f'SmartAI-{target}-portable.zip'
         setup = f'SmartAI-{target}-Setup.zip'
-        allowed = {portable, setup}
+        optional = optional_asset_names(record, target, commit)
+        allowed = {portable, setup, *optional}
         downloader = LINUX_DOWNLOADER if target.startswith('Linux') else WINDOWS_DOWNLOADER if target.startswith('Windows') else None
         if downloader:
             allowed.update({portable + '.parts.json', downloader})
@@ -83,6 +150,11 @@ def verify(root, commit, *, include_installer=False, require_cuda=False):
                 raise RuntimeError('Package hash mismatch: ' + name)
             rows[name] = item
             expected.append(actual)
+        if not optional.issubset(names):
+            raise RuntimeError("Optional package asset missing")
+        if optional:
+            verify_incremental_assets(root,record,target,commit)
+        names -= optional
         if setup not in names:
             raise RuntimeError('Both portable and setup packages are required: ' + target)
         if portable in names:
