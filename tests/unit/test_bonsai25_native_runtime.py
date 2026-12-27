@@ -379,17 +379,17 @@ def test_cuda_auto_probe_and_vulkan_fallback(machine, monkeypatch):
         runtime.ensure_bonsai_server()
 
 
-@pytest.mark.parametrize("free,fail_full,cap,expected", [
-    (20.7, False, None, ["sycl"]),
-    (20.7, True, None, ["sycl", "compact"]),
+@pytest.mark.parametrize("free,fail_compact,cap,expected", [
+    (20.7, False, None, ["compact"]),
+    (20.7, True, None, ["compact", "vulkan"]),
     (19.2, False, None, ["compact"]),
     (18.0, False, None, ["vulkan"]),
-    (19.2, False, 21.0, ["sycl"]),
-    (18.0, True, 21.0, ["sycl", "compact"]),
-    (.4, False, 25.0, ["sycl"]),
-    (.4, True, 25.0, ["sycl", "compact"]),
+    (19.2, False, 21.0, ["compact"]),
+    (18.0, True, 21.0, ["compact", "vulkan"]),
+    (.4, False, 25.0, ["compact"]),
+    (.4, True, 25.0, ["compact", "vulkan"]),
 ])
-def test_compact_fallback_order_and_headroom(machine, monkeypatch, tmp_path, free, fail_full, cap, expected):
+def test_compact_fallback_order_and_headroom(machine, monkeypatch, tmp_path, free, fail_compact, cap, expected):
     from config.bonsai_models import CRACK_GGUF_FILE
     from core.engines import bonsai25_engine as module
     from core.engines.prism_speculative_engine import PrismSpeculativeReasoningBackend
@@ -408,7 +408,7 @@ def test_compact_fallback_order_and_headroom(machine, monkeypatch, tmp_path, fre
     def start(self, cancelled_now, **kwargs):
         kind = names[self.server_path]
         starts.append(kind)
-        if kind == "sycl" and fail_full:
+        if kind == "compact" and fail_compact:
             raise RuntimeError("memory pressure")
         self.is_loaded = True
         return True
@@ -518,3 +518,28 @@ def test_emergency_kill_is_separate_from_cap_fallback(monkeypatch, tmp_path):
     monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(available=24*1024**2))
     assert backend._critical_host_stop()
     assert backend._compact_headroom_ok()  # not a routing threshold
+
+
+@pytest.mark.parametrize("supported,expected", [(True, "vulkan"), (False, "sycl")])
+def test_missing_compact_overlay_only_uses_full_on_unvalidated_devices(machine, monkeypatch, tmp_path, supported, expected):
+    from config.bonsai_models import CRACK_GGUF_FILE
+    from core.engines import bonsai25_engine as module
+    from core.engines.prism_speculative_engine import PrismSpeculativeReasoningBackend
+    monkeypatch.setattr(runtime, "get_portable_data_dir", lambda: str(tmp_path))
+    base = tmp_path / "bonsai_native" / runtime.RELEASE
+    sycl = str(base / "bin-win-sycl-x64" / "llama-server.exe")
+    vulkan = str(base / "bin-win-vulkan-x64" / "llama-server.exe")
+    monkeypatch.setattr(module, "ensure_bonsai_server", lambda cancelled, prefer_sycl=None: vulkan if prefer_sycl is False else sycl)
+    monkeypatch.setattr(module, "verified_compact_sycl_server", lambda *_: None)
+    monkeypatch.setattr(module, "compact_sycl_device_supported", lambda *_: supported)
+    monkeypatch.setattr(module.Bonsai25ReasoningBackend, "preflight", lambda *a, **k: None)
+    starts = []
+    def start(self, cancelled_now, **kwargs):
+        starts.append(self.server_path)
+        self.is_loaded = True
+        return True
+    monkeypatch.setattr(PrismSpeculativeReasoningBackend, "_start_verified_server", start)
+    backend = module.Bonsai25ReasoningBackend(str(tmp_path / CRACK_GGUF_FILE), mode="mtp", n_ctx=65536, n_gpu_layers=-1, memory_limit_gb=25)
+    assert backend.load_model()
+    assert starts == [vulkan if expected == "vulkan" else sycl]
+    backend.unload_model()

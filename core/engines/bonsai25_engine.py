@@ -20,7 +20,8 @@ import time
 from config.bonsai_models import (GGUF_MTP_HASHES, MMPROJ_SHA256,
                                   BONSAI25_DEFAULT_DRAFT_TOKENS, BONSAI25_DEFAULT_DRAFT_PMIN_PERCENT)
 from core.bonsai_native_runtime import (ensure_bonsai_server, is_managed_auto_sycl_server,
-                                        available_ram_gib, verified_compact_sycl_server)
+                                        available_ram_gib, verified_compact_sycl_server,
+                                        compact_sycl_device_supported)
 from core.engines.gguf_engine import GGUFReasoningBackend
 from core.engines.prism_speculative_engine import PrismSpeculativeReasoningBackend, _NativeModelProxy
 from core.speculative_runtime import SpeculativePlan, sha256_file
@@ -261,14 +262,18 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
             self._reset_native_profile(use_cache=True)
             if self._compact_eligible() and is_managed_auto_sycl_server(self.server_path):
                 self._compact_candidate = verified_compact_sycl_server(self.server_path, install_cancelled)
-                if self._compact_candidate and self._memory_cap_gib() is None:
-                    free = available_ram_gib()
-                    if free < 18.9:
-                        self.server_path = ensure_bonsai_server(install_cancelled, prefer_sycl=False)
-                    elif free < 20.5:
-                        # Avoid the known transient expansion when current
-                        # headroom is marginal; preserve the entire context.
+                # Measured Arc 140V PTQ1_0 MTP path: compact is the default;
+                # full SYCL is never loaded as an automatic alternate. If the
+                # attested overlay is absent or automatic headroom disallows
+                # it, use projected Vulkan. Other devices keep their supported
+                # runtime; do not assert compact compatibility without evidence.
+                if self._compact_candidate:
+                    if self._compact_headroom_ok():
                         self._use_compact()
+                    else:
+                        self.server_path = ensure_bonsai_server(install_cancelled, prefer_sycl=False)
+                elif compact_sycl_device_supported(self.server_path, install_cancelled):
+                    self.server_path = ensure_bonsai_server(install_cancelled, prefer_sycl=False)
             loaded = super()._load_selected_model(was_cancelled)
             if not loaded and self._startup_retryable and self._raw_t2_auto and not was_cancelled():
                 # Retry the same SYCL runtime once without our automatic
@@ -282,12 +287,6 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
                 # A cached profile may become infeasible under live memory
                 # pressure. Retry the baseline once, never swap artifacts.
                 self._reset_native_profile(use_cache=False)
-                self._cancelled.clear()
-                loaded = super()._load_selected_model(was_cancelled)
-            if (not loaded and self._startup_retryable and not was_cancelled()
-                    and self._compact_candidate and not self._compact_text_only
-                    and is_managed_auto_sycl_server(self.server_path) and self._compact_headroom_ok()):
-                self._use_compact()
                 self._cancelled.clear()
                 loaded = super()._load_selected_model(was_cancelled)
             if (not loaded and self._startup_retryable and not was_cancelled()
@@ -456,15 +455,15 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
                     iterator.close()
 
             try:
-                for attempt in range(3):
+                for attempt in range(2):
                     try:
                         yield from relay()
                         break
                     except (RuntimeError, OSError):
-                        if (attempt == 2 or emitted or not self._sycl_memory_pressure or self._cancelled.is_set()
+                        if (attempt == 1 or emitted or not self._sycl_memory_pressure or self._cancelled.is_set()
                                 or self._external_cancelled(cancelled)):
                             raise
-                        self._switch_to_vulkan(cancelled, allow_compact=True)
+                        self._switch_to_vulkan(cancelled)
                 generation = self.last_generation
                 timings = generation.get("timings") or {}
                 cache_n = timings.get("cache_n")
@@ -520,8 +519,8 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         finally:
             self._cleanup_thread = previous
 
-    def _switch_to_vulkan(self, cancelled=None, *, allow_compact=False):
-        """Unload the owned worker; optionally try compact before projected Vulkan."""
+    def _switch_to_vulkan(self, cancelled=None):
+        """Unload the owned worker and select projected Vulkan directly."""
         if self._external_cancelled(cancelled):
             raise RuntimeError("Native request cancelled")
         request = threading.Event()
@@ -530,23 +529,9 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         def cancelled_now():
             return request.is_set() or self._external_cancelled(cancelled)
         try:
-            was_compact = self._compact_text_only
             self._unload_locked()
             if cancelled_now():
                 raise RuntimeError("Native request cancelled")
-            if (allow_compact and not was_compact and self._compact_candidate
-                    and self._compact_headroom_ok()):
-                self._use_compact()
-                self._cancelled.clear()
-                try:
-                    self.preflight(cancelled_now)
-                    self._start_verified_server(cancelled_now)
-                    self._install_proxy()
-                    return
-                except Exception:
-                    self._unload_locked()
-                    if cancelled_now() or self._native_emergency_stop:
-                        raise
             self._compact_text_only = False
             self._reset_native_profile(use_cache=True)
             self._cancelled.clear()
@@ -564,7 +549,7 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         """Reset a completed cancellation before template/tokenizer API calls."""
         with self._io_lock:
             if self._sycl_memory_pressure and self._process is not None and self._process.poll() is not None:
-                self._switch_to_vulkan(allow_compact=True)
+                self._switch_to_vulkan()
             if not self.is_loaded or self._process is None or self._process.poll() is not None:
                 raise RuntimeError("The selected Bonsai server is not running")
             self._cancelled.clear()

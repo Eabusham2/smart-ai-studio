@@ -115,6 +115,20 @@ def available_ram_gib():
         return 0.0
 
 
+def compact_sycl_device_supported(original, cancelled=None):
+    """Identify the measured device even when the compact overlay is absent."""
+    if (platform.system() != "Windows" or platform.machine().lower() not in {"x86_64", "amd64"}
+            or not is_managed_auto_sycl_server(original)):
+        return False
+    try:
+        output = _probe_sycl(str(original), cancelled)
+        devices = re.findall(r"(?im)^\s*SYCL[\w.-]*:\s*([^\n]+)", output)
+        return len(devices) == 1 and bool(re.match(r"Intel\(R\) Arc\(TM\) 140V GPU(?:\s|$)", devices[0], re.I))
+    except (OSError, RuntimeError, ValueError):
+        _check_cancelled(cancelled)
+        return False
+
+
 def verified_compact_sycl_server(original, cancelled=None):
     """Optional local overlay; only the measured single Arc 140V is admitted."""
     if (platform.system() != "Windows" or platform.machine().lower() not in {"x86_64", "amd64"}
