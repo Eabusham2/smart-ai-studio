@@ -98,6 +98,7 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         self._sycl_guard_stop = None
         self._sycl_guard_thread = None
         self._sycl_memory_pressure = False
+        self._native_emergency_stop = False
         defaults = {"top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0}
         defaults.update(kwargs.pop("sampling_defaults", {}) or {})
         super().__init__(model_path, server_path or "unprepared-bonsai-server",
@@ -202,12 +203,12 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0 else None
 
     def _compact_headroom_ok(self):
-        return available_ram_gib() >= (1.0 if self._memory_cap_gib() is not None else 18.9)
+        return self._memory_cap_gib() is not None or available_ram_gib() >= 18.9
 
     def _memory_guard_reason(self, *, sycl):
         cap = self._memory_cap_gib()
-        if (sycl or cap is not None) and available_ram_gib() < (1.0 if cap is not None else 1.4):
-            return "Emergency host RAM reserve reached"
+        if cap is None and sycl and available_ram_gib() < 1.4:
+            return "Automatic host RAM reserve reached"
         if cap is not None:
             from core.memory_watchdog import SystemMemoryWatchdog
             try:
@@ -219,6 +220,18 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
             if stats["total_allocated_bytes"] >= cap * 1024**3:
                 return f"Studio memory cap of {cap:g} GiB reached"
         return None
+
+    def _critical_host_stop(self):
+        # The user previously requested a hard emergency kill below 25 MiB.
+        # This stops the owned worker outright; it never selects a fallback.
+        # Ordinary free-RAM pressure is deliberately ignored with a cap on.
+        if self._memory_cap_gib() is None:
+            return False
+        try:
+            import psutil
+            return psutil.virtual_memory().available < 25 * 1024**2
+        except (ImportError, OSError, AttributeError):
+            return False
 
     def _load_selected_model(self, cancelled):
         # A failed startup cleans up via unload_model(), which sets the normal
@@ -248,12 +261,9 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
             self._reset_native_profile(use_cache=True)
             if self._compact_eligible() and is_managed_auto_sycl_server(self.server_path):
                 self._compact_candidate = verified_compact_sycl_server(self.server_path, install_cancelled)
-                if self._compact_candidate:
+                if self._compact_candidate and self._memory_cap_gib() is None:
                     free = available_ram_gib()
-                    if self._memory_cap_gib() is not None:
-                        if free < 1.0:
-                            self.server_path = ensure_bonsai_server(install_cancelled, prefer_sycl=False)
-                    elif free < 18.9:
+                    if free < 18.9:
                         self.server_path = ensure_bonsai_server(install_cancelled, prefer_sycl=False)
                     elif free < 20.5:
                         # Avoid the known transient expansion when current
@@ -317,6 +327,7 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         started = time.monotonic()
         self._startup_retryable = False
         self._sycl_memory_pressure = False
+        self._native_emergency_stop = False
         sycl = bool(self._compact_text_only or is_managed_auto_sycl_server(self.server_path))
         if sycl or self._memory_cap_gib() is not None:
             stop = threading.Event()
@@ -330,9 +341,13 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
                             continue
                     if self._process is not process or process.poll() is not None:
                         return
-                    reason = self._memory_guard_reason(sycl=sycl)
+                    emergency = self._critical_host_stop()
+                    reason = "Emergency stop: less than 25 MiB host RAM" if emergency else self._memory_guard_reason(sycl=sycl)
                     if reason:
-                        self._sycl_memory_pressure = sycl
+                        # A true emergency or missing cap telemetry is a stop,
+                        # not permission to load another worker.
+                        self._native_emergency_stop = emergency or reason.startswith("Unable to measure")
+                        self._sycl_memory_pressure = sycl and not self._native_emergency_stop
                         logging.getLogger(__name__).warning("Bonsai native memory guard: %s", reason)
                         try:
                             process.terminate()
@@ -346,7 +361,7 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         except Exception:
             # Capture actual cancellation before the superclass unload marks
             # its generation cancel event during failed-startup cleanup.
-            self._startup_retryable = not cancelled_now()
+            self._startup_retryable = not cancelled_now() and not self._native_emergency_stop
             raise
         self._last_native_load_seconds = max(0.0, time.monotonic() - started)
         return result
@@ -530,7 +545,7 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
                     return
                 except Exception:
                     self._unload_locked()
-                    if cancelled_now():
+                    if cancelled_now() or self._native_emergency_stop:
                         raise
             self._compact_text_only = False
             self._reset_native_profile(use_cache=True)

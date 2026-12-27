@@ -386,6 +386,8 @@ def test_cuda_auto_probe_and_vulkan_fallback(machine, monkeypatch):
     (18.0, False, None, ["vulkan"]),
     (19.2, False, 21.0, ["sycl"]),
     (18.0, True, 21.0, ["sycl", "compact"]),
+    (.4, False, 25.0, ["sycl"]),
+    (.4, True, 25.0, ["sycl", "compact"]),
 ])
 def test_compact_fallback_order_and_headroom(machine, monkeypatch, tmp_path, free, fail_full, cap, expected):
     from config.bonsai_models import CRACK_GGUF_FILE
@@ -500,7 +502,19 @@ def test_live_memory_cap_uses_app_and_worker_total(monkeypatch, tmp_path):
     backend.speed_memory_limit_gb = 21
     assert backend._memory_guard_reason(sycl=True) is None
     backend.speed_memory_limit_gb = None
-    assert "Emergency" in backend._memory_guard_reason(sycl=True)
+    assert "Automatic" in backend._memory_guard_reason(sycl=True)
     backend.speed_memory_limit_gb = 25
     monkeypatch.setattr(module, "available_ram_gib", lambda: .9)
-    assert "Emergency" in backend._memory_guard_reason(sycl=True)
+    assert backend._memory_guard_reason(sycl=True) is None
+    assert backend._compact_headroom_ok()
+
+
+def test_emergency_kill_is_separate_from_cap_fallback(monkeypatch, tmp_path):
+    import psutil
+    from core.engines import bonsai25_engine as module
+    backend = module.Bonsai25ReasoningBackend(str(tmp_path / "target.gguf"), memory_limit_gb=25)
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(available=800*1024**2))
+    assert not backend._critical_host_stop()
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(available=24*1024**2))
+    assert backend._critical_host_stop()
+    assert backend._compact_headroom_ok()  # not a routing threshold

@@ -4688,11 +4688,12 @@ class SmartAIChatbotApp:
         model = getattr(self, "models_config", {}).get(getattr(self, "active_tab_id", None), {})
         cap_reached = process_gb >= cap and model.get("model_type", "text") == "text"
         critical = status.get("used_percent", 0.0) >= 99.0 and status.get("free_gb", 1.0) < 0.10
-        # The native SYCL guard owns a cap-triggered fallback. Do not race it
-        # with GUI cancellation/unload; critical host pressure still wins.
+        # While a Bonsai SYCL guard is active, it owns cap-based routing and
+        # the separate hard 25 MiB emergency stop. The GUI must not impose
+        # another free-RAM threshold or race the native worker replacement.
         native = getattr(self.engine, "gguf_backend", None)
         native_guard = getattr(native, "_sycl_guard_thread", None)
-        if cap_reached and not critical and getattr(native, "publisher_chat_template", False):
+        if (cap_reached or critical) and getattr(native, "publisher_chat_template", False) is True:
             from core.bonsai_native_runtime import is_managed_auto_sycl_server
             if (getattr(native, "_compact_text_only", False) or is_managed_auto_sycl_server(native.server_path)) and (
                     getattr(native, "_sycl_memory_pressure", False) or (native_guard and native_guard.is_alive())):
