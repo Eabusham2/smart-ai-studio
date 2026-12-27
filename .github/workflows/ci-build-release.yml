@@ -47,6 +47,8 @@ jobs:
       native_reuse_matrix: ${{ steps.native.outputs.native_reuse_matrix }}
       recurrent_reuse_run_id: ${{ steps.recurrent.outputs.recurrent_reuse_run_id }}
       cuda_reuse_run_id: ${{ steps.cuda.outputs.cuda_reuse_run_id }}
+      package_base_run_id: ${{ steps.package_base.outputs.package_base_run_id }}
+      package_base_commit: ${{ steps.package_base.outputs.package_base_commit }}
     steps:
       - name: Detect already-green merged PR head
         id: green
@@ -228,6 +230,51 @@ jobs:
               core.notice(`Native reuse unavailable; compiling both runtimes: ${error.message}`);
             }
 
+      - name: Detect reusable complete code-only package bases
+        id: package_base
+        uses: actions/github-script@v7
+        with:
+          script: |
+            core.setOutput('package_base_run_id','');
+            core.setOutput('package_base_commit','');
+            if (context.eventName !== 'push' || !['refs/heads/main','refs/heads/master'].includes(context.ref)) return;
+            const {owner,repo}=context.repo;
+            const branch=context.ref.replace('refs/heads/','');
+            const workflowPath='.github/workflows/ci-build-release.yml';
+            const targets=['Linux-x86_64','Windows-x86_64','macOS-arm64'];
+            function allowed(path) {
+              // The native package assembler independently checks Git ancestry
+              // and the exact diff (including version-only pyproject edits).
+              if (['app_gui.py','main.py','master_4000_eval_suite.py','run_studio_complete.py','pyproject.toml'].includes(path)) return true;
+              if (/^(docs|tests)\//.test(path)) return true;
+              return /^(core|config|memory|consolidation|eval)\/.+\.py$/.test(path) &&
+                     !['core/gguf_image_runtime.py','core/native_exactness.py','core/prism_speculative_engine.py',
+                        'core/recurrent_depth_native.py','core/recurrent_media_native.py'].includes(path);
+            }
+            try {
+              const {data}=await github.rest.actions.listWorkflowRunsForRepo({owner,repo,branch,event:'push',status:'completed',per_page:30});
+              for (const run of data.workflow_runs) {
+                if (run.id===context.runId || run.name!==context.workflow || run.path!==workflowPath ||
+                    run.head_repository?.full_name!==`${owner}/${repo}` || run.head_branch!==branch) continue;
+                try {
+                  const {data:comparison}=await github.rest.repos.compareCommits({owner,repo,base:run.head_sha,head:context.sha});
+                  if (comparison.status!=='ahead'||!Array.isArray(comparison.files)||comparison.files.length>=300||
+                      !comparison.files.every(file=>['added','modified','removed'].includes(file.status)&&allowed(file.filename))) continue;
+                  const jobs=await github.paginate(github.rest.actions.listJobsForWorkflowRun,{owner,repo,run_id:run.id,filter:'latest',per_page:100});
+                  if (!targets.every(target=>jobs.filter(job=>job.name===`Portable and Setup (${target}, no models)`&&job.conclusion==='success').length===1)) continue;
+                  const artifacts=await github.paginate(github.rest.actions.listWorkflowRunArtifacts,{owner,repo,run_id:run.id,per_page:100});
+                  if(!targets.every(target=>{
+                    const matches=artifacts.filter(a=>a.name===`SmartAI-ready-${target}`);
+                    return matches.length===1&&!matches[0].expired&&matches[0].size_in_bytes>0&&Date.parse(matches[0].expires_at)>Date.now();
+                  }))continue;
+                  core.setOutput('package_base_run_id',String(run.id));
+                  core.setOutput('package_base_commit',run.head_sha);
+                  core.notice(`Code-only package base available from run ${run.id}; full relocated verification still required.`);
+                  return;
+                }catch(error){core.notice(`Cannot reuse package run ${run.id}: ${error.message}`);}
+              }
+            }catch(error){core.notice(`Full package assembly required: ${error.message}`);}
+
       - name: Detect reusable ordinary CUDA artifacts
         id: cuda
         uses: actions/github-script@v7
@@ -347,7 +394,7 @@ jobs:
               // must match exactly, so package-only fixes do not recompile Pro.
               const {data:toolFiles} = await github.rest.git.getTree({owner,repo,tree_sha:toolTree.sha});
               if (toolFiles.truncated || !toolFiles.tree.some(entry => entry.path === 'build_release_package.py' && entry.type === 'blob')) throw Error('Unverifiable tool tree');
-              const compiledInputs = toolFiles.tree.filter(entry => !['build_release_package.py','build_incremental_packages.py','verify_release_packages.py'].includes(entry.path))
+              const compiledInputs = toolFiles.tree.filter(entry => !['build_release_package.py','build_incremental_packages.py','verify_release_packages.py','fast_package.py','run_ci_tests.py'].includes(entry.path))
                 .map(({path,type,mode,sha}) => ({path,type,mode,sha})).sort((a,b) => a.path.localeCompare(b.path));
               if (!compiledInputs.length || compiledInputs.some(entry => !/^[a-f0-9]{40}$/.test(entry.sha))) throw Error('Unverifiable tool entries');
               return JSON.stringify([compiledInputs, media.sha]);
@@ -1079,6 +1126,8 @@ jobs:
             native_artifact: SmartAI-native-metal-macOS-ARM64
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -1187,7 +1236,39 @@ jobs:
           sub-packages: ${{ runner.os == 'Windows' && '["nvcc","cudart","cublas","cublas_dev","thrust","cuda_profiler_api","nvml_dev","visual_studio_integration"]' || '["nvcc","cudart-dev","driver-dev","nvml-dev"]' }}
           non-cuda-sub-packages: ${{ runner.os == 'Linux' && '["libcublas-dev"]' || '[]' }}
           use-github-cache: false
+      - name: Fetch trusted complete package base for code-only changes
+        id: fetch_package_base
+        if: needs.preflight.outputs.package_base_run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: SmartAI-ready-${{ matrix.target }}
+          path: verified-package-base
+          run-id: ${{ needs.preflight.outputs.package_base_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Reuse verified runtime and smoke-test changed application
+        id: fast_package
+        if: steps.fetch_package_base.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          BASE_COMMIT: ${{ needs.preflight.outputs.package_base_commit }}
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+          RUN_REAL_WEIGHTS_EVAL: "0"
+        run: |
+          python -m pip install -r tools/requirements-ci.txt
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            xvfb-run -a python -m tools.fast_package --target "${{ matrix.target }}" --base verified-package-base --base-commit "$BASE_COMMIT" --output release-packages
+          else
+            python -m tools.fast_package --target "${{ matrix.target }}" --base verified-package-base --base-commit "$BASE_COMMIT" --output release-packages
+          fi
+      - name: Remove temporary package base
+        if: always() && needs.preflight.outputs.package_base_run_id != ''
+        shell: bash
+        run: python -c "import shutil; shutil.rmtree('verified-package-base',ignore_errors=True)"
       - name: Build bundled runtime and test relocated first launch
+        if: steps.fast_package.outcome != 'success'
         shell: bash
         env:
           SMARTAI_REQUIRE_GPU_BUILD: "1"
