@@ -47,7 +47,7 @@ def build_runtime(destination, *, backend="auto", work_dir=None, jobs=2, cmake=N
     destination = Path(destination).resolve()
     selected = ordinary.select_backend(backend)
     if destination.exists():
-        executable = validate_worker(destination)
+        executable = validate_worker(destination, probe=selected != "cuda")
         if ordinary.validate_runtime_bundle(destination)[1]["backend"] != selected:
             raise ValueError("Existing Pro media worker uses another device backend")
         return executable
@@ -93,7 +93,7 @@ def build_runtime(destination, *, backend="auto", work_dir=None, jobs=2, cmake=N
         receipt = json.loads(path.read_text(encoding="utf-8"))
         receipt["studio_depth"] = {"abi": ABI, "build_key": key}
         path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-        validate_worker(stage)
+        validate_worker(stage, probe=selected != "cuda")
         stage.rename(destination)
     return validate_worker(destination, probe=False)
 
@@ -101,7 +101,7 @@ def build_runtime(destination, *, backend="auto", work_dir=None, jobs=2, cmake=N
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--destination", type=Path, required=True)
-    parser.add_argument("--backend", choices=("auto", "cpu", "vulkan", "metal"), default="auto")
+    parser.add_argument("--backend", choices=("auto", "cpu", "vulkan", "metal", "cuda"), default="auto")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--cmake")

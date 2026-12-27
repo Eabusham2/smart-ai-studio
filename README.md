@@ -18,6 +18,16 @@
 
 **Smart AI Studio** is a high-performance, low-memory local AI reasoning and coding studio designed for Apple Silicon (native MLX) and multi-platform environments (CUDA / CPU). Featuring real-time token streaming, a ChatGPT-style side-by-side AI Canvas, conversation history sidebar, reinforcement learning with ground-truth verification (RLVR), interactive thinking dropdowns, and checkpoint-backed learning from chat.
 
+### NVIDIA CUDA acceleration
+
+On compatible Windows and Linux x64 NVIDIA systems, Studio prefers its native
+CUDA GGUF wheel, publisher Bonsai CUDA/MTP runtime, CUDA native image and video
+workers (including Pro recurrent depth), and compatible CUDA Torch/MLX paths.
+The package includes a shared CUDA runtime, not a driver or duplicate model
+weights. A usable NVIDIA driver and actual backend probe are required; Vulkan
+and CPU remain available. See [CUDA coverage and limitations](docs/cuda-acceleration.md).
+
+
 ---
 
 [Documentation](#-project-documentation) • [Key Features](#-key-features) • [Model Architectures](#-model-matrix--architectures) • [Hardware Context Scaling](#-hardware-adaptive-context-scaling) • [Agent Tools & MCP](#-agent-tool-suite--mcp) • [Installation](#-installation--quickstart) • [Packaging](#-multi-platform-packaging) • [Licensing](#-commercial-licensing)

@@ -12,6 +12,7 @@ TARGETS = ('Linux-x86_64', 'Windows-x86_64', 'macOS-arm64')
 INSTALLER = 'Install-SmartAI-macOS-Full.zip'
 INSTALLER_COMMAND = 'Install-SmartAI-macOS-Full.command'
 LINUX_DOWNLOADER = 'Download-SmartAI-Linux.sh'
+WINDOWS_DOWNLOADER = 'Download-SmartAI-Windows.ps1'
 MAX_RELEASE_ASSETS = 19
 HASH = re.compile(r'^[a-f0-9]{64}$')
 
@@ -25,7 +26,7 @@ def file_record(path):
     return {'name': path.name, 'size': path.stat().st_size, 'sha256': h.hexdigest()}
 
 
-def verify(root, commit, *, include_installer=False):
+def verify(root, commit, *, include_installer=False, require_cuda=False):
     root = Path(root)
     expected = []
     for target in TARGETS:
@@ -47,14 +48,19 @@ def verify(root, commit, *, include_installer=False):
             raise RuntimeError('Bundled Pro recurrent media worker was not verified: ' + target)
         if target.startswith('macOS') and record.get('macos_archive_signature') != 'passed':
             raise RuntimeError('Extracted Mac app signature was not verified after launch: ' + target)
+        if require_cuda:
+            expected_cuda = 'not_applicable' if target.startswith('macOS') else 'compiled_and_hash_verified'
+            if record.get('cuda_native_bundle') != expected_cuda:
+                raise RuntimeError('Required CUDA package artifacts were not verified: ' + target)
         files = record.get('files')
         if not isinstance(files, list) or len(files) < 2:
             raise RuntimeError('Package files missing: ' + target)
         portable = f'SmartAI-{target}-portable.zip'
         setup = f'SmartAI-{target}-Setup.zip'
         allowed = {portable, setup}
-        if target.startswith('Linux'):
-            allowed.update({portable + '.parts.json', LINUX_DOWNLOADER})
+        downloader = LINUX_DOWNLOADER if target.startswith('Linux') else WINDOWS_DOWNLOADER if target.startswith('Windows') else None
+        if downloader:
+            allowed.update({portable + '.parts.json', downloader})
         names = set()
         rows = {}
         for item in files:
@@ -62,7 +68,7 @@ def verify(root, commit, *, include_installer=False):
             if (not isinstance(name, str) or Path(name).name != name or name in names
                     or '\\' in name or not HASH.fullmatch(str(item.get('sha256', '')))):
                 raise RuntimeError('Unsafe, duplicate or unverified package name')
-            is_part = target.startswith('Linux') and re.fullmatch(re.escape(portable) + r'\.part\d{3}', name)
+            is_part = downloader is not None and re.fullmatch(re.escape(portable) + r'\.part\d{3}', name)
             if name not in allowed and not is_part:
                 raise RuntimeError('Unexpected release file: ' + name)
             names.add(name)
@@ -83,7 +89,7 @@ def verify(root, commit, *, include_installer=False):
             if names != {portable, setup}:
                 raise RuntimeError('Unsplit package has redundant support files: ' + target)
         else:
-            if not target.startswith('Linux') or portable + '.parts.json' not in names or LINUX_DOWNLOADER not in names:
+            if not downloader or portable + '.parts.json' not in names or downloader not in names:
                 raise RuntimeError('Split portable package or automatic downloader is missing: ' + target)
             manifest = json.loads((root / (portable + '.parts.json')).read_text(encoding='utf-8'))
             parts = manifest.get('parts')
@@ -96,7 +102,7 @@ def verify(root, commit, *, include_installer=False):
                 if not isinstance(part, dict) or part.get('name') != name or rows.get(name) != part:
                     raise RuntimeError('Incomplete or inconsistent split archive: ' + target)
                 part_names.append(name)
-            if names != {setup, portable + '.parts.json', LINUX_DOWNLOADER, *part_names}:
+            if names != {setup, portable + '.parts.json', downloader, *part_names}:
                 raise RuntimeError('Split archive contains redundant files: ' + target)
         expected.append(file_record(receipt_path))
     if include_installer:
@@ -132,7 +138,8 @@ if __name__ == '__main__':
     parser.add_argument('--commit', required=True)
     parser.add_argument('--include-installer', action='store_true')
     parser.add_argument('--manifest')
+    parser.add_argument('--require-cuda', action='store_true')
     args = parser.parse_args()
-    assets = verify(args.root, args.commit, include_installer=args.include_installer)
+    assets = verify(args.root, args.commit, include_installer=args.include_installer, require_cuda=args.require_cuda)
     if args.manifest:
         Path(args.manifest).write_text(json.dumps({'schema': 1, 'commit': args.commit, 'assets': assets}, indent=2) + '\n', encoding='utf-8')

@@ -140,9 +140,9 @@ def runtime_variant(*, prefer_sycl=None):
             raise RuntimeError("The pinned Bonsai SYCL runtime requires Windows/Linux Intel x64")
         return f"bin-macos-{arch}.tar.gz"
     if variant == "auto":
-        from accelerator_runtime import display_vendors
+        from accelerator_runtime import display_vendors, nvidia_hint
         vendors = display_vendors()
-        variant = "cuda" if arch == "x64" and ("nvidia" in vendors or shutil.which("nvidia-smi")) else "cpu"
+        variant = "cuda" if arch == "x64" and nvidia_hint() else "cpu"
         if (variant == "cpu" and arch == "x64" and system in {"Windows", "Linux"}
                 and vendors == {"intel"}
                 and (prefer_sycl if prefer_sycl is not None else _sycl_auto_preferred())):
@@ -196,17 +196,19 @@ def ensure_bonsai_server(cancelled=None, *, prefer_sycl=None):
         # The backend checks this explicitly selected binary's supported flags.
         return str(server)
     key = runtime_variant(prefer_sycl=prefer_sycl)
-    if not _sycl_key(key):
+    accelerated = _sycl_key(key) or "-cuda-" in key
+    if not accelerated:
         return _ensure_pinned_server(key, cancelled)
+    check_device = _probe_sycl if _sycl_key(key) else _probe_cuda
     try:
         server = _ensure_pinned_server(key, cancelled)
-        _probe_sycl(server, cancelled)
+        check_device(server, cancelled)
         return server
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
         _check_cancelled(cancelled)
         if _requested_variant() != "auto":
             raise
-        logging.getLogger(__name__).warning("Bonsai AUTO SYCL unavailable; using Vulkan: %s", exc)
+        logging.getLogger(__name__).warning("Bonsai AUTO %s unavailable; using Vulkan: %s", "SYCL" if _sycl_key(key) else "CUDA", exc)
         # AUTO only: a missing oneAPI loader, failed device enumeration or
         # corrupt SYCL cache must never prevent ordinary Vulkan operation.
         fallback = ("bin-win-vulkan-x64.zip" if platform.system() == "Windows"
@@ -240,6 +242,20 @@ def _probe_sycl(server, cancelled):
     output = (result.stdout or "") + "\n" + (result.stderr or "")
     if result.returncode or not re.search(r"(?im)^\s*SYCL[\w.-]*:\s*[^\n]*Intel[^\n]*(?:GPU|Arc|Graphics)", output):
         raise RuntimeError("Bonsai SYCL has no verified Intel GPU device; install Intel GPU drivers and matching oneAPI runtime prerequisites, then retry or choose Vulkan")
+
+
+def _probe_cuda(server, cancelled):
+    _check_cancelled(cancelled)
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("LLAMA_ARG_", "SMARTAI_EXACT_"))}
+    library_key = "PATH" if platform.system() == "Windows" else "LD_LIBRARY_PATH"
+    env[library_key] = os.pathsep.join(filter(None, [str(Path(server).parent), env.get(library_key, "")]))
+    result = subprocess.run([str(server), "--list-devices"], text=True, capture_output=True,
+                            timeout=30, env=env,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+    _check_cancelled(cancelled)
+    output = (result.stdout or "") + "\n" + (result.stderr or "")
+    if result.returncode or not re.search(r"(?im)^\s*CUDA[\w.-]*:\s*[^\n]+", output):
+        raise RuntimeError("Bonsai CUDA has no verified NVIDIA GPU; check the driver or select Vulkan")
 
 
 def _ensure_pinned_server(key, cancelled):

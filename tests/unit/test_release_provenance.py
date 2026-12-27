@@ -270,3 +270,25 @@ def test_new_version_draft_is_found_and_published_at_the_packaged_commit(tmp_pat
     publish = next(args for method, args in result['calls'] if method == 'publish')
     assert publish['release_id'] == 42
     assert publish['target_commitish'] == SHA and publish['draft'] is False
+
+
+def test_windows_large_cuda_portable_has_verified_split_download(tmp_path):
+    from tools.build_release_package import split_large
+    from tools.portable_download import write_windows_downloader
+    from tools.render_release_notes import render_notes
+    root = tmp_path / 'dist'
+    package_fixture(root)
+    archive = root / 'SmartAI-Windows-x86_64-portable.zip'
+    rows = split_large(archive, limit=10)
+    helper = write_windows_downloader(archive.with_name(archive.name + '.parts.json'), root,
+                                      repository='Eabusham2/smart-ai-studio', tag='v2.3.10')
+    receipt = root / 'SmartAI-Windows-x86_64.receipt.json'
+    content = json.loads(receipt.read_text())
+    content['files'] = [row for row in content['files'] if row['name'] != archive.name]
+    content['files'] += [file_record(path) for path in [*rows, helper]]
+    receipt.write_text(json.dumps(content))
+    names = {row['name'] for row in verify(root, SHA, include_installer=True)}
+    assert helper.name in names and archive.name not in names
+    assert 'Get-FileHash' in helper.read_text()
+    notes = render_notes('Eabusham2/smart-ai-studio', SHA, 'v2.3.10', Path('docs/releases'), root)
+    assert 'Download-SmartAI-Windows.ps1' in notes

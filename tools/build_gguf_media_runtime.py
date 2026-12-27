@@ -112,7 +112,8 @@ def _vulkan_sdk_available():
 
 def select_backend(requested="auto"):
     if requested == "auto":
-        selected = "metal" if platform.system() == "Darwin" else "vulkan" if _vulkan_sdk_available() else "cpu"
+        from accelerator_runtime import nvidia_hint
+        selected = "metal" if platform.system() == "Darwin" else "cuda" if shutil.which("nvcc") and nvidia_hint() else "vulkan" if _vulkan_sdk_available() else "cpu"
         if selected == "cpu":
             print("GGUF media: compatible Vulkan SDK/compiler not available; building the portable CPU backend.", flush=True)
         return selected
@@ -120,8 +121,10 @@ def select_backend(requested="auto"):
         raise RuntimeError("The Metal native media backend must be built on macOS.")
     if requested == "vulkan" and not _vulkan_sdk_available():
         raise RuntimeError("A Vulkan SDK with headers and glslc is required for this requested build.")
-    if requested not in {"cpu", "metal", "vulkan"}:
-        raise ValueError("Choose auto, cpu, metal, or vulkan for the native media backend.")
+    if requested == "cuda" and (platform.system() == "Darwin" or not shutil.which("nvcc")):
+        raise RuntimeError("A supported NVIDIA CUDA Toolkit is required for this requested build.")
+    if requested not in {"cpu", "metal", "vulkan", "cuda"}:
+        raise ValueError("Choose auto, cpu, metal, cuda, or vulkan for the native media backend.")
     return requested
 
 
@@ -136,6 +139,7 @@ def _configure_command(cmake, source, build, backend):
             "-DGGML_CPU_ALL_VARIANTS=" + ("ON" if shared_backends else "OFF"),
             "-DSD_METAL=" + ("ON" if backend == "metal" else "OFF"),
             "-DSD_VULKAN=" + ("ON" if backend == "vulkan" else "OFF"),
+            "-DSD_CUDA=" + ("ON" if backend == "cuda" else "OFF"),
             # Source archives have no .git directory. Supply the exact source
             # identity without accidentally reading a parent checkout's HEAD.
             "-DGIT_EXE=OFF", f"-DSDCPP_BUILD_COMMIT={SD_CPP_COMMIT}",
@@ -180,12 +184,15 @@ def _bundle_build_outputs(source, build, destination, backend):
         }
         for name, path in licenses.items():
             shutil.copy2(path, stage / name)
-        devices = probe_sd_cpp_runtime(stage / executable_name)
+        # A CUDA-linked binary can depend on a real NVIDIA driver even for
+        # --version. Hosted build runners have no driver; defer the actual
+        # device probe to the first user invocation, never claim it passed.
+        devices = "" if backend == "cuda" else probe_sd_cpp_runtime(stage / executable_name)
         receipt = {
             "schema": 1, "source_commit": SD_CPP_COMMIT, "ggml_commit": GGML_COMMIT,
             "source_archives": [list(item) for item in SOURCE_ARCHIVES],
             "platform": platform.system(), "machine": _machine(), "backend": backend,
-            "native_probe": "passed", "devices": devices,
+            "native_probe": "compiled" if backend == "cuda" else "passed", "devices": devices,
             "files": {path.name: _sha256(path) for path in sorted(stage.iterdir()) if path.is_file()},
         }
         (stage / RECEIPT_NAME).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
@@ -204,7 +211,8 @@ def build_runtime(destination, *, backend="auto", work_dir=None, jobs=2, cmake=N
         executable, receipt = validate_runtime_bundle(destination)
         if receipt.get("backend") != selected:
             raise RuntimeError("The existing native media bundle uses a different build backend.")
-        probe_sd_cpp_runtime(executable)
+        if selected != "cuda":
+            probe_sd_cpp_runtime(executable)
         return executable
     cmake = cmake or shutil.which("cmake")
     if not cmake:
@@ -246,7 +254,7 @@ build_gguf_media_runtime = build_runtime
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--destination", required=True, type=Path)
-    parser.add_argument("--backend", choices=("auto", "cpu", "metal", "vulkan"), default="auto")
+    parser.add_argument("--backend", choices=("auto", "cpu", "metal", "vulkan", "cuda"), default="auto")
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--cmake")

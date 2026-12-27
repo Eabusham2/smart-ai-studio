@@ -112,3 +112,74 @@ def test_windows_gpu_probe_handles_missing_and_real_stdout(monkeypatch):
         assert gpu.display_vendors() == {"intel"}
     finally:
         gpu.display_vendors.cache_clear()
+
+
+def test_native_candidates_prefer_cuda_only_on_nvidia(monkeypatch, tmp_path):
+    cuda, vulkan, cpu = (tmp_path / x for x in ("cuda", "vulkan", "cpu"))
+    for directory in (cuda, vulkan, cpu):
+        directory.mkdir()
+    monkeypatch.setattr(gpu, "display_vendors", lambda: {"nvidia"})
+    assert gpu.native_gpu_candidates(cuda, vulkan, cpu) == [cuda, vulkan, cpu]
+    monkeypatch.setattr(gpu, "display_vendors", lambda: {"intel"})
+    assert gpu.native_gpu_candidates(cuda, vulkan, cpu) == [vulkan, cpu]
+
+
+def test_cuda_candidate_rejects_non_cuda_device(monkeypatch):
+    from core import gguf_image_runtime as media
+    assert media.hardware_gpu_names("CUDA0\tNVIDIA RTX\nVulkan0\tIntel Arc", backend="cuda") == ["cuda0"]
+    assert media.hardware_gpu_names("CPU\tHost\nVulkan0\tNVIDIA RTX", backend="cuda") == []
+
+
+def test_cuda_media_build_flags():
+    from tools import build_gguf_media_runtime as build_media
+    flags = build_media._configure_command("cmake", "source", "build", "cuda")
+    assert "-DSD_CUDA=ON" in flags
+    assert "-DSD_VULKAN=OFF" in flags
+
+
+def test_recurrent_cuda_candidate_does_not_depend_on_nvidia_smi(monkeypatch, tmp_path):
+    from core import recurrent_depth_native as depth
+    monkeypatch.setattr(depth, "_CODE", tmp_path)
+    monkeypatch.setattr(depth.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(gpu, "display_vendors", lambda: {"nvidia"})
+    monkeypatch.setattr(depth.shutil, "which", lambda name: None)
+    (tmp_path / "runtime/native/recurrent-depth/gguf/cuda").mkdir(parents=True)
+    assert depth._device(NS(n_gpu_layers=-1), "gguf") == "cuda"
+
+
+def test_cuda_shared_library_hashes_and_loader_scope(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import os
+    root = tmp_path / "runtime/cuda"
+    directory = "bin" if os.name == "nt" else "lib64"
+    names = ("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll") if os.name == "nt" else (
+        "libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12")
+    files = {}
+    for name in names:
+        relative = directory + "/" + name
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(name.encode())
+        files[relative] = hashlib.sha256(name.encode()).hexdigest()
+    (root / "manifest.json").write_text(json.dumps({"schema": 1, "files": files}))
+    gpu._verified_cuda_library_dir.cache_clear()
+    env = gpu.cuda_runtime_env(tmp_path, {"KEEP": "1"})
+    key = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
+    assert env[key] == str(root / directory)
+    assert env["KEEP"] == "1"
+    (root / directory / names[0]).write_bytes(b"corrupt")
+    gpu._verified_cuda_library_dir.cache_clear()
+    with pytest.raises(RuntimeError, match="checksum mismatch"):
+        gpu.cuda_runtime_env(tmp_path, {})
+    gpu._verified_cuda_library_dir.cache_clear()
+
+
+def test_cuda_visibility_does_not_change_other_gpu_routes(monkeypatch, tmp_path):
+    monkeypatch.setattr(gpu, "display_vendors", lambda: {"nvidia", "intel"})
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
+    cuda, vulkan, cpu = (tmp_path / name for name in ("cuda", "vulkan", "cpu"))
+    for root in (cuda, vulkan, cpu):
+        root.mkdir()
+    assert gpu.native_gpu_candidates(cuda, vulkan, cpu) == [vulkan, cpu]
+    assert not gpu.cuda_driver_available()

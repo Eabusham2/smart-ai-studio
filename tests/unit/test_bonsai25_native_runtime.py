@@ -360,3 +360,20 @@ def test_bonsai_help_and_device_probe_hide_windows_console(raw_t2_backend, monke
     backend.preflight()
     assert calls == [("--help", flag), ("--list-devices", flag)]
     assert backend._raw_t2_auto
+
+
+def test_cuda_auto_probe_and_vulkan_fallback(machine, monkeypatch):
+    monkeypatch.setattr(accelerator_runtime, "display_vendors", lambda: {"nvidia"})
+    keys = []
+    monkeypatch.setattr(runtime, "_ensure_pinned_server", lambda key, _: keys.append(key) or key)
+    monkeypatch.setattr(runtime, "_probe_cuda", lambda *_: None, raising=False)
+    assert runtime.ensure_bonsai_server() == "bin-win-cuda-12.4-x64.zip"
+    assert keys == ["bin-win-cuda-12.4-x64.zip"]
+    def no_cuda(*_):
+        raise RuntimeError("no GPU")
+    monkeypatch.setattr(runtime, "_probe_cuda", no_cuda, raising=False)
+    assert runtime.ensure_bonsai_server() == "bin-win-vulkan-x64.zip"
+    assert keys[-2:] == ["bin-win-cuda-12.4-x64.zip", "bin-win-vulkan-x64.zip"]
+    monkeypatch.setenv("SMARTAI_BONSAI_NATIVE_VARIANT", "cuda")
+    with pytest.raises(RuntimeError, match="no GPU"):
+        runtime.ensure_bonsai_server()

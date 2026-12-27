@@ -205,9 +205,11 @@ def build(kind, device, destination, jobs):
         shutil.copyfile(source / "LICENSE", publish / "upstream-LICENSE")
         if kind == "bitnet":
             shutil.copyfile(source / "3rdparty/llama.cpp/LICENSE", publish / "llama-LICENSE")
-        subprocess.run([str(publish / filename), "--version"], cwd=publish, capture_output=True,
-                       check=True, timeout=60)
-        receipt = {**_inputs(kind, device), "files": _files(publish)}
+        if device != "cuda":
+            subprocess.run([str(publish / filename), "--version"], cwd=publish, capture_output=True,
+                           check=True, timeout=60)
+        receipt = {**_inputs(kind, device), "files": _files(publish),
+                   "native_probe": "compiled" if device == "cuda" else "passed"}
         (publish / _RECEIPT).write_text(json.dumps(receipt, indent=2), encoding="utf-8")
         try:
             publish.rename(destination)

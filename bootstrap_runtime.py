@@ -108,19 +108,33 @@ def pip_install(runtime, root):
                     '-r', str(requirements_file(root))], check=True)
     if platform.system() in {'Linux', 'Windows'}:
         from accelerator_runtime import torch_install_channel, display_vendors
+        from accelerator_runtime import cuda_driver_available, cuda_runtime_env
+        cuda_wheel = verified_native_wheel(root / 'wheelhouse-cuda') if cuda_driver_available() else None
         gpu_wheel = verified_native_wheel(root / 'wheelhouse-gpu')
+        candidates = []
+        if cuda_wheel is not None:
+            candidates.append(('cuda', cuda_wheel))
         if gpu_wheel is not None and display_vendors():
+            candidates.append(('vulkan', gpu_wheel))
+        marker = runtime / '.smartai-native-backend'
+        marker.unlink(missing_ok=True)
+        if candidates:
             if wheel is None:
                 raise RuntimeError('GPU wheel requires a verified CPU fallback wheel')
             install = [str(python), '-m', 'pip', 'install', '--no-cache-dir', '--no-deps', '--force-reinstall']
-            try:
-                _run([*install, str(gpu_wheel)], check=True)
-                _run([str(python), '-c',
-                    'import llama_cpp; assert llama_cpp.llama_supports_gpu_offload()'],
-                    check=True)
-            except subprocess.CalledProcessError:
-                print('Vulkan native text runtime unavailable; restoring the verified CPU wheel.', flush=True)
-                _run([*install, str(wheel)], check=True)
+            for backend, candidate in candidates:
+                try:
+                    env = cuda_runtime_env(root) if backend == 'cuda' else dict(os.environ)
+                    _run([*install, str(candidate)], check=True, env=env)
+                    probe = 'import llama_cpp; assert llama_cpp.llama_supports_gpu_offload()'
+                    if backend == 'cuda':
+                        probe += '; llama_cpp.llama_backend_init(); assert b"CUDA" in llama_cpp.llama_print_system_info()'
+                    _run([str(python), '-c', probe], check=True, env=env)
+                    marker.write_text(backend + '\n', encoding='utf-8')
+                    break
+                except subprocess.CalledProcessError:
+                    print(f'{backend} native text runtime unavailable; trying the next verified wheel.', flush=True)
+                    _run([*install, str(wheel)], check=True)
         channel = torch_install_channel()
         if channel != 'default':
             version = _check_output([str(python), '-c',
@@ -144,14 +158,60 @@ def pip_install(runtime, root):
                 except subprocess.CalledProcessError:
                     if os.getenv('SMARTAI_TORCH_CHANNEL', 'auto').lower() != 'auto':
                         raise
-                    print('Accelerator Torch setup or kernel probe failed; restoring the same-version CPU Torch wheel.', flush=True)
-                    _run([str(python), '-m', 'pip', 'install', '--no-cache-dir',
+                    if channel == 'cu128':
+                        try:
+                            _run([str(python), '-m', 'pip', 'install', '--no-cache-dir',
+                                  '--index-url', 'https://download.pytorch.org/whl/cu126',
+                                  'torch==' + version + '+cu126'], check=True)
+                            _run([str(python), '-c', probe], check=True)
+                        except subprocess.CalledProcessError:
+                            pass
+                        else:
+                            channel = 'fallback_cuda'
+                    if channel != 'fallback_cuda':
+                        print('Accelerator Torch setup or kernel probe failed; restoring the same-version CPU Torch wheel.', flush=True)
+                        _run([str(python), '-m', 'pip', 'install', '--no-cache-dir',
                                     '--index-url', 'https://download.pytorch.org/whl/cpu',
                                     '--force-reinstall', '--no-deps', 'torch==' + version + '+cpu'], check=True)
         from mlx_setup import install as install_native_mlx
         install_native_mlx(python, os.environ.get('SMARTAI_MLX_BACKEND', 'auto'))
-    _run([str(python), '-c', 'import tkinter,sqlite3,torch,transformers,llama_cpp; tkinter.Tcl()'], check=True)
+    combined_probe = [str(python), '-c', 'import tkinter,sqlite3,torch,transformers,llama_cpp; tkinter.Tcl()']
+    try:
+        _run(combined_probe, check=True, env=native_launch_env(root, runtime))
+    except subprocess.CalledProcessError:
+        marker = runtime / '.smartai-native-backend'
+        if not marker.is_file() or marker.read_text(encoding='utf-8').strip() != 'cuda':
+            raise
+        # A CUDA wheel can initialize by itself but conflict with another
+        # vendor library loaded by Torch in the same process. Keep the
+        # working neural runtime and fall back to the next native GGUF wheel.
+        print('CUDA GGUF wheel conflicts with the installed tensor runtime; trying the verified fallback.', flush=True)
+        marker.unlink()
+        for fallback in (gpu_wheel, wheel):
+            if fallback is None:
+                continue
+            try:
+                _run([*install, str(fallback)], check=True)
+                _run(combined_probe, check=True)
+                if fallback == gpu_wheel:
+                    marker.write_text('vulkan\n', encoding='utf-8')
+                break
+            except subprocess.CalledProcessError:
+                if fallback == wheel:
+                    raise
+        else:
+            raise
     (runtime / '.smartai-deps-ready').write_text(fingerprint(root)+'\n', encoding='utf-8')
+
+
+def native_launch_env(root, runtime, env=None):
+    """Only the verified CUDA wheel needs the shared CUDA DLL/library path."""
+    env = dict(os.environ if env is None else env)
+    marker = runtime / '.smartai-native-backend'
+    if marker.is_file() and marker.read_text(encoding='utf-8').strip() == 'cuda':
+        from accelerator_runtime import cuda_runtime_env
+        return cuda_runtime_env(root, env)
+    return env
 
 
 def private_root():
@@ -243,7 +303,7 @@ def main(argv=None):
         return 0
     target = root / ('package_smoke.py' if '--smoke-test' in args else 'app_gui.py')
     args = [a for a in args if a != '--smoke-test']
-    env = dict(os.environ)
+    env = native_launch_env(root, runtime)
     env.pop('PYTHONHOME', None); env.pop('PYTHONPATH', None)
     env['PYTHONNOUSERSITE'] = '1'
     # The updater must also wait for this parent to release the bundled runtime.

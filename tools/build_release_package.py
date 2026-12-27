@@ -381,6 +381,9 @@ def package_gguf_media_runtime(code, target, build):
         if non_macos and os.getenv('SMARTAI_REQUIRE_GPU_BUILD') == '1':
             build_gguf_media_runtime(code / 'runtime/gguf-media-gpu', backend='vulkan',
                                     work_dir=work_dir)
+        if non_macos and os.getenv('SMARTAI_REQUIRE_CUDA_BUILD') == '1':
+            build_gguf_media_runtime(code / 'runtime/gguf-media-cuda', backend='cuda',
+                                    work_dir=work_dir)
 
     if target.startswith('Windows'):
         # MSVC/NMake manifest linking has a legacy path limit. ggml Vulkan's
@@ -393,12 +396,38 @@ def package_gguf_media_runtime(code, target, build):
         compile_media(build / 'gguf-media-build')
 
 
+def verify_cuda_package(code):
+    """Validate compiled CUDA artifacts after relocation, without a GPU/model."""
+    from accelerator_runtime import _verified_cuda_library_dir
+    from bootstrap_runtime import verified_native_wheel
+    from core.gguf_image_runtime import validate_runtime_bundle
+    from tools.native_depth.build_worker import validate_worker
+    from tools.native_depth.build_media_worker import validate_worker as validate_media_worker
+    if _verified_cuda_library_dir(str(Path(code).resolve())) is None:
+        raise RuntimeError("CUDA runtime redistributables are missing")
+    wheel = verified_native_wheel(code / "wheelhouse-cuda")
+    if wheel is None:
+        raise RuntimeError("CUDA GGUF wheel is missing")
+    with zipfile.ZipFile(wheel) as archive:
+        if not any("ggml-cuda" in name.lower() and (".so" in name or name.endswith(".dll"))
+                   for name in archive.namelist()):
+            raise RuntimeError("CUDA GGUF wheel does not contain a CUDA backend")
+    for kind in ("gguf", "prism", "strata"):
+        validate_worker(code / "runtime/native/recurrent-depth" / kind / "cuda", kind, "cuda")
+    for variant in (code / "runtime/gguf-media-cuda", code / "runtime/native/recurrent-media-cuda"):
+        _, receipt = validate_runtime_bundle(variant)
+        if receipt.get("backend") != "cuda" or receipt.get("native_probe") != "compiled":
+            raise RuntimeError("CUDA native media artifact has an incorrect backend receipt")
+    validate_media_worker(code / "runtime/native/recurrent-media-cuda", probe=False)
+    print("CUDA_PACKAGE_COMPILED_AND_HASH_VERIFIED (runtime GPU probe on user hardware)", flush=True)
+
+
 def package(target, output, *, prepare_only=False):
     from bootstrap_runtime import pip_install, fingerprint, python_path
     from tools.bundled_native import embed_native_runtime
     from tools.bundled_recurrent_depth import embed_recurrent_depth
     from tools.bundled_recurrent_media import embed_recurrent_media
-    from tools.portable_download import write_linux_downloader
+    from tools.portable_download import write_linux_downloader, write_windows_downloader
     import build_app
     if target!=target_name():raise RuntimeError('Packages must be built on their matching native OS/architecture')
     identity = release_identity()
@@ -425,6 +454,10 @@ def package(target, output, *, prepare_only=False):
     embed_recurrent_media(code, target)
     if not target.startswith("macOS") and os.getenv("SMARTAI_REQUIRE_GPU_BUILD") == "1":
         embed_recurrent_media(code, target, gpu=True)
+    if not target.startswith("macOS") and os.getenv("SMARTAI_REQUIRE_CUDA_BUILD") == "1":
+        from tools.bundle_cuda_runtime import bundle_cuda_runtime
+        bundle_cuda_runtime(code)
+        embed_recurrent_media(code, target, cuda=True)
     # A matching native build avoids new-OS-only publisher binaries and keeps
     # compilers off users' machines. The same files ship in portable and Setup.
     # Always retain the original portable CPU bundle on Windows/Linux.
@@ -463,10 +496,13 @@ def package(target, output, *, prepare_only=False):
         # Separate installable distributions avoid loading a Vulkan-linked
         # DLL on a machine that has no Vulkan driver. Both use the exact same
         # llama-cpp-python version as the existing CPU runtime.
-        for directory, gpu in ((code/'wheelhouse', False), (code/'wheelhouse-gpu', True)):
+        variants = [(code/'wheelhouse', None), (code/'wheelhouse-gpu', 'vulkan')]
+        if os.getenv('SMARTAI_REQUIRE_CUDA_BUILD') == '1':
+            variants.append((code/'wheelhouse-cuda', 'cuda'))
+        for directory, gpu in variants:
             directory.mkdir()
             if gpu:
-                env = dict(os.environ, CMAKE_ARGS='-DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF')
+                env = dict(os.environ, CMAKE_ARGS='-DGGML_' + gpu.upper() + '=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF')
                 cmd = [str(python_path(runtime)), '-m', 'pip', 'wheel', '--no-cache-dir',
                        '--no-deps', '--no-binary=llama-cpp-python', '--wheel-dir', str(directory),
                        'llama-cpp-python==' + native_version]
@@ -505,6 +541,9 @@ def package(target, output, *, prepare_only=False):
     smoke_app(code, smoke_data_dir=portable_smoke_data)
     smoke_app(code, smoke_data_dir=portable_smoke_data, launch=2)
     smoke_recurrent_depth(code)
+    cuda_compiled = non_macos and os.getenv("SMARTAI_REQUIRE_CUDA_BUILD") == "1"
+    if cuda_compiled:
+        verify_cuda_package(code)
     smoke_bonsai_runtime(code, build / 'bonsai-runtime-smoke')
     if target.startswith('macOS'):
         smoke_bonsai_image_runtime(code, build / 'bonsai-image-runtime-smoke')
@@ -519,6 +558,10 @@ def package(target, output, *, prepare_only=False):
     files=split_large(portable)
     if target.startswith('Linux') and not portable.exists():
         files.append(write_linux_downloader(
+            portable.with_name(portable.name+'.parts.json'), output,
+            repository=identity['repository'], tag=identity['tag']))
+    if target.startswith('Windows') and not portable.exists():
+        files.append(write_windows_downloader(
             portable.with_name(portable.name+'.parts.json'), output,
             repository=identity['repository'], tag=identity['tag']))
     # Setup is the same app and pinned Python, with packages installed on demand
@@ -562,6 +605,8 @@ def package(target, output, *, prepare_only=False):
              'bundled_native_verified':'passed' if bundled_native else 'not_applicable',
              'recurrent_depth_workers_verified':'passed',
              'recurrent_media_worker_verified':'passed',
+             'cuda_native_bundle': 'compiled_and_hash_verified' if cuda_compiled else 'not_applicable',
+             'cuda_hardware_execution': 'not_tested',
              'files':[{'name':p.name,'size':p.stat().st_size,'sha256':sha(p)} for p in files]}
     (output/f'SmartAI-{target}.receipt.json').write_text(json.dumps(receipt,indent=2)+'\n',encoding='utf-8')
     print('PACKAGES_VERIFIED',target,len(files),flush=True)

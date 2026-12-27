@@ -97,6 +97,9 @@ def run_gguf_media_command(command, *, cancel_event=None, progress_callback=None
     _check_cancelled(cancel_event)
     command = [str(value) for value in command]
     env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    if Path(command[0]).parent.name in {"gguf-media-cuda", "recurrent-media-cuda"}:
+        from accelerator_runtime import cuda_runtime_env
+        env = cuda_runtime_env(Path(__file__).resolve().parents[1], env)
     if Path(command[0]).name in {"sd-cli", "sd-cli.exe"}:
         # This pin expects a single library in this override, not a directory.
         # Its normal discovery already searches beside the bundled executable.
@@ -192,7 +195,7 @@ def validate_runtime_bundle(directory):
             receipt.get("ggml_commit") != GGML_COMMIT or
             receipt.get("source_archives") != [list(item) for item in SOURCE_ARCHIVES] or
             receipt.get("platform") != platform.system() or receipt.get("machine") != _machine() or
-            receipt.get("native_probe") != "passed"):
+            receipt.get("native_probe") not in ({"passed", "compiled"} if receipt.get("backend") == "cuda" else {"passed"})):
         raise RuntimeError("The bundled GGUF media runtime does not match this Studio build or platform.")
     files = receipt.get("files")
     executable_name = "sd-cli.exe" if os.name == "nt" else "sd-cli"
@@ -231,14 +234,15 @@ def probe_sd_cpp_runtime(executable, *, cancel_event=None):
     return devices.strip()
 
 
-def hardware_gpu_names(devices):
+def hardware_gpu_names(devices, *, backend=None):
     """Distinguish a real GPU from a Vulkan software CPU implementation."""
     names = []
     for line in devices.splitlines():
         first = line.split("\t", 1)[0].strip()
         if (re.fullmatch(r"(?:Metal|Vulkan|CUDA|HIP|SYCL)[a-zA-Z0-9_+-]*", first, re.I)
                 and not re.search(r"llvmpipe|lavapipe|swiftshader|software rasterizer|\bCPU\b", line, re.I)):
-            names.append(first.lower())
+            if backend is None or first.lower().startswith(backend.lower()):
+                names.append(first.lower())
     return names
 
 
@@ -257,7 +261,10 @@ def ensure_sd_cpp_runtime(*, progress_callback=None, cancel_event=None, force_pr
     explicit = os.getenv("SMARTAI_GGUF_MEDIA_DIR")
     directory = Path(explicit) if explicit else default / "gguf-media"
     accelerator = default / "gguf-media-gpu"
-    candidates = [accelerator, directory] if not explicit and accelerator.is_dir() else [directory]
+    from accelerator_runtime import native_gpu_candidates
+    cuda = default / "gguf-media-cuda"
+    candidates = [directory] if explicit else native_gpu_candidates(cuda, accelerator, directory)
+    gpu_candidates = {cuda, accelerator}
     for root in candidates:
         # Do not hide package tampering behind CPU fallback. A valid GPU build
         # may nevertheless have no hardware driver on a particular machine.
@@ -267,10 +274,10 @@ def ensure_sd_cpp_runtime(*, progress_callback=None, cancel_event=None, force_pr
             if force_probe or key not in _PROBED:
                 _notify(progress_callback, 0.01, "Checking the bundled native image/video runtime")
                 devices = probe_sd_cpp_runtime(executable, cancel_event=cancel_event)
-                if root == accelerator and not has_hardware_gpu(devices):
-                    _notify(progress_callback, 0.02, "No hardware GPU reported by Vulkan; using the verified CPU bundle.")
+                if root in gpu_candidates and not hardware_gpu_names(devices, backend="cuda" if root == cuda else "vulkan"):
+                    _notify(progress_callback, 0.02, "No compatible hardware GPU reported; using the verified CPU bundle.")
                     continue
-                names = hardware_gpu_names(devices)
+                names = hardware_gpu_names(devices, backend="cuda" if root == cuda else "vulkan" if root == accelerator else None)
                 if names:
                     _ACCELERATOR_BY_EXECUTABLE[str(executable.absolute())] = names[0]
                 else:
@@ -280,9 +287,9 @@ def ensure_sd_cpp_runtime(*, progress_callback=None, cancel_event=None, force_pr
         except GGUFMediaCancelled:
             raise
         except RuntimeError as error:
-            if root != accelerator:
+            if root not in gpu_candidates:
                 raise
-            _notify(progress_callback, 0.02, "Vulkan device unavailable; using the verified CPU bundle: " + str(error))
+            _notify(progress_callback, 0.02, "GPU device unavailable; using the verified CPU bundle: " + str(error))
             continue
         return executable
     raise RuntimeError("No usable native media runtime.")

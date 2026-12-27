@@ -48,12 +48,12 @@ def _device(backend, kind):
         return "cpu"
     if platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
         return "metal"
-    from accelerator_runtime import display_vendors
+    from accelerator_runtime import display_vendors, nvidia_hint
     vendors = display_vendors()
     # Bundled Vulkan workers serve Intel, NVIDIA and AMD without requiring
     # a developer toolchain. Preserve an explicitly built native CUDA/HIP
     # worker as the preferred accelerator when available.
-    preferred = "cuda" if shutil.which("nvidia-smi") else "hip" if shutil.which("rocminfo") else None
+    preferred = "cuda" if nvidia_hint() else "hip" if shutil.which("rocminfo") else None
     if preferred and (_CODE / "runtime/native/recurrent-depth" / kind / preferred).is_dir():
         return preferred
     if vendors:
@@ -71,7 +71,7 @@ def _server(kind, device, cancelled):
         return path, device
     # A compatible bundled CPU worker avoids a toolchain requirement on a
     # GPU-equipped machine. Admission is checked with its actual CPU placement.
-    candidates = [device, "cpu"]
+    candidates = [device, "vulkan", "cpu"] if device == "cuda" else [device, "cpu"]
     if device == "cpu" and platform.system() == "Darwin":
         # A Metal-enabled binary still has GGML CPU kernels for -ngl 0.
         candidates.append("metal")
@@ -80,13 +80,15 @@ def _server(kind, device, cancelled):
             path = root / "recurrent-depth" / kind / candidate / filename
             if path.is_file():
                 worker = validate_worker(path.parent, kind, candidate)
-                if candidate == "vulkan":
+                if candidate in {"cuda", "vulkan"}:
                     try:
-                        probe = subprocess.run([str(worker), "--list-devices"], cwd=worker.parent,
+                        from accelerator_runtime import cuda_runtime_env
+                        env = cuda_runtime_env(_CODE) if candidate == "cuda" else None
+                        probe = subprocess.run([str(worker), "--list-devices"], cwd=worker.parent, env=env,
                                                capture_output=True, text=True, timeout=30,
                                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                         output = (probe.stdout or "") + (probe.stderr or "")
-                        lines = [line for line in output.splitlines() if re.match(r"^\s*Vulkan\d+[:\s]", line, re.I)
+                        lines = [line for line in output.splitlines() if re.match(r"^\s*" + candidate + r"\d+[:\s]", line, re.I)
                                  and not re.search(r"llvmpipe|lavapipe|swiftshader|software rasterizer", line, re.I)]
                         if probe.returncode or not lines:
                             continue
@@ -192,6 +194,9 @@ class _DepthTarget(PrismSpeculativeReasoningBackend):
 
     def _runtime_env(self):
         env = {**super()._runtime_env(), "SMARTAI_TARGET_DEPTH_PASSES": str(self.passes)}
+        if Path(self.server_path).parent.name == "cuda":
+            from accelerator_runtime import cuda_runtime_env
+            env = cuda_runtime_env(_CODE, env)
         env.pop("SMARTAI_DEPTH_VISION_RECEIPT", None)
         if self.vision_receipt is not None:
             env["SMARTAI_DEPTH_VISION_RECEIPT"] = str(self.vision_receipt)

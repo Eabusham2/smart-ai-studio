@@ -567,8 +567,11 @@ jobs:
     name: Compile Pro Worker (${{ matrix.target }}, ${{ matrix.kind }}, no models)
     needs: preflight
     if: needs.preflight.outputs.reuse_green != 'true'
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 100
+    timeout-minutes: 200
     strategy:
       fail-fast: false
       matrix:
@@ -607,6 +610,15 @@ jobs:
         if: runner.os == 'Windows' && matrix.kind != 'bitnet'
         shell: bash
         run: python tools/provision_spirv_headers.py
+      - name: Provision CUDA 12.8 compiler and redistributables
+        if: runner.os != 'macOS' && matrix.kind != 'bitnet'
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+        with:
+          cuda: '12.8.1'
+          method: network
+          sub-packages: ${{ runner.os == 'Windows' && '["nvcc","cudart","cublas","cublas_dev","thrust","cuda_profiler_api","visual_studio_integration"]' || '["nvcc","cudart-dev","driver-dev"]' }}
+          non-cuda-sub-packages: ${{ runner.os == 'Linux' && '["libcublas-dev"]' || '[]' }}
+          use-github-cache: false
       - name: Compile pinned shared-weight graph without loading a model
         shell: bash
         env:
@@ -629,6 +641,9 @@ jobs:
             python tools/native_depth/build_worker.py \
               --kind '${{ matrix.kind }}' --device vulkan \
               --output "recurrent-release/${{ matrix.kind }}/vulkan" --jobs 2
+            python tools/native_depth/build_worker.py \
+              --kind '${{ matrix.kind }}' --device cuda \
+              --output "recurrent-release/${{ matrix.kind }}/cuda" --jobs 2
           fi
       - name: Preserve validated worker, dependencies and source licenses
         uses: actions/upload-artifact@v4
@@ -642,8 +657,11 @@ jobs:
     name: Compile Pro Media Worker (${{ matrix.target }}, no models)
     needs: preflight
     if: needs.preflight.outputs.reuse_green != 'true'
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 100
+    timeout-minutes: 200
     strategy:
       fail-fast: false
       matrix:
@@ -677,6 +695,15 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: python tools/provision_spirv_headers.py
+      - name: Provision CUDA 12.8 compiler and redistributables
+        if: runner.os != 'macOS'
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+        with:
+          cuda: '12.8.1'
+          method: network
+          sub-packages: ${{ runner.os == 'Windows' && '["nvcc","cudart","cublas","cublas_dev","thrust","cuda_profiler_api","visual_studio_integration"]' || '["nvcc","cudart-dev","driver-dev"]' }}
+          non-cuda-sub-packages: ${{ runner.os == 'Linux' && '["libcublas-dev"]' || '[]' }}
+          use-github-cache: false
       - name: Compile pinned denoiser graph without model weights
         shell: bash
         env:
@@ -690,7 +717,17 @@ jobs:
           if [ '${{ runner.os }}' != 'macOS' ]; then
             python -m tools.native_depth.build_media_worker \
               --destination recurrent-media-gpu-release --backend vulkan --jobs 2
+            python -m tools.native_depth.build_media_worker \
+              --destination recurrent-media-cuda-release --backend cuda --jobs 2
           fi
+      - name: Preserve compiled CUDA media worker
+        if: runner.os != 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartAI-recurrent-media-cuda-${{ matrix.target }}
+          path: recurrent-media-cuda-release/
+          if-no-files-found: error
+          retention-days: 30
       - name: Preserve validated GPU media worker
         if: runner.os != 'macOS'
         uses: actions/upload-artifact@v4
@@ -792,8 +829,11 @@ jobs:
         (inputs.verify_packages ||
          (inputs.publish_release &&
           (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))))))
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 200
     strategy:
       fail-fast: false
       matrix:
@@ -843,6 +883,14 @@ jobs:
           path: recurrent-media-gpu-downloads
           run-id: ${{ needs.preflight.outputs.verified_run_id || github.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch compiled Pro CUDA media worker
+        if: runner.os != 'macOS'
+        uses: actions/download-artifact@v4
+        with:
+          name: SmartAI-recurrent-media-cuda-${{ matrix.target }}
+          path: recurrent-media-cuda-downloads
+          run-id: ${{ needs.preflight.outputs.verified_run_id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Verify native update cleanup and preservation
         shell: bash
         run: |
@@ -873,15 +921,26 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: python tools/provision_spirv_headers.py
+      - name: Provision CUDA 12.8 compiler and redistributables
+        if: runner.os != 'macOS'
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+        with:
+          cuda: '12.8.1'
+          method: network
+          sub-packages: ${{ runner.os == 'Windows' && '["nvcc","cudart","cublas","cublas_dev","thrust","cuda_profiler_api","visual_studio_integration"]' || '["nvcc","cudart-dev","driver-dev"]' }}
+          non-cuda-sub-packages: ${{ runner.os == 'Linux' && '["libcublas-dev"]' || '[]' }}
+          use-github-cache: false
       - name: Build bundled runtime and test relocated first launch
         shell: bash
         env:
           SMARTAI_REQUIRE_GPU_BUILD: "1"
+          SMARTAI_REQUIRE_CUDA_BUILD: "1"
           SMARTAI_MODEL_BUNDLE_RELEASE: "1"
           SMARTAI_NATIVE_RUNTIME_DIR: ${{ github.workspace }}/native-runtime-downloads
           SMARTAI_RECURRENT_RUNTIME_DIR: ${{ github.workspace }}/recurrent-runtime-downloads
           SMARTAI_RECURRENT_MEDIA_DIR: ${{ github.workspace }}/recurrent-media-downloads
           SMARTAI_RECURRENT_MEDIA_GPU_DIR: ${{ github.workspace }}/recurrent-media-gpu-downloads
+          SMARTAI_RECURRENT_MEDIA_CUDA_DIR: ${{ github.workspace }}/recurrent-media-cuda-downloads
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
           RUN_REAL_WEIGHTS_EVAL: "0"
@@ -926,7 +985,7 @@ jobs:
       - name: Validate portable, Setup and Mac installer artifacts
         shell: bash
         run: |
-          python tools/verify_release_packages.py dist --commit "$GITHUB_SHA"
+          python tools/verify_release_packages.py dist --require-cuda --commit "$GITHUB_SHA"
           python -m tools.build_macos_full_installer \
             --receipt dist/SmartAI-macOS-arm64.receipt.json \
             --output-dir dist \
@@ -934,7 +993,7 @@ jobs:
             --tag latest \
             --commit "$GITHUB_SHA"
           unzip -p dist/Install-SmartAI-macOS-Full.zip Install-SmartAI-macOS-Full.command | /bin/bash -n
-          python tools/verify_release_packages.py dist --commit "$GITHUB_SHA" --include-installer --manifest release-assets.json
+          python tools/verify_release_packages.py dist --require-cuda --commit "$GITHUB_SHA" --include-installer --manifest release-assets.json
       - uses: actions/upload-artifact@v4
         with:
           name: SmartAI-verified-package-manifest
@@ -1023,7 +1082,7 @@ jobs:
           merge-multiple: true
       - name: Verify the canonical portable and setup packages
         if: steps.release_info.outputs.skip != 'true'
-        run: python tools/verify_release_packages.py dist --commit "$GITHUB_SHA"
+        run: python tools/verify_release_packages.py dist --require-cuda --commit "$GITHUB_SHA"
       - name: Build one Mac installer using the portable app archive
         if: steps.release_info.outputs.skip != 'true'
         shell: bash
@@ -1037,7 +1096,7 @@ jobs:
             --tag "$RELEASE_TAG" \
             --commit "$GITHUB_SHA"
           unzip -p dist/Install-SmartAI-macOS-Full.zip Install-SmartAI-macOS-Full.command | /bin/bash -n
-          python tools/verify_release_packages.py dist --commit "$GITHUB_SHA" --include-installer --manifest release-assets.json
+          python tools/verify_release_packages.py dist --require-cuda --commit "$GITHUB_SHA" --include-installer --manifest release-assets.json
       - name: Prepare GitHub Release for Verified Packages
         if: steps.release_info.outputs.skip != 'true'
         shell: bash
@@ -1060,7 +1119,7 @@ jobs:
           from pathlib import Path
           import json, os, subprocess
           from tools.verify_release_packages import verify
-          rows = verify('dist', os.environ['GITHUB_SHA'], include_installer=True)
+          rows = verify('dist', os.environ['GITHUB_SHA'], include_installer=True, require_cuda=True)
           if rows != json.loads(Path('release-assets.json').read_text())['assets']:
               raise RuntimeError('Release files changed after verification')
           for item in rows:
@@ -1129,7 +1188,7 @@ jobs:
             const metadataPattern = new RegExp(`^SmartAI-${platform}\\.(?:receipt|bundle)\\.json$`);
             const reassemblerPattern = new RegExp(`^Reassemble-SmartAI-${platform}(?:-(?:portable|Setup))?(?:\\.(?:zip|tar\\.gz))?\\.(?:command|sh|ps1)$`);
             const known = new Set(['SmartAI-Windows.zip', 'SmartAI-Unix-POSIX.tar.gz',
-              'Install-SmartAI-macOS-Full.zip', 'Install-SmartAI-macOS-Full.command', 'Install-SmartAI-macOS-Full.command.sha256', 'Download-SmartAI-Linux.sh']);
+              'Install-SmartAI-macOS-Full.zip', 'Install-SmartAI-macOS-Full.command', 'Install-SmartAI-macOS-Full.command.sha256', 'Download-SmartAI-Linux.sh', 'Download-SmartAI-Windows.ps1']);
             function managed(name) {
               return known.has(name) || packagePattern.test(name) || metadataPattern.test(name) || reassemblerPattern.test(name) ||
                 /^SmartAI-native-(?:cpu|metal)-(?:Linux|macOS)-(?:X64|ARM64)\.zip$/.test(name);

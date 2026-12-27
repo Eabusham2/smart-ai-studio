@@ -44,12 +44,18 @@ def render_notes(repository, commit, tag, overrides, dist, *, run=subprocess.run
     else:
         linux = f"[Portable ZIP]({base}SmartAI-Linux-x86_64-portable.zip)"
         linux_step = "Extract the ZIP and open the included launcher."
+    if (Path(dist) / "Download-SmartAI-Windows.ps1").is_file():
+        windows = f"[Portable downloader]({base}Download-SmartAI-Windows.ps1)"
+        windows_step = "Run the downloader in PowerShell, then extract the verified ZIP and run SmartAI.exe."
+    else:
+        windows = f"[Portable ZIP]({base}SmartAI-Windows-x86_64-portable.zip)"
+        windows_step = "Extract the ZIP and run SmartAI.exe."
     downloads = f"""## Downloads
 
 | Platform | Download | Next step |
 | --- | --- | --- |
 | Apple Silicon Mac | [Full installer]({base}Install-SmartAI-macOS-Full.zip) | Extract the ZIP and open the installer. |
-| Windows x64 | [Portable ZIP]({base}SmartAI-Windows-x86_64-portable.zip) | Extract the ZIP and run SmartAI.exe. |
+| Windows x64 | {windows} | {windows_step} |
 | Linux x64 | {linux} | {linux_step} |
 
 - [Mac portable ZIP]({base}SmartAI-macOS-arm64-portable.zip) is also available.

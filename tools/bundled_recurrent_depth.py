@@ -35,6 +35,8 @@ def embed_recurrent_depth(code, target, *, source=None):
         variants = {device}
         if kind != "bitnet" and device == "cpu" and os.getenv("SMARTAI_REQUIRE_GPU_BUILD") == "1":
             variants.add("vulkan")
+            if os.getenv("SMARTAI_REQUIRE_CUDA_BUILD") == "1":
+                variants.add("cuda")
         if parent.is_symlink() or not parent.is_dir() or {p.name for p in parent.iterdir()} != variants:
             raise ValueError("Unexpected Pro worker layout for " + kind)
         for variant in sorted(variants):

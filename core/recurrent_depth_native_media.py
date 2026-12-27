@@ -8,22 +8,29 @@ from tools.native_depth.build_media_worker import ABI, build_key, validate_worke
 
 def ensure_runtime(cancel_event=None):
     _check_cancelled(cancel_event)
-    from core.gguf_image_runtime import probe_sd_cpp_runtime, hardware_gpu_names, _ACCELERATOR_BY_EXECUTABLE, GGUFMediaCancelled
+    from core.gguf_image_runtime import probe_sd_cpp_runtime, hardware_gpu_names, _ACCELERATOR_BY_EXECUTABLE, GGUFMediaCancelled, run_gguf_media_command
     root = Path(__file__).resolve().parents[1] / "runtime/native"
     explicit = os.environ.get("SMARTAI_RECURRENT_MEDIA_DIR")
     directory = Path(explicit) if explicit else root / "recurrent-media"
     gpu = root / "recurrent-media-gpu"
-    for candidate in ([gpu, directory] if not explicit and gpu.is_dir() else [directory]):
+    from accelerator_runtime import native_gpu_candidates
+    cuda = root / "recurrent-media-cuda"
+    for candidate in ([directory] if explicit else native_gpu_candidates(cuda, gpu, directory)):
         exe = validate_worker(candidate, probe=False)
         try:
-            names = hardware_gpu_names(probe_sd_cpp_runtime(exe, cancel_event=cancel_event))
+            if candidate == cuda:
+                value = run_gguf_media_command([exe, "--studio-depth-probe"], timeout=30,
+                                                cancel_event=cancel_event, label="CUDA recurrent media ABI")
+                if ABI not in value.splitlines():
+                    raise ValueError("CUDA recurrent media worker has an unexpected graph ABI")
+            names = hardware_gpu_names(probe_sd_cpp_runtime(exe, cancel_event=cancel_event), backend="cuda" if candidate == cuda else "vulkan" if candidate == gpu else None)
         except GGUFMediaCancelled:
             raise
         except (RuntimeError, OSError):
-            if candidate == gpu:
+            if candidate in {gpu, cuda}:
                 continue
             raise
-        if candidate == gpu and not names:
+        if candidate in {gpu, cuda} and not names:
             continue
         if names:
             _ACCELERATOR_BY_EXECUTABLE[str(Path(exe).absolute())] = names[0]
