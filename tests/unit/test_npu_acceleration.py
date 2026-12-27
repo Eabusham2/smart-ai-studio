@@ -162,3 +162,18 @@ def test_engine_stream_receives_exact_worker_counts(tmp_path, monkeypatch):
     assert backend.last_generation_tokens==3 and backend.last_prompt_token_count==7
     assert backend.last_tok_per_sec==5.0
     assert backend.last_generation['npu_executed'] and not backend.last_generation['mtp_executed']
+
+
+def test_probe_script_does_not_import_studio_package_initializer(tmp_path):
+    import shutil, subprocess, sys
+    core = tmp_path / 'core'
+    core.mkdir()
+    (core / '__init__.py').write_text('raise RuntimeError("Probe must not import Studio core initializer")')
+    for name in ('npu_worker.py', 'npu_acceleration.py'):
+        shutil.copy(Path('core') / name, core / name)
+    proc = subprocess.run([sys.executable, str(core / 'npu_worker.py'), '--probe'],
+                          capture_output=True, text=True, timeout=20, check=True)
+    events = [json.loads(line.removeprefix('SMARTAI_NPU:')) for line in proc.stdout.splitlines()
+              if line.startswith('SMARTAI_NPU:')]
+    assert events[-1]['kind'] == 'probe'
+    assert set(events[-1]['providers']) == {'intel','amd','qualcomm'}

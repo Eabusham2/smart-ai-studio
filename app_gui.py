@@ -3412,7 +3412,7 @@ class SmartAIChatbotApp:
             import subprocess, sys, json
             from accelerator_runtime import gui_child_options
             try:
-                result = subprocess.run([sys.executable, "-m", "core.npu_worker", "--probe"],
+                result = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "core", "npu_worker.py"), "--probe"],
                     capture_output=True, text=True, timeout=25, **gui_child_options(redirect=False))
                 rows = [json.loads(line.removeprefix("SMARTAI_NPU:")) for line in result.stdout.splitlines()
                         if line.startswith("SMARTAI_NPU:")]

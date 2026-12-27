@@ -7,6 +7,16 @@ import sys
 from pathlib import Path
 from typing import Any
 
+# Direct worker invocation intentionally avoids the parent package initializer:
+# that initializes unrelated MLX/Torch/runtime wrappers before a device probe.
+# Give only this subprocess the local core package search path.
+if __name__ == '__main__' and not __package__:
+    import types
+    package = types.ModuleType('core')
+    package.__path__ = [str(Path(__file__).resolve().parent)]
+    package.__package__ = 'core'
+    sys.modules['core'] = package
+
 from core.npu_acceleration import inspect_npu_artifact, npu_execution_plan, probe_npu_backends
 
 PREFIX = 'SMARTAI_NPU:'
@@ -57,8 +67,10 @@ class OpenVINORunner:
         config = {'max_new_tokens': limit, 'do_sample': temperature > 0}
         if temperature > 0:
             config.update(temperature=float(temperature), top_p=float(top_p))
-        from core.tool_boundary_stop import ToolBoundaryStopper
-        stopper = ToolBoundaryStopper() if stop_at_tool_boundary else None
+        stopper = None
+        if stop_at_tool_boundary:
+            from core.tool_boundary_stop import ToolBoundaryStopper
+            stopper = ToolBoundaryStopper()
         def stream(text):
             if not text:
                 return False
@@ -126,8 +138,10 @@ class ORTGenAIRunner:
         generator = self.og.Generator(self.model, params)
         generator.append_tokens(ids)
         streamer = self.tokenizer.create_stream()
-        from core.tool_boundary_stop import ToolBoundaryStopper
-        stopper = ToolBoundaryStopper() if stop_at_tool_boundary else None
+        stopper = None
+        if stop_at_tool_boundary:
+            from core.tool_boundary_stop import ToolBoundaryStopper
+            stopper = ToolBoundaryStopper()
         generated = 0
         try:
             while not generator.is_done() and generated < limit:

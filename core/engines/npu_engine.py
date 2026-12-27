@@ -89,7 +89,7 @@ class NPUTextBackend:
                 if not self.model_info:
                     raise ValueError('Not an admitted local NPU text export.')
                 self.n_ctx = min(int(context_tokens or self.context_tokens), self.model_info['max_context'])
-                args = [sys.executable, '-m', 'core.npu_worker', '--model', self.model_path,
+                args = [sys.executable, str(Path(__file__).resolve().parents[1] / 'npu_worker.py'), '--model', self.model_path,
                         '--context', str(self.n_ctx)]
                 if self.enabled:
                     args.append('--enabled')
