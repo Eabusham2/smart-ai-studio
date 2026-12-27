@@ -807,6 +807,7 @@ class SmartAIChatbotApp:
                     if callable(update) and message:
                         update(0, message)
                 self._update_memory_hud_badge()
+                self._maybe_recover_bonsai_worker()
 
             try:
                 if hasattr(self, "root") and self.root.winfo_exists():
@@ -829,6 +830,65 @@ class SmartAIChatbotApp:
             self._ui_poll_after_id = self.root.after(16, _poll)
         except Exception:
             pass
+
+    def _maybe_recover_bonsai_worker(self):
+        """Detect an idle native crash without loading weights on Tk's thread."""
+        if (not getattr(self, "is_model_loaded", False) or getattr(self, "is_generating", False)
+                or getattr(self, "_model_load_in_progress", False)
+                or getattr(self, "_model_unload_in_progress", False)
+                or getattr(self, "_bonsai_recovery_owner", None) is not None):
+            return
+        backend = getattr(self.engine, "gguf_backend", None)
+        needed = getattr(backend, "worker_recovery_needed", None)
+        if (getattr(self.engine, "active_backend", None) != "gguf" or not callable(needed) or not needed()):
+            return
+        self._bonsai_recovery_owner = backend
+        self.lbl_model_status.configure(text="⏳ Recovering Bonsai worker…", fg=self.C["accent_yellow"])
+
+        def stale():
+            return (getattr(self, "_ui_poll_closed", False)
+                    or getattr(self.engine, "gguf_backend", None) is not backend
+                    or getattr(self, "_model_unload_in_progress", False)
+                    or getattr(self, "_model_load_in_progress", False))
+
+        def worker():
+            error = None
+            recovered = False
+            try:
+                recovered = backend.recover_dead_worker(stale)
+            except Exception as exc:
+                error = str(exc)
+
+            def finish():
+                if getattr(self, "_bonsai_recovery_owner", None) is not backend:
+                    return
+                self._bonsai_recovery_owner = None
+                if stale():
+                    return
+                if backend.is_loaded and not backend.worker_recovery_needed():
+                    info = self.models_config[self.active_tab_id]
+                    self.lbl_model_status.configure(text=f"● Loaded: {info['short_name']}", fg=self.C["accent_green"])
+                    return
+                if recovered and backend.worker_recovery_needed():
+                    # A worker can exit again between its verified startup and
+                    # this callback. Keep the existing three-attempt budget.
+                    return
+                self.is_model_loaded = False
+                self._sync_memory_watchdog(force_stop=True)
+                self.lbl_model_status.configure(text="⚠ Bonsai worker stopped — Load to retry", fg=self.C["accent_red"])
+                self._update_model_action_buttons()
+                # Preserve any unsent draft instead of clearing the input box.
+                if hasattr(self, "txt_input"):
+                    self.txt_input.configure(state="disabled")
+                if hasattr(self, "btn_send"):
+                    self.btn_send.configure(state="disabled", text="🔒 Unloaded")
+                if error:
+                    self._append_ai_message(f"⚠️ {error}", studio_status=True)
+                self._update_memory_hud_badge()
+
+            self._event_queue.put(("ui_callback", finish))
+
+        threading.Thread(target=worker, name="studio-bonsai-recovery", daemon=True).start()
 
     # ─────────────────────────────────────────────────────
     #  PERSISTENT MEMORY LIMIT CONTROL

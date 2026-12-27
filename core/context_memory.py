@@ -27,6 +27,10 @@ _LEGACY_STUDIO_PREFIXES = (
     "➖ **Removed model entry**:", "Model setup cancelled.", "Model download cancelled.",
     "Model import cancelled.", "NPU acceleration off.", "NPU acceleration requested.",
     "⚠️ **Model switch stopped**:", "💾 **Chat History Exported**:",
+    "Temporarily pausing text to make RAM available for media; conversation history is retained.",
+    "Text model restored; continuing with the same conversation.",
+    "Text restore failed. The saved adapter is retained for recovery:",
+    "NPU unavailable for the exact Bonsai GGUF/MTP checkpoint; retaining native MTP.",
 )
 
 

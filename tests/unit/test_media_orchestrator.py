@@ -55,7 +55,7 @@ def env(tmp_path,monkeypatch):
     class Tools:
         def list_available_tools(self):return [{"name":"existing_tool"}]
         def execute_tool(self,name,args):return True,"untouched"
-    app=types.SimpleNamespace(engine=Text(),media_engine=Media(),audio_engine=Media(),tools=Tools(),root=types.SimpleNamespace(after=lambda delay,fn:fn()),workspace_dir=str(tmp_path),active_tab_id="text",is_model_loaded=True,cancel_event=threading.Event(),_memory_limit_enabled=False,_sync_memory_watchdog=lambda:None,_append_ai_message=lambda message:None)
+    app=types.SimpleNamespace(engine=Text(),media_engine=Media(),audio_engine=Media(),tools=Tools(),root=types.SimpleNamespace(after=lambda delay,fn:fn()),workspace_dir=str(tmp_path),active_tab_id="text",is_model_loaded=True,cancel_event=threading.Event(),_memory_limit_enabled=False,_sync_memory_watchdog=lambda:None,_append_ai_message=lambda message, **kwargs:None)
     app.models_config={"text":{"model_type":"text"},"image":{"model_type":"image","repo_id":"tested-image","real_media_engine":True,"vram":"4 GB"},"audio":{"model_type":"audio","repo_id":"tested-audio"},"video":{"model_type":"video","repo_id":"tested-video"}}
     app._model_is_cached=lambda info: True
     app._session_preferences={"media_defaults": {}}
@@ -342,3 +342,13 @@ def test_generate_defaults_and_explicit_override_reach_real_dispatch(env):
     assert c.call("media_generate",{"kind":"image","prompt":"two","model_id":"image"})["model_id"]=="image"
     assert c.handle_command("/media image --model second draw a tree")["model_id"]=="second"
     assert a.media_engine.calls==["second-repo","tested-image","second-repo"]
+
+
+def test_media_pause_and_restore_notices_are_ui_only(env):
+    c, a, _, _ = env
+    notices = []
+    a._append_ai_message = lambda message, **kwargs: notices.append((message, kwargs))
+    c._room = lambda needed: not a.engine.is_model_loaded
+    assert c.call('media_generate', {'kind': 'image', 'prompt': 'test'})['status'] == 'success'
+    assert len(notices) == 2
+    assert all(flags.get('studio_status') is True for _, flags in notices)

@@ -323,3 +323,139 @@ def test_registry_overlay_preserves_each_bonsai_format_cache(tmp_path, monkeypat
         (projector / selected["mmproj_file"]).unlink()
         with pytest.raises(RuntimeError, match="projector|missing required artifact files.*mmproj"):
             resolve_gguf_artifacts(str(model), merged)
+
+
+def test_unexpected_worker_exit_reloads_up_to_three_times(tmp_path, monkeypatch):
+    backend = _native_backend(tmp_path, monkeypatch)
+    backend.is_loaded = True
+    backend._process = SimpleNamespace(poll=lambda: 19)
+    attempts = []
+
+    def restart(profile, cancelled, timeout):
+        attempts.append(dict(profile))
+        if len(attempts) < 3:
+            raise RuntimeError('fixture startup failed')
+        backend._process = SimpleNamespace(poll=lambda: None)
+        backend.is_loaded = True
+
+    monkeypatch.setattr(backend, '_restart_profile', restart)
+    backend.prepare_request()
+    assert len(attempts) == 3
+    assert backend.is_loaded and backend._process.poll() is None
+
+
+def test_unexpected_worker_exit_exhaustion_reports_actual_error(tmp_path, monkeypatch):
+    backend = _native_backend(tmp_path, monkeypatch)
+    backend.is_loaded = True
+    backend._process = SimpleNamespace(poll=lambda: 23)
+    attempts = []
+
+    def restart(*args):
+        attempts.append(1)
+        raise RuntimeError('fixture startup failed')
+
+    monkeypatch.setattr(backend, '_restart_profile', restart)
+    with pytest.raises(RuntimeError, match='3 automatic reload attempts.*fixture startup failed'):
+        backend.prepare_request()
+    assert len(attempts) == 3
+    assert not backend.is_loaded
+    with pytest.raises(RuntimeError, match='3 automatic reload attempts'):
+        backend.prepare_request()
+    assert len(attempts) == 3
+
+
+def test_intentional_unload_and_emergency_are_not_auto_reloaded(tmp_path, monkeypatch):
+    backend = _native_backend(tmp_path, monkeypatch)
+    monkeypatch.setattr(backend, '_restart_profile', lambda *args: pytest.fail('must not restart'))
+    with pytest.raises(RuntimeError, match='not running'):
+        backend.prepare_request()
+    backend.is_loaded = True
+    backend._process = SimpleNamespace(poll=lambda: 1)
+    backend._native_emergency_stop = True
+    with pytest.raises(RuntimeError, match='emergency'):
+        backend.prepare_request()
+
+
+def test_repeated_briefly_healthy_workers_share_three_attempt_budget(tmp_path, monkeypatch):
+    backend = _native_backend(tmp_path, monkeypatch)
+    backend.is_loaded = True
+    attempts = []
+    def restart(*args):
+        attempts.append(1)
+        backend._process = SimpleNamespace(poll=lambda: None)
+        backend.is_loaded = True
+    monkeypatch.setattr(backend, '_restart_profile', restart)
+    for _ in range(3):
+        backend._process = SimpleNamespace(poll=lambda: 7)
+        backend.prepare_request()
+    backend._process = SimpleNamespace(poll=lambda: 7)
+    with pytest.raises(RuntimeError, match='3 automatic reload attempts'):
+        backend.prepare_request()
+    assert len(attempts) == 3 and not backend.is_loaded
+
+
+def test_worker_recovery_cancel_is_not_retried(tmp_path, monkeypatch):
+    backend = _native_backend(tmp_path, monkeypatch)
+    backend.is_loaded = True
+    backend._process = SimpleNamespace(poll=lambda: 13)
+    attempts = []
+    def restart(*args):
+        attempts.append(1)
+        backend.cancel_generation()
+        raise RuntimeError('cancelled')
+    monkeypatch.setattr(backend, '_restart_profile', restart)
+    assert not backend.recover_dead_worker()
+    assert len(attempts) == 1
+
+
+def test_worker_crash_after_partial_output_is_not_replayed(tmp_path, monkeypatch):
+    from core.engines.prism_speculative_engine import PrismSpeculativeReasoningBackend
+    backend = _native_backend(tmp_path, monkeypatch)
+    backend.is_loaded = True
+    backend._process = SimpleNamespace(poll=lambda: None)
+    def stream(owner, *args, **kwargs):
+        yield 'partial content'
+        owner._process = SimpleNamespace(poll=lambda: 17)
+        raise RuntimeError('worker died')
+    monkeypatch.setattr(PrismSpeculativeReasoningBackend, 'stream_generate_tokens', stream)
+    monkeypatch.setattr(backend, '_restart_profile', lambda *a: pytest.fail('must not replay a partial answer'))
+    response = backend.stream_generate_tokens('prompt')
+    assert next(response) == 'partial content'
+    with pytest.raises(RuntimeError, match='worker died'):
+        next(response)
+
+
+def test_real_worker_exit_is_reloaded_and_health_proven(tmp_path, monkeypatch):
+    """Exercise actual process ownership, startup failures and loopback health."""
+    backend = _native_backend(tmp_path, monkeypatch)
+    backend.preflight()
+    launches = []
+    script = '''import http.server, sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(b'{"status":"ok"}')
+    def log_message(self, *args): pass
+http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()
+'''
+    def command(port):
+        launches.append(port)
+        if len(launches) in (2, 3):
+            return [sys.executable, '-c', 'raise SystemExit(31)']
+        return [sys.executable, '-c', script, str(port)]
+    monkeypatch.setattr(backend, '_build_command', command)
+    try:
+        backend._start_verified_server(lambda: False, startup_timeout=5)
+        initial = backend._process
+        initial.terminate()
+        initial.wait(timeout=5)
+        assert backend.worker_recovery_needed()
+        backend.prepare_request()
+        assert len(launches) == 4 and backend._process is not initial
+        assert backend._request('/health', timeout=2) == {'status': 'ok'}
+        assert len(backend.owned_process_ids()) == 1
+    finally:
+        backend.unload_model()
+    assert backend.owned_process_ids() == []

@@ -100,6 +100,10 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         self._sycl_guard_thread = None
         self._sycl_memory_pressure = False
         self._native_emergency_stop = False
+        self._native_guard_reason = ""
+        self._recovery_attempts = 0
+        self._recovery_error = ""
+        self._recovery_cancel_request = None
         defaults = {"top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0}
         defaults.update(kwargs.pop("sampling_defaults", {}) or {})
         super().__init__(model_path, server_path or "unprepared-bonsai-server",
@@ -248,6 +252,8 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
             return self._cancelled.is_set() or was_cancelled()
 
         try:
+            self._recovery_attempts = 0
+            self._recovery_error = ""
             self._raw_t2_disabled = False
             self._compact_candidate = None
             self._compact_text_only = False
@@ -327,6 +333,7 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         self._startup_retryable = False
         self._sycl_memory_pressure = False
         self._native_emergency_stop = False
+        self._native_guard_reason = ""
         sycl = bool(self._compact_text_only or is_managed_auto_sycl_server(self.server_path))
         if sycl or self._memory_cap_gib() is not None:
             stop = threading.Event()
@@ -345,6 +352,7 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
                     if reason:
                         # A true emergency or missing cap telemetry is a stop,
                         # not permission to load another worker.
+                        self._native_guard_reason = reason
                         self._native_emergency_stop = emergency or reason.startswith("Unable to measure")
                         self._sycl_memory_pressure = sycl and not self._native_emergency_stop
                         logging.getLogger(__name__).warning("Bonsai native memory guard: %s", reason)
@@ -455,15 +463,14 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
                     iterator.close()
 
             try:
-                for attempt in range(2):
+                while True:
                     try:
                         yield from relay()
                         break
                     except (RuntimeError, OSError):
-                        if (attempt == 1 or emitted or not self._sycl_memory_pressure or self._cancelled.is_set()
-                                or self._external_cancelled(cancelled)):
+                        if (emitted or self._cancelled.is_set() or self._external_cancelled(cancelled)
+                                or not self.worker_recovery_needed() or not self.recover_dead_worker(cancelled)):
                             raise
-                        self._switch_to_vulkan(cancelled)
                 generation = self.last_generation
                 timings = generation.get("timings") or {}
                 cache_n = timings.get("cache_n")
@@ -488,6 +495,8 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
                         # request wait across the discarded empty cached attempt.
                         metrics["request_ttft_s"] = max(0.0, metrics["first_token_at"] - started)
             finally:
+                if emitted and not self._calibrating and self.last_generation.get("status") == "completed":
+                    self._recovery_attempts = 0
                 self._prefix_reusable = bool(emitted and not self._calibrating and not self._cancelled.is_set()
                                              and self.last_generation.get("status") == "completed"
                                              and self.last_generation.get("stop_type") != "tool_boundary")
@@ -503,9 +512,22 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
     def cancel_generation(self):
         self._prefix_reusable = False
         request = self._load_cancel_request
-        if request is not None and self._cleanup_thread != threading.get_ident():
-            request.set()
+        if self._cleanup_thread != threading.get_ident():
+            if request is not None:
+                request.set()
+            recovery = self._recovery_cancel_request
+            if recovery is not None:
+                recovery.set()
         return super().cancel_generation()
+
+    def unload_model(self):
+        # Explicit unload cancels an in-flight recovery before waiting for
+        # ownership; internal profile cleanup uses _unload_locked directly.
+        recovery = self._recovery_cancel_request
+        if recovery is not None:
+            recovery.set()
+        with self._learning_lock, self._io_lock:
+            self._unload_locked()
 
     def _unload_locked(self):
         if self._sycl_guard_stop is not None:
@@ -545,14 +567,95 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         finally:
             self._load_cancel_request = previous
 
+    def worker_recovery_needed(self):
+        """Cheap idle-poll predicate: never restart an intentionally unloaded model."""
+        process = self._process
+        return bool(self._recovery_error or (self.is_loaded and process is not None
+                                             and process.poll() is not None))
+
+    def _fail_worker_recovery(self, message):
+        self._recovery_error = self.last_error = message
+        self._unload_locked()
+        raise RuntimeError(message)
+
+    def recover_dead_worker(self, cancelled=None):
+        """Recover this selected worker only, without replaying any conversation.
+
+        The IO lock serializes GUI idle recovery and requests; three attempts
+        are shared across successive exits until an actual generation completes.
+        A manual load starts a fresh budget. Guard stops are not crashes.
+        """
+        with self._io_lock:
+            if self._recovery_error:
+                raise RuntimeError(self._recovery_error)
+            process = self._process
+            if not self.is_loaded or process is None or process.poll() is None:
+                return False
+            code = process.poll()
+            reason = self._native_guard_reason
+            if self._native_emergency_stop or (reason and not self._sycl_memory_pressure):
+                self._fail_worker_recovery(f"Bonsai worker stopped for safety: {reason or 'emergency stop'}; automatic reload disabled.")
+            if self._cancelled.is_set() or self._external_cancelled(cancelled):
+                return False
+            recovery = threading.Event()
+            self._recovery_cancel_request = recovery
+            detail = f"native worker exit code {code}"
+            logger = logging.getLogger(__name__)
+            try:
+                while self._recovery_attempts < 3:
+                    if recovery.is_set() or self._external_cancelled(cancelled):
+                        return False
+                    self._recovery_attempts += 1
+                    attempt = self._recovery_attempts
+                    logger.warning("Bonsai worker exited (code %s); reload attempt %s/3", code, attempt)
+                    try:
+                        # Respect existing cap-based fallback; on repeated unexpected
+                        # managed SYCL exits try Vulkan on the final attempt only.
+                        if self._sycl_memory_pressure or (attempt == 3 and self._managed_server and (
+                                self._compact_text_only or is_managed_auto_sycl_server(self.server_path))):
+                            self._switch_to_vulkan(lambda: recovery.is_set() or self._external_cancelled(cancelled))
+                        else:
+                            self._restart_profile(dict(self._execution_profile), lambda: recovery.is_set() or self._external_cancelled(cancelled), 180.0)
+                        if self.is_loaded and self._process is not None and self._process.poll() is None:
+                            self.last_error = ""
+                            return True
+                        detail = "reloaded worker exited before remaining ready"
+                    except Exception as exc:
+                        detail = str(exc) or type(exc).__name__
+                        logger.warning("Bonsai reload attempt %s/3 failed (%s)", attempt, type(exc).__name__)
+                    if recovery.is_set() or self._external_cancelled(cancelled):
+                        return False
+                    if self._native_emergency_stop or (self._native_guard_reason and not self._sycl_memory_pressure):
+                        self._fail_worker_recovery(f"Bonsai reload stopped for safety: {self._native_guard_reason or 'emergency stop'}.")
+                self._fail_worker_recovery(f"Bonsai worker exited (code {code}); 3 automatic reload attempts failed: {detail}")
+            finally:
+                self._recovery_cancel_request = None
+
     def prepare_request(self):
         """Reset a completed cancellation before template/tokenizer API calls."""
         with self._io_lock:
-            if self._sycl_memory_pressure and self._process is not None and self._process.poll() is not None:
-                self._switch_to_vulkan()
+            if self._recovery_error:
+                raise RuntimeError(self._recovery_error)
+            self._cancelled.clear()
+            while self.worker_recovery_needed():
+                if not self.recover_dead_worker():
+                    break
             if not self.is_loaded or self._process is None or self._process.poll() is not None:
                 raise RuntimeError("The selected Bonsai server is not running")
-            self._cancelled.clear()
+
+    def _request(self, path, payload=None, timeout=120.0):
+        # Template/tokenizer operations are side-effect free. Recover a crash
+        # in the gap after prepare_request, but never replay generation or tools.
+        if path not in {"/apply-template", "/tokenize"}:
+            return super()._request(path, payload, timeout=timeout)
+        with self._io_lock:
+            while True:
+                try:
+                    return super()._request(path, payload, timeout=timeout)
+                except (RuntimeError, OSError):
+                    if (self._cancelled.is_set() or not self.worker_recovery_needed()
+                            or not self.recover_dead_worker()):
+                        raise
 
     def get_speculative_telemetry(self):
         result = super().get_speculative_telemetry()

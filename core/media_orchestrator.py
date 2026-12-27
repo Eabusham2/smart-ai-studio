@@ -184,7 +184,7 @@ class MediaController:
 
     def _notify(self, text):
         try:
-            post_ui(self.app, lambda: self.app._append_ai_message(text))
+            post_ui(self.app, lambda: self.app._append_ai_message(text, studio_status=True))
         except Exception:
             pass
 

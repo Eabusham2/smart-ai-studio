@@ -328,7 +328,7 @@ class PrismSpeculativeReasoningBackend:
         deadline = time.monotonic() + startup_timeout
         while time.monotonic() < deadline and not cancelled_now():
             if self._process.poll() is not None:
-                raise RuntimeError("The native server exited before becoming ready")
+                raise RuntimeError(f"The native server exited before becoming ready (code {self._process.poll()})")
             try:
                 result = self._request("/health", timeout=1.0)
                 if result.get("status") != "ok":
