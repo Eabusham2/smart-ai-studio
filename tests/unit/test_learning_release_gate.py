@@ -83,3 +83,16 @@ def test_recurrent_reuse_allows_packaging_but_never_bypasses_release_tests(worke
     assert job_allowed("package", "push", ref, recurrent_reuse=True, failure=worker)
     assert not release_allowed("push", ref, recurrent_reuse=True, failure="test")
     assert not release_allowed("push", ref, recurrent_reuse=True, failure="package")
+
+
+def test_cuda_packager_checks_host_imports_before_expensive_build():
+    job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["package"]
+    steps = job["steps"]
+    check = next(i for i, step in enumerate(steps) if step.get("name") == "Verify CUDA package host dependencies before compiling")
+    build = next(i for i, step in enumerate(steps) if step.get("name") == "Build bundled runtime and test relocated first launch")
+    assert check < build
+    assert steps[check]["if"] == "runner.os != 'macOS'"
+    assert "python -m pip install -r tools/requirements-ci.txt" in steps[check]["run"]
+    assert "from core.gguf_image_runtime import validate_runtime_bundle" in steps[check]["run"]
+    assert not steps[check].get("continue-on-error")
+    assert job["timeout-minutes"] == 360
