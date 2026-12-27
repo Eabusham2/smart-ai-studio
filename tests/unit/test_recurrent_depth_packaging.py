@@ -78,7 +78,8 @@ def test_ci_requires_every_platform_family_before_packaging():
     assert "recurrent-build" in jobs["package"]["needs"]
     assert "needs.recurrent-build.result == 'success'" in jobs["package"]["if"]
     msvc = next(step for step in build["steps"] if step.get("uses", "").startswith("ilammy/msvc-dev-cmd@"))
-    assert msvc["with"]["toolset"] == "${{ matrix.kind == 'bitnet' && '14.44' || '' }}"
+    # CUDA 12.8 requires the supported VS 2022 toolset for all Windows workers.
+    assert msvc["with"]["toolset"] == "14.44"
     commands = "\n".join(step.get("run", "") for step in build["steps"])
     assert "tools/native_depth/build_worker.py" in commands
     assert "generate" not in commands and "huggingface" not in commands
