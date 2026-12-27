@@ -170,6 +170,9 @@ def install_gui_speed_tuning(module=None) -> None:
             float(getattr(self, "_memory_limit_gb", 0.0) or 0.0)
             if getattr(self, "_memory_limit_enabled", False) else None
         )
+        backend = getattr(self.engine, "gguf_backend", None)
+        if getattr(backend, "publisher_chat_template", False):
+            backend.speed_memory_limit_gb = self.engine.speed_memory_limit_gb
 
     def _save_preference(self) -> None:
         try:
@@ -446,7 +449,10 @@ def install_gui_speed_tuning(module=None) -> None:
                 _status(self, "Speed tuning is running. Cancel it or wait before using the model.")
                 return None
             _sync_memory_limit(self)
-            return method(self, *args, **kwargs)
+            result = method(self, *args, **kwargs)
+            if method.__name__ in {"_on_memory_limit_toggle", "_on_memory_limit_entry_commit"}:
+                _sync_memory_limit(self)
+            return result
         return guarded
 
     # Guard direct handlers too, so keyboard shortcuts and already-open menus

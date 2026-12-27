@@ -379,13 +379,15 @@ def test_cuda_auto_probe_and_vulkan_fallback(machine, monkeypatch):
         runtime.ensure_bonsai_server()
 
 
-@pytest.mark.parametrize("free,fail_full,expected", [
-    (20.7, False, ["sycl"]),
-    (20.7, True, ["sycl", "compact"]),
-    (19.2, False, ["compact"]),
-    (18.0, False, ["vulkan"]),
+@pytest.mark.parametrize("free,fail_full,cap,expected", [
+    (20.7, False, None, ["sycl"]),
+    (20.7, True, None, ["sycl", "compact"]),
+    (19.2, False, None, ["compact"]),
+    (18.0, False, None, ["vulkan"]),
+    (19.2, False, 21.0, ["sycl"]),
+    (18.0, True, 21.0, ["sycl", "compact"]),
 ])
-def test_compact_fallback_order_and_headroom(machine, monkeypatch, tmp_path, free, fail_full, expected):
+def test_compact_fallback_order_and_headroom(machine, monkeypatch, tmp_path, free, fail_full, cap, expected):
     from config.bonsai_models import CRACK_GGUF_FILE
     from core.engines import bonsai25_engine as module
     from core.engines.prism_speculative_engine import PrismSpeculativeReasoningBackend
@@ -410,7 +412,7 @@ def test_compact_fallback_order_and_headroom(machine, monkeypatch, tmp_path, fre
         return True
     monkeypatch.setattr(PrismSpeculativeReasoningBackend, "_start_verified_server", start)
     backend = module.Bonsai25ReasoningBackend(str(tmp_path / CRACK_GGUF_FILE), n_ctx=65536,
-                                               n_gpu_layers=-1, mode="mtp")
+                                               n_gpu_layers=-1, mode="mtp", memory_limit_gb=cap)
     assert backend.load_model()
     assert starts == expected
     assert backend._compact_text_only == (expected[-1] == "compact")
@@ -478,3 +480,27 @@ def test_compact_start_failure_falls_back_to_vulkan(machine, monkeypatch, tmp_pa
     assert starts == [compact, vulkan]
     assert not backend._compact_text_only
     backend.unload_model()
+
+
+def test_live_memory_cap_uses_app_and_worker_total(monkeypatch, tmp_path):
+    from core.engines import bonsai25_engine as module
+    from core.memory_watchdog import SystemMemoryWatchdog
+    backend = module.Bonsai25ReasoningBackend(str(tmp_path / "target.gguf"), memory_limit_gb=20)
+    monkeypatch.setattr(module, "available_ram_gib", lambda: 1.2)
+    monkeypatch.setattr(backend, "owned_process_ids", lambda: [123])
+    used = [19.9]
+    def stats(owned_pids):
+        assert owned_pids == [123]
+        return {"process_memory_known": True, "owned_memory_complete": True,
+                "total_allocated_bytes": int(used[0]*1024**3)}
+    monkeypatch.setattr(SystemMemoryWatchdog, "get_detailed_memory_breakdown", stats)
+    assert backend._memory_guard_reason(sycl=True) is None
+    used[0] = 20
+    assert "20 GiB" in backend._memory_guard_reason(sycl=True)
+    backend.speed_memory_limit_gb = 21
+    assert backend._memory_guard_reason(sycl=True) is None
+    backend.speed_memory_limit_gb = None
+    assert "Emergency" in backend._memory_guard_reason(sycl=True)
+    backend.speed_memory_limit_gb = 25
+    monkeypatch.setattr(module, "available_ram_gib", lambda: .9)
+    assert "Emergency" in backend._memory_guard_reason(sycl=True)
