@@ -1,0 +1,106 @@
+name: Publish already verified v2.3.10 packages
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: smartai-release-${{ github.repository }}-latest
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: v2.3.10
+      RELEASE_COMMIT: 55ae8017a194fd6a380541a3f1d4688f78a560a9
+      SOURCE_RUN: '52144657045'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify exact trusted source run and package artifacts
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const {owner,repo}=context.repo;
+            const run_id=Number(process.env.SOURCE_RUN);
+            const {data:run}=await github.rest.actions.getWorkflowRun({owner,repo,run_id});
+            if(run.head_sha!==process.env.RELEASE_COMMIT||run.head_branch!=='main'||run.event!=='push'||run.head_repository.full_name!==`${owner}/${repo}`||run.status!=='completed'||run.path!=='.github/workflows/ci-build-release.yml')throw Error('Wrong source build');
+            const {data:relation}=await github.rest.repos.compareCommits({owner,repo,base:process.env.RELEASE_COMMIT,head:context.sha});
+            if(!['ahead','identical'].includes(relation.status))throw Error('Source build is not an ancestor');
+            const jobs=await github.paginate(github.rest.actions.listJobsForWorkflowRun,{owner,repo,run_id,filter:'latest',per_page:100});
+            const names=['Verify Existing Green Gate','Regression Gate (ubuntu-latest, Python 3.11)','Native MLX Learning (ubuntu-latest, cpu)','Native MLX Learning (windows-latest, cpu)','Native MLX Learning (macos-latest, metal)','Reuse Native Verifier (cpu, verified artifact)','Reuse Native Verifier (metal, verified artifact)',
+              ...['Linux-x86_64','Windows-x86_64','macOS-arm64'].map(target=>`Portable and Setup (${target}, no models)`),
+              ...['Linux-x86_64','Windows-x86_64'].flatMap(target=>['media','wheels'].map(component=>`Compile Package CUDA (${target}, ${component}, no models)`))];
+            if(!names.every(name=>jobs.filter(job=>job.name===name&&job.conclusion==='success').length===1))throw Error('A required build or verification job failed');
+            const artifacts=await github.paginate(github.rest.actions.listWorkflowRunArtifacts,{owner,repo,run_id,per_page:100});
+            for(const [name,id] of [['SmartAI-ready-Windows-x86_64',17999842622],['SmartAI-ready-Linux-x86_64',17999183764],['SmartAI-ready-macOS-arm64',17998962906]]) {
+              const matches=artifacts.filter(a=>a.name===name);
+              if(matches.length!==1||matches[0].id!==id||matches[0].expired||!/^sha256:[a-f0-9]{64}$/.test(matches[0].digest||''))throw Error('Unverified original artifact: '+name);
+            }
+            const {data:ref}=await github.rest.git.getRef({owner,repo,ref:'heads/main'});
+            if(ref.object.sha!==context.sha)throw Error('Newer source work superseded this publication');
+      - name: Fetch exact successful package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: SmartAI-ready-*
+          path: dist
+          merge-multiple: true
+          run-id: '52144657045'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify original package bytes and split Setup helpers
+        run: python -m tools.prepare_release_helpers dist --commit "$RELEASE_COMMIT" --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY"
+      - name: Build and verify the canonical Mac installer
+        run: |
+          python -m tools.build_macos_full_installer --receipt dist/SmartAI-macOS-arm64.receipt.json --output-dir dist --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT"
+          unzip -p dist/Install-SmartAI-macOS-Full.zip Install-SmartAI-macOS-Full.command | /bin/bash -n
+          python tools/verify_release_packages.py dist --require-cuda --commit "$RELEASE_COMMIT" --include-installer --manifest release-assets.json
+      - name: Create immutable version draft and upload verified assets
+        shell: bash
+        run: |
+          if gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null | grep -qx false; then
+            echo "Version already published; never overwrite." >&2; exit 1
+          fi
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --target "$RELEASE_COMMIT" --title "Smart AI Studio $RELEASE_TAG" --draft --notes "Packaging verified release assets"
+          fi
+          python - <<'PYUPLOAD'
+          from pathlib import Path
+          import json,os,subprocess
+          rows=json.loads(Path('release-assets.json').read_text())['assets']
+          for row in rows:
+              subprocess.run(['gh','release','upload',os.environ['RELEASE_TAG'],str(Path('dist')/row['name']),'--clobber'],check=True)
+          PYUPLOAD
+          GITHUB_SHA="$RELEASE_COMMIT" python tools/render_release_notes.py
+      - name: Verify remote uploaded digests then publish exact tested commit
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs=require('fs').promises,{owner,repo}=context.repo;
+            const tag=process.env.RELEASE_TAG,commit=process.env.RELEASE_COMMIT;
+            const manifest=JSON.parse(await fs.readFile('release-assets.json','utf8'));
+            if(manifest.schema!==1||manifest.commit!==commit||!Array.isArray(manifest.assets)||manifest.assets.length<10||manifest.assets.length>64||new Set(manifest.assets.map(x=>x.name)).size!==manifest.assets.length)throw Error('Invalid release manifest');
+            const releases=await github.paginate(github.rest.repos.listReleases,{owner,repo,per_page:100});
+            const release=releases.find(item=>item.tag_name===tag&&item.draft);
+            if(!release)throw Error('No matching draft; refusing to overwrite published release');
+            const assets=await github.paginate(github.rest.repos.listReleaseAssets,{owner,repo,release_id:release.id,per_page:100});
+            if(assets.length!==manifest.assets.length)throw Error('Unexpected extra assets');
+            for(const row of manifest.assets){
+              const matches=assets.filter(a=>a.name===row.name);
+              if(matches.length!==1||matches[0].state!=='uploaded'||matches[0].size!==row.size||matches[0].digest!=='sha256:'+row.sha256)throw Error('Asset verification failed: '+row.name);
+            }
+            const {data:ref}=await github.rest.git.getRef({owner,repo,ref:'heads/main'});
+            if(ref.object.sha!==context.sha)throw Error('Newer source work superseded publication');
+            try {
+              const {data:existing}=await github.rest.git.getRef({owner,repo,ref:'tags/'+tag});
+              if(existing.object.type!=='commit'||existing.object.sha!==commit)throw Error('Version tag already points elsewhere');
+            }catch(error){if(error.status!==404)throw error;}
+            await github.rest.repos.updateRelease({owner,repo,release_id:release.id,name:'Smart AI Studio '+tag,body:await fs.readFile('smartai-release-notes.md','utf8'),target_commitish:commit,draft:false,make_latest:'true'});
+            const {data:published}=await github.rest.repos.getReleaseByTag({owner,repo,tag});
+            const {data:versionRef}=await github.rest.git.getRef({owner,repo,ref:'tags/'+tag});
+            if(published.draft||versionRef.object.sha!==commit)throw Error('Published version identity mismatch');
+            core.notice('Published exact verified v2.3.10 package commit '+commit);

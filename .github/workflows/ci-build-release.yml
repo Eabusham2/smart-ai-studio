@@ -1272,6 +1272,11 @@ jobs:
           pattern: SmartAI-ready-*
           path: dist
           merge-multiple: true
+      - name: Prepare version-pinned split download helpers
+        if: steps.release_info.outputs.skip != 'true'
+        env:
+          RELEASE_TAG: ${{ steps.release_info.outputs.tag_name }}
+        run: python -m tools.prepare_release_helpers dist --commit "$GITHUB_SHA" --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY"
       - name: Verify the canonical portable and setup packages
         if: steps.release_info.outputs.skip != 'true'
         run: python tools/verify_release_packages.py dist --require-cuda --commit "$GITHUB_SHA"
@@ -1336,7 +1341,7 @@ jobs:
             const manifest = JSON.parse(await fs.readFile('release-assets.json', 'utf8'));
             const expected = manifest.assets;
             if (manifest.schema !== 1 || manifest.commit !== context.sha || !Array.isArray(expected) ||
-                expected.length < 10 || expected.length > 19 || new Set(expected.map(item => item.name)).size !== expected.length) {
+                expected.length < 10 || expected.length > 64 || new Set(expected.map(item => item.name)).size !== expected.length) {
               throw new Error('Invalid canonical release asset manifest.');
             }
             let release;

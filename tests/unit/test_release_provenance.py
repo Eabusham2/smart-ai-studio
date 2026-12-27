@@ -292,3 +292,22 @@ def test_windows_large_cuda_portable_has_verified_split_download(tmp_path):
     assert 'Get-FileHash' in helper.read_text()
     notes = render_notes('Eabusham2/smart-ai-studio', SHA, 'v2.3.10', Path('docs/releases'), root)
     assert 'Download-SmartAI-Windows.ps1' in notes
+
+def test_setup_split_artifact_can_be_verified_with_its_own_downloader(tmp_path):
+    from tools.build_release_package import split_large
+    from tools.portable_download import write_linux_downloader
+    root=tmp_path/'dist'
+    package_fixture(root)
+    target='Linux-x86_64'
+    archive=root/f'SmartAI-{target}-Setup.zip'
+    parts=split_large(archive,limit=10)
+    helper=write_linux_downloader(archive.with_name(archive.name+'.parts.json'),root,repository='Eabusham2/smart-ai-studio',tag='v2.3.10')
+    assert helper.name=='Download-SmartAI-Linux-Setup.sh'
+    receipt=root/f'SmartAI-{target}.receipt.json'
+    value=json.loads(receipt.read_text())
+    value['files']=[row for row in value['files'] if row['name']!=archive.name]+[file_record(path) for path in [*parts,helper]]
+    receipt.write_text(json.dumps(value))
+    names={item['name'] for item in verify(root,SHA,include_installer=True)}
+    assert helper.name in names
+    assert archive.name+'.part000' in names
+    assert 'Download-SmartAI-Linux.sh' in names

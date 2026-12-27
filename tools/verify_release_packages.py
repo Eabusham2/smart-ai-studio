@@ -13,7 +13,7 @@ INSTALLER = 'Install-SmartAI-macOS-Full.zip'
 INSTALLER_COMMAND = 'Install-SmartAI-macOS-Full.command'
 LINUX_DOWNLOADER = 'Download-SmartAI-Linux.sh'
 WINDOWS_DOWNLOADER = 'Download-SmartAI-Windows.ps1'
-MAX_RELEASE_ASSETS = 19
+MAX_RELEASE_ASSETS = 64
 HASH = re.compile(r'^[a-f0-9]{64}$')
 
 
@@ -60,7 +60,10 @@ def verify(root, commit, *, include_installer=False, require_cuda=False):
         allowed = {portable, setup}
         downloader = LINUX_DOWNLOADER if target.startswith('Linux') else WINDOWS_DOWNLOADER if target.startswith('Windows') else None
         if downloader:
-            allowed.update({portable + '.parts.json', downloader})
+            setup_downloader = downloader.replace(".sh","-Setup.sh") if downloader.endswith(".sh") else downloader.replace(".ps1","-Setup.ps1")
+            allowed.update({portable + ".parts.json", setup + ".parts.json", downloader, setup_downloader})
+        else:
+            setup_downloader = None
         names = set()
         rows = {}
         for item in files:
@@ -68,7 +71,7 @@ def verify(root, commit, *, include_installer=False, require_cuda=False):
             if (not isinstance(name, str) or Path(name).name != name or name in names
                     or '\\' in name or not HASH.fullmatch(str(item.get('sha256', '')))):
                 raise RuntimeError('Unsafe, duplicate or unverified package name')
-            is_part = downloader is not None and re.fullmatch(re.escape(portable) + r'\.part\d{3}', name)
+            is_part = downloader is not None and any(re.fullmatch(re.escape(archive) + r'\.part\d{3}', name) for archive in (portable,setup))
             if name not in allowed and not is_part:
                 raise RuntimeError('Unexpected release file: ' + name)
             names.add(name)
@@ -83,27 +86,32 @@ def verify(root, commit, *, include_installer=False, require_cuda=False):
                 raise RuntimeError('Package hash mismatch: ' + name)
             rows[name] = item
             expected.append(actual)
-        if setup not in names:
-            raise RuntimeError('Both portable and setup packages are required: ' + target)
-        if portable in names:
-            if names != {portable, setup}:
-                raise RuntimeError('Unsplit package has redundant support files: ' + target)
-        else:
-            if not downloader or portable + '.parts.json' not in names or downloader not in names:
-                raise RuntimeError('Split portable package or automatic downloader is missing: ' + target)
-            manifest = json.loads((root / (portable + '.parts.json')).read_text(encoding='utf-8'))
-            parts = manifest.get('parts')
-            if (manifest.get('archive') != portable or not HASH.fullmatch(str(manifest.get('sha256', '')))
-                    or not isinstance(parts, list) or not parts):
-                raise RuntimeError('Invalid split archive manifest: ' + target)
-            part_names = []
-            for index, part in enumerate(parts):
-                name = portable + f'.part{index:03d}'
-                if not isinstance(part, dict) or part.get('name') != name or rows.get(name) != part:
-                    raise RuntimeError('Incomplete or inconsistent split archive: ' + target)
-                part_names.append(name)
-            if names != {setup, portable + '.parts.json', downloader, *part_names}:
-                raise RuntimeError('Split archive contains redundant files: ' + target)
+        required=set()
+        for archive,helper in ((portable,downloader),(setup,setup_downloader)):
+            if archive in names:
+                required.add(archive)
+                continue
+            metadata=archive+'.parts.json'
+            if not helper or metadata not in names or helper not in names:
+                raise RuntimeError('Both portable and setup packages are required; split archive or automatic downloader is missing: '+target)
+            manifest=json.loads((root/metadata).read_text(encoding='utf-8'))
+            parts=manifest.get('parts')
+            if (manifest.get('archive')!=archive or not HASH.fullmatch(str(manifest.get('sha256','')))
+                    or not isinstance(parts,list) or not 1<=len(parts)<=100):
+                raise RuntimeError('Invalid split archive manifest: '+target)
+            digest=hashlib.sha256()
+            for index,part in enumerate(parts):
+                name=archive+f'.part{index:03d}'
+                if not isinstance(part,dict) or part.get('name')!=name or rows.get(name)!=part:
+                    raise RuntimeError('Incomplete or inconsistent split archive: '+target)
+                required.add(name)
+                with (root/name).open('rb') as incoming:
+                    for block in iter(lambda:incoming.read(8*1024*1024),b''):digest.update(block)
+            if digest.hexdigest()!=manifest['sha256']:
+                raise RuntimeError('Complete split archive checksum mismatch: '+archive)
+            required.update({metadata,helper})
+        if names!=required:
+            raise RuntimeError('Split or unsplit package contains redundant files: '+target)
         expected.append(file_record(receipt_path))
     if include_installer:
         path = root / INSTALLER

@@ -116,7 +116,7 @@ def write_linux_downloader(manifest_path, output_dir, *, repository, tag,
     """
     manifest = json.loads(Path(manifest_path).read_text(encoding='utf-8'))
     archive = manifest.get('archive', '')
-    if not re.fullmatch(r'SmartAI-Linux-[A-Za-z0-9_]+-portable\.zip', archive):
+    if not re.fullmatch(r'SmartAI-Linux-[A-Za-z0-9_]+-(?:portable|Setup)\.zip', archive):
         raise ValueError('Unsafe or unsupported portable archive name')
     full_hash = manifest.get('sha256', '')
     if not re.fullmatch(r'[0-9a-f]{64}', full_hash):
@@ -153,7 +153,9 @@ def write_linux_downloader(manifest_path, output_dir, *, repository, tag,
     script = _SCRIPT
     for marker, value in replacements.items():
         script = script.replace(marker, value)
-    destination = Path(output_dir) / 'Download-SmartAI-Linux.sh'
+    destination = Path(output_dir) / ('Download-SmartAI-Linux-Setup.sh' if archive.endswith('-Setup.zip') else 'Download-SmartAI-Linux.sh')
+    if archive.endswith('-Setup.zip'):
+        script = script.replace('portable','Setup').replace('Portable','Setup').replace('Download-SmartAI-Linux.sh','Download-SmartAI-Linux-Setup.sh')
     destination.write_text(script, encoding='utf-8')
     destination.chmod(0o755)
     return destination
@@ -163,7 +165,7 @@ def write_windows_downloader(manifest_path, output_dir, *, repository, tag):
     """Windows split-package helper; verifies every part and final ZIP."""
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     archive = manifest.get("archive", "")
-    if not re.fullmatch(r"SmartAI-Windows-x86_64-portable\.zip", archive):
+    if not re.fullmatch(r"SmartAI-Windows-x86_64-(?:portable|Setup)\.zip", archive):
         raise ValueError("Unsafe Windows portable archive name")
     checksum = manifest.get("sha256", "")
     parts = manifest.get("parts")
@@ -225,6 +227,6 @@ try {
 }
 """
     script = script.replace("@@BASE@@", base).replace("@@MANIFEST@@", metadata)
-    destination = Path(output_dir) / "Download-SmartAI-Windows.ps1"
+    destination = Path(output_dir) / ("Download-SmartAI-Windows-Setup.ps1" if archive.endswith("-Setup.zip") else "Download-SmartAI-Windows.ps1")
     destination.write_text(script, encoding="utf-8")
     return destination

@@ -50,6 +50,8 @@ def render_notes(repository, commit, tag, overrides, dist, *, run=subprocess.run
     else:
         windows = f"[Portable ZIP]({base}SmartAI-Windows-x86_64-portable.zip)"
         windows_step = "Extract the ZIP and run SmartAI.exe."
+    windows_setup = "Download-SmartAI-Windows-Setup.ps1" if (Path(dist) / "Download-SmartAI-Windows-Setup.ps1").is_file() else "SmartAI-Windows-x86_64-Setup.zip"
+    linux_setup = "Download-SmartAI-Linux-Setup.sh" if (Path(dist) / "Download-SmartAI-Linux-Setup.sh").is_file() else "SmartAI-Linux-x86_64-Setup.zip"
     downloads = f"""## Downloads
 
 | Platform | Download | Next step |
@@ -59,7 +61,7 @@ def render_notes(repository, commit, tag, overrides, dist, *, run=subprocess.run
 | Linux x64 | {linux} | {linux_step} |
 
 - [Mac portable ZIP]({base}SmartAI-macOS-arm64-portable.zip) is also available.
-- Smaller Setup downloads: [Mac]({base}SmartAI-macOS-arm64-Setup.zip), [Windows]({base}SmartAI-Windows-x86_64-Setup.zip), [Linux]({base}SmartAI-Linux-x86_64-Setup.zip). These install private dependencies on first launch.
+- Smaller Setup downloads: [Mac]({base}SmartAI-macOS-arm64-Setup.zip), [Windows]({base}{windows_setup}), [Linux]({base}{linux_setup}). These install private dependencies on first launch.
 - Quit Smart AI Studio before upgrading. In-app updates preserve the installed package format, downloaded models, and user data.
 """
     return changes + "\n\n" + downloads
