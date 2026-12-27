@@ -105,3 +105,27 @@ def test_windows_ordinary_cuda_packager_uses_same_parallel_generator_as_pro():
     assert pro["env"]["CMAKE_GENERATOR"] == "Ninja"
     assert 'if [ "${{ runner.os }}" = "Windows" ]; then\n  export CMAKE_GENERATOR=Ninja' in package["run"]
     assert package["env"]["SMARTAI_REQUIRE_CUDA_BUILD"] == "1"
+
+
+def test_cuda_compiles_are_separate_parallel_required_jobs():
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    compile_job = jobs['package-cuda-build']
+    assert {(row['target'], row['component']) for row in compile_job['strategy']['matrix']['include']} == {
+        (target, component) for target in ('Windows-x86_64', 'Linux-x86_64') for component in ('media', 'wheels')}
+    assert compile_job['strategy']['fail-fast'] is False
+    assert compile_job['timeout-minutes'] == 360
+    build = next(step for step in compile_job['steps'] if step.get('name') == 'Compile and hash the ordinary CUDA runtime component')
+    assert '--backend cuda' in build['run'] and '--cuda-wheelhouses-only' in build['run']
+    assert 'export CMAKE_GENERATOR=Ninja' in build['run']
+    package = jobs['package']
+    assert 'package-cuda-build' in package['needs']
+    assert not job_allowed('package', 'push', 'refs/heads/main', failure='package-cuda-build')
+    assert not job_allowed('package', 'push', 'refs/heads/main', reuse=True, failure='package-cuda-build')
+    assert not job_allowed('package', 'push', 'refs/heads/main', recurrent_reuse=True, failure='package-cuda-build')
+    build = next(step for step in package['steps'] if step.get('name') == 'Build bundled runtime and test relocated first launch')
+    assert build['env']['SMARTAI_REQUIRE_PREBUILT_CUDA'] == '1'
+    assert 'package-cuda-media-downloads' in build['env']['SMARTAI_PREBUILT_CUDA_MEDIA_DIR']
+    assert 'package-cuda-wheel-downloads' in build['env']['SMARTAI_PREBUILT_CUDA_WHEELS_DIR']
+    for component in ('media', 'wheels'):
+        downloads = [step for step in package['steps'] if step.get('uses') == 'actions/download-artifact@v4' and step.get('with', {}).get('name', '').endswith('-' + component) and 'SmartAI-package-cuda-' in step['with']['name']]
+        assert len(downloads) == 1 and 'run-id' not in downloads[0]['with']

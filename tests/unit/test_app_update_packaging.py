@@ -49,6 +49,65 @@ class UpdatePackagingTests(unittest.TestCase):
                              [code / 'runtime/gguf-media', code / 'runtime/gguf-media-gpu'])
             self.assertFalse(calls[0][2].exists())
 
+    def test_verified_prebuilt_cuda_wheel_is_staged_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'source'; source.mkdir()
+            wheel = source / 'llama_cpp_python-0.3.38-py3-none-win_amd64.whl'
+            with zipfile.ZipFile(wheel, 'w') as archive:
+                archive.writestr('llama_cpp/lib/ggml-cuda.dll', b'fixture')
+            builder.record_native_wheel(source, cuda=True)
+            destination = root / 'destination'
+            self.assertEqual(builder.stage_prebuilt_wheelhouse(source, destination, cuda=True), '0.3.38')
+            self.assertEqual(bootstrap.verified_native_wheel(destination).read_bytes(), wheel.read_bytes())
+            wheel.write_bytes(b'tampered')
+            with self.assertRaisesRegex(RuntimeError, 'checksum mismatch'):
+                builder.stage_prebuilt_wheelhouse(source, root / 'tampered', cuda=True)
+            with zipfile.ZipFile(wheel, 'w') as archive:
+                archive.writestr('llama_cpp/lib/ggml-cpu.dll', b'fixture')
+            builder.record_native_wheel(source)
+            with self.assertRaisesRegex(RuntimeError, 'lacks CUDA backend'):
+                builder.stage_prebuilt_wheelhouse(source, root / 'not-cuda', cuda=True)
+            (source / 'unexpected.dll').write_bytes(b'fixture')
+            with self.assertRaisesRegex(RuntimeError, 'unexpected prebuilt'):
+                builder.stage_prebuilt_wheelhouse(source, root / 'unexpected')
+
+    def test_cuda_media_prebuilt_is_verified_not_compiled_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'artifact'; source.mkdir()
+            (source / 'sd-cli.exe').write_bytes(b'fixture')
+            code = root / 'code'; (code / 'runtime').mkdir(parents=True)
+            with patch.dict(os.environ, {'SMARTAI_REQUIRE_CUDA_BUILD': '1',
+                                         'SMARTAI_REQUIRE_GPU_BUILD': '1',
+                                         'SMARTAI_REQUIRE_PREBUILT_CUDA': '1',
+                                         'SMARTAI_PREBUILT_CUDA_MEDIA_DIR': str(source)}), \
+                 patch('tools.build_gguf_media_runtime.build_gguf_media_runtime') as compile_media, \
+                 patch('tools.build_gguf_media_runtime.validate_runtime_bundle', return_value=(None, {'backend': 'cuda', 'native_probe': 'compiled'})) as validate:
+                builder.package_gguf_media_runtime(code, 'Windows-x86_64', root)
+                self.assertEqual([call.kwargs['backend'] for call in compile_media.call_args_list], ['cpu', 'vulkan'])
+                self.assertEqual(validate.call_count, 2)
+                self.assertEqual((code / 'runtime/gguf-media-cuda/sd-cli.exe').read_bytes(), b'fixture')
+
+    def test_linux_downloaded_cuda_media_restores_executable_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'artifact'; source.mkdir()
+            (source / 'sd-cli').write_bytes(b'fixture')
+            (source / 'sd-cli').chmod(0o644)
+            code = root / 'code'; (code / 'runtime').mkdir(parents=True)
+            def verify(path):
+                return Path(path) / 'sd-cli', {'backend': 'cuda', 'native_probe': 'compiled'}
+            with patch.dict(os.environ, {'SMARTAI_REQUIRE_CUDA_BUILD': '1',
+                                         'SMARTAI_REQUIRE_GPU_BUILD': '1',
+                                         'SMARTAI_REQUIRE_PREBUILT_CUDA': '1',
+                                         'SMARTAI_PREBUILT_CUDA_MEDIA_DIR': str(source)}), \
+                 patch('tools.build_gguf_media_runtime.build_gguf_media_runtime'), \
+                 patch('tools.build_gguf_media_runtime.validate_runtime_bundle', side_effect=verify):
+                builder.package_gguf_media_runtime(code, 'Linux-x86_64', root)
+                if os.name != 'nt':
+                    self.assertEqual((code / 'runtime/gguf-media-cuda/sd-cli').stat().st_mode & 0o777, 0o755)
+
     def test_rolling_and_version_tags_keep_full_source_identity(self):
         examples = [
             ({'GITHUB_REF': 'refs/heads/master', 'GITHUB_REF_NAME': 'master'}, 'latest'),

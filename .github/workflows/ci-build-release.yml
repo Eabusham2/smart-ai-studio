@@ -275,7 +275,15 @@ jobs:
               const {data:coreFiles} = await github.rest.git.getTree({owner,repo,tree_sha:coreTree.sha});
               const media = coreFiles.tree.find(entry => entry.path === 'gguf_image_runtime.py' && entry.type === 'blob');
               if (!media || ![toolTree.sha,media.sha].every(sha => /^[a-f0-9]{40}$/.test(sha))) throw Error('Unverifiable compiler inputs');
-              return `${toolTree.sha}:${media.sha}`;
+              // Only the package assembler is outside the recurrent compiler's
+              // inputs. All other tool entries (including nested tree SHAs)
+              // must match exactly, so package-only fixes do not recompile Pro.
+              const {data:toolFiles} = await github.rest.git.getTree({owner,repo,tree_sha:toolTree.sha});
+              if (toolFiles.truncated || !toolFiles.tree.some(entry => entry.path === 'build_release_package.py' && entry.type === 'blob')) throw Error('Unverifiable tool tree');
+              const compiledInputs = toolFiles.tree.filter(entry => entry.path !== 'build_release_package.py')
+                .map(({path,type,mode,sha}) => ({path,type,mode,sha})).sort((a,b) => a.path.localeCompare(b.path));
+              if (!compiledInputs.length || compiledInputs.some(entry => !/^[a-f0-9]{40}$/.test(entry.sha))) throw Error('Unverifiable tool entries');
+              return JSON.stringify([compiledInputs, media.sha]);
             }
             try {
               const [inputs,currentDefinition] = await Promise.all([buildInputs(context.sha),workflowAt(context.sha)]);
@@ -891,11 +899,88 @@ jobs:
           retention-days: 30
 
 
+  package-cuda-build:
+    name: Compile Package CUDA (${{ matrix.target }}, ${{ matrix.component }}, no models)
+    needs: [preflight]
+    if: >-
+      needs.preflight.result == 'success' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' &&
+        (inputs.verify_packages ||
+         (inputs.publish_release &&
+          (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))))))
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: Linux-x86_64
+            component: media
+          - os: ubuntu-22.04
+            target: Linux-x86_64
+            component: wheels
+          - os: windows-latest
+            target: Windows-x86_64
+            component: media
+          - os: windows-latest
+            target: Windows-x86_64
+            component: wheels
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          toolset: '14.44' # CUDA 12.8 supports VS 2022
+      - name: Install Windows GPU package build tools
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python -m pip install 'cmake>=3.28,<4' ninja
+      - name: Provision CUDA 12.8 compiler and redistributables
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+        with:
+          cuda: '12.8.1'
+          method: network
+          sub-packages: ${{ runner.os == 'Windows' && '["nvcc","cudart","cublas","cublas_dev","thrust","cuda_profiler_api","nvml_dev","visual_studio_integration"]' || '["nvcc","cudart-dev","driver-dev","nvml-dev"]' }}
+          non-cuda-sub-packages: ${{ runner.os == 'Linux' && '["libcublas-dev"]' || '[]' }}
+          use-github-cache: false
+      - name: Compile and hash the ordinary CUDA runtime component
+        shell: bash
+        env:
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+          RUN_REAL_WEIGHTS_EVAL: "0"
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            export CMAKE_GENERATOR=Ninja
+          fi
+          if [ "${{ matrix.component }}" = "media" ]; then
+            python tools/build_gguf_media_runtime.py --destination package-cuda-artifact --backend cuda --work-dir "$RUNNER_TEMP/sd-cuda" --jobs 2
+          else
+            python tools/build_release_package.py --target "${{ matrix.target }}" --output package-cuda-artifact --cuda-wheelhouses-only
+          fi
+      - name: Preserve verified ordinary CUDA build component
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartAI-package-cuda-${{ matrix.target }}-${{ matrix.component }}
+          path: package-cuda-artifact/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
   package:
     name: Portable and Setup (${{ matrix.target }}, no models)
-    needs: [preflight, native-build, reuse-native, recurrent-build, recurrent-media-build]
+    needs: [preflight, native-build, reuse-native, recurrent-build, recurrent-media-build, package-cuda-build]
     if: >-
       always() && needs.preflight.result == 'success' &&
+      needs.package-cuda-build.result == 'success' &&
       (needs.preflight.outputs.reuse_green == 'true' ||
        needs.native-build.result == 'success' || needs.reuse-native.result == 'success') &&
       (needs.preflight.outputs.reuse_green == 'true' || needs.preflight.outputs.recurrent_reuse_run_id != '' || needs.recurrent-build.result == 'success') &&
@@ -967,6 +1052,18 @@ jobs:
           path: recurrent-media-cuda-downloads
           run-id: ${{ needs.preflight.outputs.verified_run_id || needs.preflight.outputs.recurrent_reuse_run_id || github.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch matching ordinary CUDA image runtime
+        if: runner.os != 'macOS'
+        uses: actions/download-artifact@v4
+        with:
+          name: SmartAI-package-cuda-${{ matrix.target }}-media
+          path: package-cuda-media-downloads
+      - name: Fetch matching ordinary CUDA wheels and CPU fallback
+        if: runner.os != 'macOS'
+        uses: actions/download-artifact@v4
+        with:
+          name: SmartAI-package-cuda-${{ matrix.target }}-wheels
+          path: package-cuda-wheel-downloads
       - name: Verify CUDA package host dependencies before compiling
         if: runner.os != 'macOS'
         shell: bash
@@ -1022,6 +1119,9 @@ jobs:
         env:
           SMARTAI_REQUIRE_GPU_BUILD: "1"
           SMARTAI_REQUIRE_CUDA_BUILD: "1"
+          SMARTAI_REQUIRE_PREBUILT_CUDA: "1"
+          SMARTAI_PREBUILT_CUDA_MEDIA_DIR: ${{ github.workspace }}/package-cuda-media-downloads
+          SMARTAI_PREBUILT_CUDA_WHEELS_DIR: ${{ github.workspace }}/package-cuda-wheel-downloads
           SMARTAI_MODEL_BUNDLE_RELEASE: "1"
           SMARTAI_NATIVE_RUNTIME_DIR: ${{ github.workspace }}/native-runtime-downloads
           SMARTAI_RECURRENT_RUNTIME_DIR: ${{ github.workspace }}/recurrent-runtime-downloads

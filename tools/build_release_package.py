@@ -369,8 +369,71 @@ print('RESTORED_MLX_VIDEO_SMOKE passed; native code only, no pretrained model we
         subprocess.run([python, '-c', script], cwd=code, env=env, check=True, timeout=1800)
 
 
+def record_native_wheel(directory, *, cuda=False):
+    directory = Path(directory)
+    wheels = list(directory.glob('llama_cpp_python-*.whl'))
+    if len(wheels) != 1:
+        raise RuntimeError('Expected one verified native wheel in ' + str(directory))
+    with zipfile.ZipFile(wheels[0]) as wheel:
+        if wheel.testzip():
+            raise RuntimeError('Native wheel failed ZIP integrity')
+        if cuda and not any('ggml-cuda' in name.lower() and ('.so' in name or name.endswith('.dll'))
+                            for name in wheel.namelist()):
+            raise RuntimeError('CUDA GGUF wheel does not contain a CUDA backend')
+    (directory / 'manifest.json').write_text(json.dumps({'files': [
+        {'name': wheels[0].name, 'sha256': sha(wheels[0]), 'size': wheels[0].stat().st_size}
+    ]}, indent=2) + '\n', encoding='utf-8')
+    return wheels[0]
+
+
+def build_cuda_wheelhouses(target, output):
+    """Build the CPU fallback and matching CUDA distribution in a separate CI job."""
+    from bootstrap_runtime import python_path
+    if target != target_name() or target.startswith('macOS'):
+        raise RuntimeError('CUDA wheels require the matching native Windows/Linux target')
+    output = Path(output).resolve()
+    cpu, cuda = output / 'wheelhouse', output / 'wheelhouse-cuda'
+    cpu.mkdir(parents=True)
+    cuda.mkdir()
+    with tempfile.TemporaryDirectory(prefix='wheel-', dir=os.getenv('RUNNER_TEMP') or None) as work:
+        runtime = fetch_runtime(target, Path(work))
+        python = str(python_path(runtime))
+        subprocess.run([python, '-m', 'pip', 'download', '--no-cache-dir', '--no-deps',
+                        '--only-binary=:all:', '--extra-index-url',
+                        'https://abetlen.github.io/llama-cpp-python/whl/cpu',
+                        '--dest', str(cpu), 'llama-cpp-python>=0.3.0'], check=True)
+        version = record_native_wheel(cpu).name.split('-')[1]
+        if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)+', version):
+            raise RuntimeError('Unexpected CPU wheel version: ' + version)
+        env = dict(os.environ, CMAKE_ARGS='-DGGML_CUDA=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF')
+        subprocess.run([python, '-m', 'pip', 'wheel', '--no-cache-dir', '--no-deps',
+                        '--no-binary=llama-cpp-python', '--wheel-dir', str(cuda),
+                        'llama-cpp-python==' + version], env=env, check=True)
+        if record_native_wheel(cuda, cuda=True).name.split('-')[1] != version:
+            raise RuntimeError('CUDA wheel does not match CPU version')
+    print('CUDA_WHEELHOUSES_VERIFIED', target, version, flush=True)
+
+
+def stage_prebuilt_wheelhouse(source, destination, *, cuda=False):
+    from bootstrap_runtime import verified_native_wheel
+    source, destination = Path(source), Path(destination)
+    wheel = verified_native_wheel(source)
+    if wheel is None or {p.name for p in source.iterdir()} != {wheel.name, 'manifest.json'}:
+        raise RuntimeError('Missing or unexpected prebuilt native wheelhouse files')
+    if any(p.is_symlink() or not p.is_file() for p in source.iterdir()):
+        raise RuntimeError('Unsafe prebuilt wheelhouse entry')
+    if cuda:
+        with zipfile.ZipFile(wheel) as archive:
+            if not any('ggml-cuda' in name.lower() and ('.so' in name or name.endswith('.dll'))
+                       for name in archive.namelist()):
+                raise RuntimeError('Prebuilt wheel lacks CUDA backend')
+    shutil.copytree(source, destination)
+    copied = verified_native_wheel(destination)
+    return copied.name.split('-')[1]
+
+
 def package_gguf_media_runtime(code, target, build):
-    from tools.build_gguf_media_runtime import build_gguf_media_runtime
+    from tools.build_gguf_media_runtime import build_gguf_media_runtime, validate_runtime_bundle
 
     non_macos = not target.startswith('macOS')
 
@@ -382,8 +445,23 @@ def package_gguf_media_runtime(code, target, build):
             build_gguf_media_runtime(code / 'runtime/gguf-media-gpu', backend='vulkan',
                                     work_dir=work_dir)
         if non_macos and os.getenv('SMARTAI_REQUIRE_CUDA_BUILD') == '1':
-            build_gguf_media_runtime(code / 'runtime/gguf-media-cuda', backend='cuda',
-                                    work_dir=work_dir)
+            destination = code / 'runtime/gguf-media-cuda'
+            prebuilt = os.getenv('SMARTAI_PREBUILT_CUDA_MEDIA_DIR')
+            if prebuilt:
+                source = Path(prebuilt)
+                if not source.is_dir() or source.is_symlink():
+                    raise RuntimeError('Prebuilt media artifact must be a real directory')
+                _, receipt = validate_runtime_bundle(source)
+                if receipt.get('backend') != 'cuda' or receipt.get('native_probe') != 'compiled':
+                    raise RuntimeError('Prebuilt native media bundle is not compiled CUDA')
+                shutil.copytree(source, destination)
+                executable, _ = validate_runtime_bundle(destination)
+                if not target.startswith('Windows'):
+                    executable.chmod(0o755)  # Actions artifact extraction drops executable modes.
+            elif os.getenv('SMARTAI_REQUIRE_PREBUILT_CUDA') == '1':
+                raise RuntimeError('Required prebuilt CUDA media artifact missing')
+            else:
+                build_gguf_media_runtime(destination, backend='cuda', work_dir=work_dir)
 
     if target.startswith('Windows'):
         # MSVC/NMake manifest linking has a legacy path limit. ggml Vulkan's
@@ -466,6 +544,12 @@ def package(target, output, *, prepare_only=False):
     non_macos = not target.startswith('macOS')
     package_gguf_media_runtime(code, target, build)
     runtime=code/'runtime/python'
+    prebuilt_wheels = os.getenv('SMARTAI_PREBUILT_CUDA_WHEELS_DIR') if non_macos and os.getenv('SMARTAI_REQUIRE_CUDA_BUILD') == '1' else None
+    if non_macos and os.getenv('SMARTAI_REQUIRE_CUDA_BUILD') == '1':
+        if prebuilt_wheels:
+            cpu_version = stage_prebuilt_wheelhouse(Path(prebuilt_wheels) / 'wheelhouse', code / 'wheelhouse')
+        elif os.getenv('SMARTAI_REQUIRE_PREBUILT_CUDA') == '1':
+            raise RuntimeError('Required prebuilt CUDA wheels missing')
     # Every declared app dependency is installed; no models or inference.
     if target.startswith('macOS'):
         wheelhouse = code / 'wheelhouse'
@@ -498,7 +582,14 @@ def package(target, output, *, prepare_only=False):
         # llama-cpp-python version as the existing CPU runtime.
         variants = [(code/'wheelhouse', None), (code/'wheelhouse-gpu', 'vulkan')]
         if os.getenv('SMARTAI_REQUIRE_CUDA_BUILD') == '1':
-            variants.append((code/'wheelhouse-cuda', 'cuda'))
+            if prebuilt_wheels:
+                cuda_version = stage_prebuilt_wheelhouse(Path(prebuilt_wheels) / 'wheelhouse-cuda',
+                                                        code / 'wheelhouse-cuda', cuda=True)
+                if native_version != cpu_version or cuda_version != cpu_version:
+                    raise RuntimeError('Prebuilt CPU/CUDA wheel versions do not match installed runtime')
+                variants = [(code/'wheelhouse-gpu', 'vulkan')]
+            else:
+                variants.append((code/'wheelhouse-cuda', 'cuda'))
         for directory, gpu in variants:
             directory.mkdir()
             if gpu:
@@ -513,15 +604,7 @@ def package(target, output, *, prepare_only=False):
                        'https://abetlen.github.io/llama-cpp-python/whl/cpu',
                        '--dest', str(directory), 'llama-cpp-python==' + native_version]
             subprocess.run(cmd, env=env, check=True)
-            wheels = list(directory.glob('llama_cpp_python-*.whl'))
-            if len(wheels) != 1:
-                raise RuntimeError('Expected one verified native wheel in ' + str(directory))
-            with zipfile.ZipFile(wheels[0]) as wheel:
-                if wheel.testzip():
-                    raise RuntimeError('Native wheel failed ZIP integrity')
-            (directory/'manifest.json').write_text(json.dumps({'files': [
-                {'name': wheels[0].name, 'sha256': sha(wheels[0]), 'size': wheels[0].stat().st_size}
-            ]}, indent=2) + '\n', encoding='utf-8')
+            record_native_wheel(directory, cuda=gpu == 'cuda')
     lock=portable_dependency_lock(lock, native_version)
     (code/'requirements.lock.txt').write_text(lock,encoding='utf-8')
     (code/'runtime/python/.smartai-deps-ready').write_text(fingerprint(code)+'\n',encoding='utf-8')
@@ -614,4 +697,9 @@ def package(target, output, *, prepare_only=False):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser();parser.add_argument('--target',default=target_name());parser.add_argument('--output',default='release-packages')
-    opts=parser.parse_args();package(opts.target,opts.output)
+    parser.add_argument('--cuda-wheelhouses-only', action='store_true')
+    opts=parser.parse_args()
+    if opts.cuda_wheelhouses_only:
+        build_cuda_wheelhouses(opts.target, opts.output)
+    else:
+        package(opts.target,opts.output)
