@@ -1032,6 +1032,11 @@ jobs:
           TRANSFORMERS_OFFLINE: "1"
           RUN_REAL_WEIGHTS_EVAL: "0"
         run: |
+          # Match the proven parallel MSVC/CUDA Pro-worker build. NMake
+          # executes the ordinary CUDA translation units serially.
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            export CMAKE_GENERATOR=Ninja
+          fi
           if [ "${{ runner.os }}" = "Linux" ]; then
             xvfb-run -a python tools/build_release_package.py --target "${{ matrix.target }}" --output release-packages
           else

@@ -96,3 +96,12 @@ def test_cuda_packager_checks_host_imports_before_expensive_build():
     assert "from core.gguf_image_runtime import validate_runtime_bundle" in steps[check]["run"]
     assert not steps[check].get("continue-on-error")
     assert job["timeout-minutes"] == 360
+
+
+def test_windows_ordinary_cuda_packager_uses_same_parallel_generator_as_pro():
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    pro = next(step for step in jobs["recurrent-media-build"]["steps"] if step.get("name") == "Compile pinned denoiser graph without model weights")
+    package = next(step for step in jobs["package"]["steps"] if step.get("name") == "Build bundled runtime and test relocated first launch")
+    assert pro["env"]["CMAKE_GENERATOR"] == "Ninja"
+    assert 'if [ "${{ runner.os }}" = "Windows" ]; then\n  export CMAKE_GENERATOR=Ninja' in package["run"]
+    assert package["env"]["SMARTAI_REQUIRE_CUDA_BUILD"] == "1"
