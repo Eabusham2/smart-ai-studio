@@ -12,6 +12,7 @@ from pathlib import Path
 import platform
 import shutil
 import tempfile
+import zipfile
 import threading
 from urllib.request import Request, urlopen
 
@@ -105,6 +106,62 @@ ARTIFACTS = {
 _INSTALL_LOCK = threading.Lock()
 COMPACT_SYCL_DLL_SHA256 = "190b07a8df924fcd68b321396c6bbaa0a319320b20f2db5290d4b75652ad3ba7"
 COMPACT_SYCL_DIR = "bin-win-sycl-compact-x64"
+COMPACT_SYCL_ARCHIVE = {
+    "file": "compact-sycl-pinned-candidate.zip",
+    "url": "https://github.com/Eabusham2/smart-ai-studio/releases/download/native-prism-compact-sycl-41c86f7/compact-sycl-pinned-candidate.zip",
+    "size": 21080217,
+    "sha256": "777d714126e263d88912624aa1f632071af50a9ea1f275d0cadff6ef1b33baac",
+}
+COMPACT_SYCL_RECEIPT = {
+    "base": "41c86f7d6d0ab27c5d0529958d7ee7aa3091309f",
+    "pr_head": "a40a5028e29e8c1e1233edbade8e38b333b32fe9",
+    "patch": "0fc768e2af1e41d22669dc2f942e2b02a0dcd96ad87f0de90114fee67dbc595d",
+}
+
+
+def _install_compact_overlay(original, cancelled=None):
+    """Install only the pinned overlay; retained original runtime is byte-identical."""
+    original = Path(original).resolve()
+    destination = original.parent.with_name(COMPACT_SYCL_DIR)
+    with _INSTALL_LOCK:
+        _check_cancelled(cancelled)
+        if destination.exists():
+            return  # caller verifies; never overwrite a damaged existing runtime
+        with tempfile.TemporaryDirectory(prefix=".compact-install-", dir=destination.parent) as temp:
+            temp = Path(temp)
+            archive = temp / COMPACT_SYCL_ARCHIVE["file"]
+            _download(COMPACT_SYCL_ARCHIVE, archive, cancelled)
+            stage = temp / "overlay"
+            stage.mkdir()
+            with zipfile.ZipFile(archive) as package:
+                names = package.namelist()
+                if len(names) != 4 or set(names) != {"receipt.json", "LICENSE", "ggml-sycl.dll", "test-backend-ops.exe"}:
+                    raise ValueError("Compact SYCL archive has unexpected entries")
+                receipt = json.loads(package.read("receipt.json"))
+                if any(receipt.get(key) != value for key, value in COMPACT_SYCL_RECEIPT.items()):
+                    raise ValueError("Compact SYCL provenance receipt mismatch")
+                with package.open("ggml-sycl.dll") as source, (stage / "ggml-sycl.dll").open("xb") as out:
+                    while chunk := source.read(1024 * 1024):
+                        _check_cancelled(cancelled)
+                        out.write(chunk)
+                if sha256_file(str(stage / "ggml-sycl.dll"), cancelled) != COMPACT_SYCL_DLL_SHA256:
+                    raise ValueError("Compact SYCL DLL checksum mismatch")
+                (stage / "compact-receipt.json").write_bytes(package.read("receipt.json"))
+                (stage / "LICENSE-compact.txt").write_bytes(package.read("LICENSE"))
+            # Original native dependencies are required for ABI compatibility.
+            # Hardlink when supported to avoid duplicating unchanged files.
+            for file in original.parent.iterdir():
+                _check_cancelled(cancelled)
+                if not file.is_file() or file.suffix.lower() not in {".dll", ".exe", ".spv"} or file.name == "ggml-sycl.dll":
+                    continue
+                target = stage / file.name
+                try:
+                    os.link(file, target)
+                except OSError:
+                    shutil.copy2(file, target)
+            _check_cancelled(cancelled)
+            os.replace(stage, destination)
+
 
 
 def available_ram_gib():
@@ -136,9 +193,13 @@ def verified_compact_sycl_server(original, cancelled=None):
         return None
     original = Path(original).resolve()
     candidate = original.parent.with_name(COMPACT_SYCL_DIR) / original.name
-    if not candidate.is_file() or not candidate.with_name("ggml-sycl.dll").is_file():
-        return None
     try:
+        if not candidate.is_file() or not candidate.with_name("ggml-sycl.dll").is_file():
+            if not compact_sycl_device_supported(original, cancelled):
+                return None
+            _install_compact_overlay(original, cancelled)
+            if not candidate.is_file() or not candidate.with_name("ggml-sycl.dll").is_file():
+                return None
         _check_cancelled(cancelled)
         if sha256_file(str(candidate.with_name("ggml-sycl.dll")), cancelled) != COMPACT_SYCL_DLL_SHA256:
             raise ValueError("Compact SYCL DLL checksum mismatch")
@@ -230,7 +291,7 @@ def _check_cancelled(cancelled):
 def _download(artifact, path, cancelled):
     digest = hashlib.sha256()
     size = 0
-    request = Request(RELEASE_URL + "/" + artifact["file"], headers={"User-Agent": "Smart-AI-Studio"})
+    request = Request(artifact.get("url") or RELEASE_URL + "/" + artifact["file"], headers={"User-Agent": "Smart-AI-Studio"})
     with urlopen(request, timeout=30) as source, path.open("xb") as output:
         while chunk := source.read(1024 * 1024):
             _check_cancelled(cancelled)

@@ -543,3 +543,32 @@ def test_missing_compact_overlay_only_uses_full_on_unvalidated_devices(machine, 
     assert backend.load_model()
     assert starts == [vulkan if expected == "vulkan" else sycl]
     backend.unload_model()
+
+
+def test_pinned_compact_download_installs_only_overlay_and_preserves_original(machine, monkeypatch, tmp_path):
+    monkeypatch.setattr(runtime, "get_portable_data_dir", lambda: str(tmp_path))
+    folder=tmp_path / "bonsai_native" / runtime.RELEASE / "bin-win-sycl-x64"
+    folder.mkdir(parents=True)
+    original=folder / "llama-server.exe"
+    original.write_bytes(b"original native server")
+    (folder / "ggml-sycl.dll").write_bytes(b"full DLL")
+    (folder / "dependency.dll").write_bytes(b"support")
+    compact=b"verified compact DLL"
+    monkeypatch.setattr(runtime, "COMPACT_SYCL_DLL_SHA256", hashlib.sha256(compact).hexdigest())
+    receipt=dict(runtime.COMPACT_SYCL_RECEIPT)
+    def download(artifact, path, cancel):
+        assert artifact == runtime.COMPACT_SYCL_ARCHIVE
+        with zipfile.ZipFile(path,"w") as z:
+            z.writestr("receipt.json",json.dumps(receipt)); z.writestr("LICENSE", "MIT")
+            z.writestr("ggml-sycl.dll",compact);z.writestr("test-backend-ops.exe",b"unused")
+    monkeypatch.setattr(runtime,"_download",download)
+    monkeypatch.setattr(runtime,"_probe_sycl",lambda *_:"SYCL0: Intel(R) Arc(TM) 140V GPU (100 MiB free)")
+    server=Path(runtime.verified_compact_sycl_server(original))
+    assert server.parent.name==runtime.COMPACT_SYCL_DIR
+    assert server.read_bytes()==original.read_bytes()
+    assert server.with_name("ggml-sycl.dll").read_bytes()==compact
+    assert (folder / "ggml-sycl.dll").read_bytes()==b"full DLL"
+    assert server.with_name("dependency.dll").read_bytes()==b"support"
+    assert not server.with_name("test-backend-ops.exe").exists()
+    monkeypatch.setattr(runtime,"_download",lambda *a: pytest.fail("cached overlay must not redownload"))
+    assert runtime.verified_compact_sycl_server(original)==str(server)
