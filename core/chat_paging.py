@@ -51,7 +51,7 @@ def transcript_page(history, *, end=None, start=None, max_turns=100, max_chars=2
                 clipped |= bool(raw)
                 continue
             shown = raw[:remaining]
-            thoughts.append({"offset": offset, "text": shown})
+            thoughts.append({**thought, "offset": offset, "text": shown})
             remaining -= len(shown)
             clipped |= len(shown) < len(raw)
         if "display_thoughts" in turn:

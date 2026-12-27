@@ -12,6 +12,7 @@ from pathlib import Path
 import platform
 import shutil
 import tempfile
+import zipfile
 import threading
 from urllib.request import Request, urlopen
 
@@ -103,6 +104,123 @@ ARTIFACTS = {
     }
 }
 _INSTALL_LOCK = threading.Lock()
+COMPACT_SYCL_DLL_SHA256 = "190b07a8df924fcd68b321396c6bbaa0a319320b20f2db5290d4b75652ad3ba7"
+COMPACT_SYCL_DIR = "bin-win-sycl-compact-x64"
+COMPACT_SYCL_ARCHIVE = {
+    "file": "compact-sycl-pinned-candidate.zip",
+    "url": "https://github.com/Eabusham2/smart-ai-studio/releases/download/native-prism-compact-sycl-41c86f7/compact-sycl-pinned-candidate.zip",
+    "size": 21080217,
+    "sha256": "777d714126e263d88912624aa1f632071af50a9ea1f275d0cadff6ef1b33baac",
+}
+COMPACT_SYCL_RECEIPT = {
+    "base": "41c86f7d6d0ab27c5d0529958d7ee7aa3091309f",
+    "pr_head": "a40a5028e29e8c1e1233edbade8e38b333b32fe9",
+    "patch": "0fc768e2af1e41d22669dc2f942e2b02a0dcd96ad87f0de90114fee67dbc595d",
+}
+
+
+def _install_compact_overlay(original, cancelled=None):
+    """Install only the pinned overlay; retained original runtime is byte-identical."""
+    original = Path(original).resolve()
+    destination = original.parent.with_name(COMPACT_SYCL_DIR)
+    with _INSTALL_LOCK:
+        _check_cancelled(cancelled)
+        if destination.exists():
+            return  # caller verifies; never overwrite a damaged existing runtime
+        with tempfile.TemporaryDirectory(prefix=".compact-install-", dir=destination.parent) as temp:
+            temp = Path(temp)
+            archive = temp / COMPACT_SYCL_ARCHIVE["file"]
+            _download(COMPACT_SYCL_ARCHIVE, archive, cancelled)
+            stage = temp / "overlay"
+            stage.mkdir()
+            with zipfile.ZipFile(archive) as package:
+                names = package.namelist()
+                if len(names) != 4 or set(names) != {"receipt.json", "LICENSE", "ggml-sycl.dll", "test-backend-ops.exe"}:
+                    raise ValueError("Compact SYCL archive has unexpected entries")
+                receipt = json.loads(package.read("receipt.json"))
+                if any(receipt.get(key) != value for key, value in COMPACT_SYCL_RECEIPT.items()):
+                    raise ValueError("Compact SYCL provenance receipt mismatch")
+                with package.open("ggml-sycl.dll") as source, (stage / "ggml-sycl.dll").open("xb") as out:
+                    while chunk := source.read(1024 * 1024):
+                        _check_cancelled(cancelled)
+                        out.write(chunk)
+                if sha256_file(str(stage / "ggml-sycl.dll"), cancelled) != COMPACT_SYCL_DLL_SHA256:
+                    raise ValueError("Compact SYCL DLL checksum mismatch")
+                (stage / "compact-receipt.json").write_bytes(package.read("receipt.json"))
+                (stage / "LICENSE-compact.txt").write_bytes(package.read("LICENSE"))
+            # Original native dependencies are required for ABI compatibility.
+            # Hardlink when supported to avoid duplicating unchanged files.
+            for file in original.parent.iterdir():
+                _check_cancelled(cancelled)
+                if not file.is_file() or file.suffix.lower() not in {".dll", ".exe", ".spv"} or file.name == "ggml-sycl.dll":
+                    continue
+                target = stage / file.name
+                try:
+                    os.link(file, target)
+                except OSError:
+                    shutil.copy2(file, target)
+            _check_cancelled(cancelled)
+            os.replace(stage, destination)
+
+
+
+def available_ram_gib():
+    try:
+        import psutil
+        return psutil.virtual_memory().available / (1024 ** 3)
+    except (ImportError, OSError, AttributeError):
+        return 0.0
+
+
+def compact_sycl_device_supported(original, cancelled=None):
+    """Identify the measured device even when the compact overlay is absent."""
+    if (platform.system() != "Windows" or platform.machine().lower() not in {"x86_64", "amd64"}
+            or not is_managed_auto_sycl_server(original)):
+        return False
+    try:
+        output = _probe_sycl(str(original), cancelled)
+        devices = re.findall(r"(?im)^\s*SYCL[\w.-]*:\s*([^\n]+)", output)
+        return len(devices) == 1 and bool(re.match(r"Intel\(R\) Arc\(TM\) 140V GPU(?:\s|$)", devices[0], re.I))
+    except (OSError, RuntimeError, ValueError):
+        _check_cancelled(cancelled)
+        return False
+
+
+def verified_compact_sycl_server(original, cancelled=None):
+    """Optional local overlay; only the measured single Arc 140V is admitted."""
+    if (platform.system() != "Windows" or platform.machine().lower() not in {"x86_64", "amd64"}
+            or not is_managed_auto_sycl_server(original)):
+        return None
+    original = Path(original).resolve()
+    candidate = original.parent.with_name(COMPACT_SYCL_DIR) / original.name
+    try:
+        if not candidate.is_file() or not candidate.with_name("ggml-sycl.dll").is_file():
+            if not compact_sycl_device_supported(original, cancelled):
+                return None
+            _install_compact_overlay(original, cancelled)
+            if not candidate.is_file() or not candidate.with_name("ggml-sycl.dll").is_file():
+                return None
+        _check_cancelled(cancelled)
+        if sha256_file(str(candidate.with_name("ggml-sycl.dll")), cancelled) != COMPACT_SYCL_DLL_SHA256:
+            raise ValueError("Compact SYCL DLL checksum mismatch")
+        # The experiment changes exactly one DLL; require the original server
+        # and every co-located native dependency to have identical bytes.
+        for original_file in original.parent.iterdir():
+            if original_file.is_file() and original_file.suffix.lower() in {".dll", ".exe", ".spv"} and original_file.name != "ggml-sycl.dll":
+                candidate_file = candidate.parent / original_file.name
+                if (not candidate_file.is_file()
+                        or sha256_file(str(candidate_file), cancelled) != sha256_file(str(original_file), cancelled)):
+                    raise ValueError("Compact SYCL base runtime mismatch: " + original_file.name)
+        output = _probe_sycl(str(candidate), cancelled)
+        devices = re.findall(r"(?im)^\s*SYCL[\w.-]*:\s*([^\n]+)", output)
+        if len(devices) != 1 or not re.match(r"Intel\(R\) Arc\(TM\) 140V GPU(?:\s|$)", devices[0], re.I):
+            return None
+        return str(candidate)
+    except (OSError, ValueError, RuntimeError) as exc:
+        _check_cancelled(cancelled)
+        logging.getLogger(__name__).warning("Optional compact SYCL unavailable: %s", exc)
+        return None
+
 
 
 def _requested_variant():
@@ -173,7 +291,7 @@ def _check_cancelled(cancelled):
 def _download(artifact, path, cancelled):
     digest = hashlib.sha256()
     size = 0
-    request = Request(RELEASE_URL + "/" + artifact["file"], headers={"User-Agent": "Smart-AI-Studio"})
+    request = Request(artifact.get("url") or RELEASE_URL + "/" + artifact["file"], headers={"User-Agent": "Smart-AI-Studio"})
     with urlopen(request, timeout=30) as source, path.open("xb") as output:
         while chunk := source.read(1024 * 1024):
             _check_cancelled(cancelled)
@@ -242,6 +360,7 @@ def _probe_sycl(server, cancelled):
     output = (result.stdout or "") + "\n" + (result.stderr or "")
     if result.returncode or not re.search(r"(?im)^\s*SYCL[\w.-]*:\s*[^\n]*Intel[^\n]*(?:GPU|Arc|Graphics)", output):
         raise RuntimeError("Bonsai SYCL has no verified Intel GPU device; install Intel GPU drivers and matching oneAPI runtime prerequisites, then retry or choose Vulkan")
+    return output
 
 
 def _probe_cuda(server, cancelled):

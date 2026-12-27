@@ -57,6 +57,8 @@ def env(tmp_path,monkeypatch):
         def execute_tool(self,name,args):return True,"untouched"
     app=types.SimpleNamespace(engine=Text(),media_engine=Media(),audio_engine=Media(),tools=Tools(),root=types.SimpleNamespace(after=lambda delay,fn:fn()),workspace_dir=str(tmp_path),active_tab_id="text",is_model_loaded=True,cancel_event=threading.Event(),_memory_limit_enabled=False,_sync_memory_watchdog=lambda:None,_append_ai_message=lambda message:None)
     app.models_config={"text":{"model_type":"text"},"image":{"model_type":"image","repo_id":"tested-image","real_media_engine":True,"vram":"4 GB"},"audio":{"model_type":"audio","repo_id":"tested-audio"},"video":{"model_type":"video","repo_id":"tested-video"}}
+    app._model_is_cached=lambda info: True
+    app._session_preferences={"media_defaults": {}}
     controller=modules['media_orchestrator'].MediaController(app)
     controller._room=lambda needed:True
     return controller,app,modules,tmp_path
@@ -306,3 +308,37 @@ def test_no_text_continuation_after_failed_restore(env):
     a.engine.outputs=['<media_call>{"name":"media_generate","arguments":{"kind":"image","prompt":"test"}}</media_call>','must not run']
     text=''.join(c.stream_solve('make an image'))
     assert 'continuation stopped' in text and a.engine.outputs==['must not run']
+
+
+def test_installed_media_listing_user_defaults_and_explicit_override(env):
+    c,a,_,_=env
+    a.models_config["custom_image"]={"model_type":"image","repo_id":"custom-image","name":"Local custom","real_media_engine":True,"supports_image_edit":True}
+    a.models_config["undownloaded"]={"model_type":"image","repo_id":"not-installed","name":"Uninstalled"}
+    a.models_config["incompatible"]={"model_type":"audio","repo_id":"not-supported","download_unavailable_reason":"unsupported"}
+    a._model_is_cached=lambda info: info.get("repo_id") != "not-installed"
+    a._session_preferences["media_defaults"]={"image":"custom_image"}
+    result=c.call("media_list_models",{})
+    assert result["defaults"]["image"]=="custom_image"
+    rows={x["model_id"]:x for x in result["models"]}
+    assert set(rows)=={"image","custom_image","audio","video"}
+    assert rows["custom_image"]["kind"]=="image" and rows["custom_image"]["is_default"] and rows["custom_image"]["supports_image_edit"]
+    assert c._model("image")[0]=="custom_image"
+    assert c._model("image","image")[0]=="image"
+    with pytest.raises(ValueError, match="not an installed"):
+        c._model("image","undownloaded")
+    with pytest.raises(ValueError, match="not an installed"):
+        c._model("image","audio")
+    assert {r["kind"] for r in c.call("media_list_models",{"kind":"audio"})["models"]}=={"audio"}
+    a._model_is_cached=lambda info: False
+    assert not c.call("media_list_models",{})["models"]
+    assert c.call("media_generate",{"kind":"image","prompt":"test"})["status"]=="error"
+
+
+def test_generate_defaults_and_explicit_override_reach_real_dispatch(env):
+    c,a,_,_=env
+    a.models_config["second"]={"model_type":"image","repo_id":"second-repo","real_media_engine":True,"vram":"4 GB"}
+    a._session_preferences["media_defaults"]={"image":"second"}
+    assert c.call("media_generate",{"kind":"image","prompt":"one"})["model_id"]=="second"
+    assert c.call("media_generate",{"kind":"image","prompt":"two","model_id":"image"})["model_id"]=="image"
+    assert c.handle_command("/media image --model second draw a tree")["model_id"]=="second"
+    assert a.media_engine.calls==["second-repo","tested-image","second-repo"]

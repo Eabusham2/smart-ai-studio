@@ -14,7 +14,7 @@ import time
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
-from core.context_memory import ActiveChatHistory, ChatArchive
+from core.context_memory import ActiveChatHistory, ChatArchive, is_studio_status
 from core.learning_implementation import learning_mode_kwargs
 from core.training_memory import backend_label, process_rss_mb
 from core.training_memory import release_training_memory_on_owner as release_training_memory
@@ -72,6 +72,8 @@ class LegacyAwakeOnlineConsolidator:
         pairs: List[Dict[str, str]] = []
         pending_user: List[str] = []
         for message in messages or []:
+            if is_studio_status(message):
+                continue
             role = str(message.get("role", "")).strip().lower()
             content = str(message.get("content", "")).strip()
             if not content:

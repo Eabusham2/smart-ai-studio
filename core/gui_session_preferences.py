@@ -24,7 +24,11 @@ def load_session_preferences(path, models, *, default_passes=2):
     agent_limit = values.get('agent_limit')
     subagent_pro = values.get('subagent_pro')
     subagent_passes = values.get('subagent_passes')
+    media = values.get('media_defaults', {})
+    media = {kind: value for kind, value in media.items()
+             if kind in {'image', 'video', 'audio'} and isinstance(value, str) and value.strip()} if isinstance(media, dict) else {}
     return {
+        'media_defaults': media,
         'npu_acceleration': values.get('npu_acceleration') if type(values.get('npu_acceleration')) is bool else False,
         'active_model': model if isinstance(model, str) and model in models else 'model_1',
         'pro_branches': pro if type(pro) is bool else True,

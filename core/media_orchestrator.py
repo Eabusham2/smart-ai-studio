@@ -109,10 +109,18 @@ class MediaController:
         registry = self.app.tools if registry is None else registry
         old_list, old_execute = registry.list_available_tools, registry.execute_tool
         def list_tools(_registry):
-            tools = old_list() + [
-                {"name": "media_list_models", "description": "List installed catalog image/video/audio generators and their training capabilities.", "parameters": {}},
-                {"name": "media_generate", "description": "Generate a real local image, video, or audio artifact using a catalog model. Qwen Image Edit accepts a local image_path.", "parameters": {"kind": "image|video|audio", "prompt": "string", "model_id": "optional catalog id", "image_path": "optional local image for Qwen editing"}},
-                {"name": "media_pro", "description": "Generate up to four media candidates. If the controller accepts that modality as input, it may also review them; otherwise candidates remain ungraded.", "parameters": {"kind": "image|video|audio", "prompts": "list of strings", "model_id": "optional catalog id"}},
+            # Legacy generation aliases are routed through the same installed
+            # model selector; publish the optional override in their schemas.
+            tools = []
+            for tool in old_list():
+                if tool.get("name") in {"generate_image", "generate_image_diffusion", "generate_video_diffusion", "generate_audio"}:
+                    tool = {**tool, "parameters": {**tool.get("parameters", {}), "model_id": "optional installed model ID; omit for user default"},
+                            "description": tool.get("description", "") + " Uses the installed media model default unless model_id is specified from media_list_models."}
+                tools.append(tool)
+            tools += [
+                {"name": "media_list_models", "description": "List only installed compatible image/video/audio generators, their exact model IDs, types, capabilities and user defaults.", "parameters": {"kind": "optional image|video|audio"}},
+                {"name": "media_generate", "description": "Generate using an installed model. Omit model_id to use the user default; explicitly select an ID returned by media_list_models if requested. Compatible editors accept image_path.", "parameters": {"kind": "image|video|audio", "prompt": "string", "model_id": "optional installed model ID; omit for user default", "image_path": "optional local image for Qwen editing"}},
+                {"name": "media_pro", "description": "Generate up to four media candidates. If the controller accepts that modality as input, it may also review them; otherwise candidates remain ungraded.", "parameters": {"kind": "image|video|audio", "prompts": "list of strings", "model_id": "optional installed model ID; omit for user default"}},
                 {"name": "media_learn", "description": "Train a supported media adapter from local media, a folder, JSONL, direct media/page URL, or bounded web-search query. Real media parameters/adapters are updated by the selected media backend.", "parameters": {"model_id": "catalog id", "source": "file|folder|jsonl|url|search query", "caption": "optional label/context"}},
                 {"name": "media_gather", "description": "Gather bounded local/web media into a workspace folder for later media learning. Supports file, folder, direct media/page URL, or search query.", "parameters": {"kind": "image|video|audio", "source": "file|folder|url|search query", "caption": "optional label/context"}},
             ]
@@ -120,7 +128,7 @@ class MediaController:
                 tools.extend([
                     {"name": "media_review", "description": "Review a generated artifact using the active text controller's own supported media input.", "parameters": {"artifact_id": "string"}},
                     {"name": "media_inspect_url", "description": "Inspect remote media transiently with the active controller's real supported input; the fetched media is not persisted.", "parameters": {"url": "http(s) media URL", "kind": "optional image|video|audio", "prompt": "optional verification question"}},
-                    {"name": "media_rsi", "description": "Generate, directly perceive, compare, and recursively improve media using the active multimodal text controller and a real media weight-update backend.", "parameters": {"kind": "image|video|audio", "prompts": "list of strings", "model_id": "optional catalog id"}},
+                    {"name": "media_rsi", "description": "Generate, directly perceive, compare, and recursively improve media using the active multimodal text controller and a real media weight-update backend.", "parameters": {"kind": "image|video|audio", "prompts": "list of strings", "model_id": "optional installed model ID; omit for user default"}},
                 ])
             return tools
         def execute(_registry, name, args):
@@ -130,7 +138,7 @@ class MediaController:
             if active.get("model_type", "text") == "text" and name in {"edit_image_rapid", "image_edit", "qwen_edit"}:
                 if not args.get("image_path"):
                     return False, "Provide the local image_path to edit."
-                args = dict(args, kind="image", model_id="Phil2Sat/Qwen-Image-Edit-Rapid-AIO-GGUF")
+                args = dict(args, kind="image")
                 name = "media_generate"
             if active.get("model_type", "text") == "text" and name in aliases:
                 args = dict(args, kind=aliases[name])
@@ -214,24 +222,89 @@ class MediaController:
         if event is not None and event.is_set():
             raise RuntimeError("Media operation cancelled")
 
+    def installed_models(self, kind=None):
+        """Enumerate runnable installed entries, including custom imports.
+
+        Use the same model-residency validation as the desktop Load action;
+        absence of a verifier is not evidence that a model is installed.
+        """
+        verify = getattr(self.app, "_model_is_cached", None)
+        if not callable(verify):
+            return []
+        candidates = []
+        for mid, original in self.app.models_config.items():
+            info = dict(original)
+            typ = info.get("model_type")
+            if typ not in {"image", "video", "audio"} or (kind and typ != kind):
+                continue
+            if info.get("download_unavailable_reason"):
+                continue
+            if (typ != "audio" and "mlx" in str(info.get("repo_id", "")).lower()
+                    and info.get("image_backend") not in {"mflux", "bonsai_mlx"}
+                    and info.get("video_backend") not in {"ltx_mlx", "minimax_mlx"}):
+                continue
+            try:
+                if not verify(info):
+                    continue
+                # Local custom generators must have a real local source; use
+                # its path as the media engine's identity if no repository exists.
+                if not info.get("repo_id"):
+                    local = info.get("path") or info.get("model_path")
+                    if not local or not Path(local).is_dir():
+                        continue
+                    info["repo_id"] = str(Path(local).resolve())
+                    info["path"] = info["repo_id"]
+            except (OSError, RuntimeError, ValueError, TypeError):
+                continue
+            candidates.append((mid, info))
+        # Automatic (only when the user has not selected one) prefers the
+        # supported real media route, but never an uninstalled catalog entry.
+        return sorted(candidates, key=lambda row: not bool(row[1].get("real_media_engine")))
+
+    def _media_defaults(self):
+        values = getattr(self.app, "_session_preferences", {})
+        return dict(values.get("media_defaults", {})) if isinstance(values, dict) and isinstance(values.get("media_defaults"), dict) else {}
+
     def _model(self, kind, model_id=None):
         if kind not in ("image", "video", "audio"):
             raise ValueError("kind must be image, video, or audio")
-        candidates = [(mid, dict(info)) for mid, info in self.app.models_config.items()
-                      if info.get("model_type") == kind and (not model_id or mid == model_id or info.get("repo_id") == model_id)]
-        if model_id and candidates and candidates[0][1].get("download_unavailable_reason"):
-            raise ValueError(candidates[0][1]["download_unavailable_reason"])
-        candidates = [(mid, info) for mid, info in candidates if not info.get("download_unavailable_reason")]
-        # Prefer the existing runnable routes. MLX-only media cannot be loaded by Diffusers.
-        candidates = [(mid, info) for mid, info in candidates if kind == "audio" or
-                      "mlx" not in str(info.get("repo_id", "")).lower() or
-                      info.get("image_backend") in {"mflux", "bonsai_mlx"} or
-                      info.get("video_backend") in {"ltx_mlx", "minimax_mlx"}]
+        if model_id is not None and (not isinstance(model_id, str) or not model_id.strip()):
+            raise ValueError("model_id must be an installed model ID or omitted")
+        selected = model_id if model_id is not None else self._media_defaults().get(kind)
+        candidates = self.installed_models(kind)
+        if selected is not None:
+            for mid, info in self.app.models_config.items():
+                if (info.get("model_type") == kind and (mid == selected or info.get("repo_id") == selected)
+                        and info.get("download_unavailable_reason")):
+                    raise ValueError(info["download_unavailable_reason"])
+            exact = [(mid, info) for mid, info in candidates if mid == selected]
+            matches = exact or [(mid, info) for mid, info in candidates if info.get("repo_id") == selected]
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                raise ValueError("Model repository is ambiguous; use the exact installed model_id from media_list_models.")
+            raise ValueError(f"Selected {kind} model {selected!r} is not an installed compatible generator. Choose an installed model in Media defaults or use media_list_models.")
         if not candidates:
-            raise ValueError("No compatible catalog model for this media type/id")
-        candidates.sort(key=lambda row: not bool(row[1].get("real_media_engine")))
-        mid, info = candidates[0]
-        return mid, info
+            raise ValueError(f"No installed compatible {kind} model. Install one in Studio before generating.")
+        return candidates[0]
+
+    def _list_models(self, args):
+        kind = args.get("kind")
+        if kind is not None and kind not in ("image", "video", "audio"):
+            raise ValueError("kind must be image, video, audio, or omitted")
+        entries = self.installed_models(kind)
+        defaults = self._media_defaults()
+        resolved = {}
+        for typ in ("image", "video", "audio"):
+            rows = [mid for mid, info in entries if info.get("model_type") == typ]
+            selected = defaults.get(typ)
+            resolved[typ] = selected if selected in rows else (rows[0] if selected is None and rows else None)
+        return {"status": "success", "defaults": resolved, "models": [
+            {"model_id": mid, "name": info.get("name") or info.get("short_name") or mid,
+             "kind": info["model_type"], "generation_type": info.get("audio_variant") or info["model_type"],
+             "is_default": resolved[info["model_type"]] == mid, "supports_image_edit": bool(info.get("supports_image_edit")),
+             "training": self.learning.capabilities(info)}
+            for mid, info in entries]}
 
     @staticmethod
     def _estimated_peak(info):
@@ -417,7 +490,12 @@ class MediaController:
 
     def _generate(self, args):
         kind = str(args.get("kind", ""))
-        mid, info = self._model(kind, args.get("model_id"))
+        model_id = args.get("model_id", args.get("model"))
+        if "model_id" in args and "model" in args and args["model_id"] != args["model"]:
+            raise ValueError("Conflicting model_id and model arguments")
+        mid, info = self._model(kind, model_id)
+        if args.get("image_path") and (kind != "image" or not info.get("supports_image_edit")):
+            raise ValueError("Selected model cannot edit images. Use media_list_models and specify an installed image editor.")
         prompt = str(args.get("prompt", "")).strip()
         if not prompt:
             raise ValueError("A media prompt is required")
@@ -581,10 +659,7 @@ class MediaController:
                 if not isinstance(args, dict):
                     raise ValueError("Tool arguments must be an object")
                 if name == "media_list_models":
-                    return {"status": "success", "models": [
-                        {"model_id": mid, "name": info.get("name"), "kind": info.get("model_type"),
-                         "training": self.learning.capabilities(info)}
-                        for mid, info in self.app.models_config.items() if info.get("model_type") in ("image","video","audio") ]}
+                    return self._list_models(args)
                 if name == "media_generate":
                     return self._generate(args)
                 if name == "media_gather":
@@ -719,7 +794,11 @@ class MediaController:
             parts = rest.split(None, 1)
             if len(parts) != 2:
                 return {"status": "error", "error": "Usage: /media image|video|audio prompt"}
-            return self.call("media_generate", {"kind": parts[0], "prompt": parts[1]})
+            arguments = {"kind": parts[0].lower(), "prompt": parts[1]}
+            override = re.match(r'^--model(?:_id)?\s+(\S+)\s+(.+)$', parts[1], re.S)
+            if override:
+                arguments["model_id"], arguments["prompt"] = override.groups()
+            return self.call("media_generate", arguments)
         if not rest.startswith("media "):
             return None  # Existing text /learn is unchanged.
         if verb == "learn":
@@ -848,6 +927,11 @@ class MediaController:
         guide = (
             "You can call local media generators using this exact final-answer form: "
             '<media_call>{"name":"media_generate","arguments":{"kind":"image","prompt":"..."}}</media_call>. '
+            'Discover callable installed models with <media_call>{"name":"media_list_models","arguments":{}}</media_call>. '
+            "The list reports model_id, generation kind, user default and supported capabilities. "
+            "For ordinary generation omit model_id to honor the user's chosen default, never guess a model ID or download another model. "
+            'To explicitly select an installed model, use <media_call>{"name":"media_generate","arguments":{"kind":"image","prompt":"...","model_id":"ID_FROM_LIST"}}</media_call>. '
+            "The same optional model_id works for image, video, and audio generation and media_pro/media_rsi. Use installed IDs matching the requested kind. "
             "Tools always available: media_list_models, media_generate, media_pro, media_gather, media_learn when the user requests training. "
             "If your actual input capabilities permit it, media_inspect_url lets you inspect a remote media URL transiently without saving it. "
             "Ordinary web_search may surface media URLs for that purpose. "

@@ -18,6 +18,32 @@ from pathlib import Path
 from uuid import uuid4
 
 
+_LEGACY_STUDIO_PREFIXES = (
+    "✓ **Download Complete**:", "⚡ **Loaded**:", "⚡ **Audio Loaded**:",
+    "⚡ **Media Ready**:", "⚡ **Connected**:", "⏏ **Model Unloaded**:",
+    "⬇️ **HuggingFace Downloader**:", "⚠️ **Download Failed** for ",
+    "⚠️ **Load failed**:", "⚠️ **Unload incomplete**:",
+    "✓ **Hugging Face Custom Model Fetched**:", "🧩 **Custom Model Imported**:",
+    "➖ **Removed model entry**:", "Model setup cancelled.", "Model download cancelled.",
+    "Model import cancelled.", "NPU acceleration off.", "NPU acceleration requested.",
+    "⚠️ **Model switch stopped**:", "💾 **Chat History Exported**:",
+)
+
+
+def is_studio_status(turn):
+    """UI-only notices, including precisely labeled legacy desktop entries.
+
+    Never drop user messages or actual system instructions based on their text.
+    """
+    if turn.get("role") != "assistant":
+        return False
+    if turn.get("studio_status") is True:
+        return True
+    text = turn.get("content")
+    return isinstance(text, str) and (text.startswith(_LEGACY_STUDIO_PREFIXES)
+        or "weights are not currently loaded" in text or "Click '⬇️ Download" in text)
+
+
 class ContextOverflow(RuntimeError):
     """Protected or unverified text still fills the available working window."""
 
@@ -282,7 +308,7 @@ class LegacyChatArchive(ChatArchive):
                                      (self.tab, model_key, parent)).fetchone()
             if row:
                 retired = set(json.loads(row[0]))
-        return [turn for turn in self if turn.turn_id not in retired], retired, state
+        return [turn for turn in self if turn.turn_id not in retired and not is_studio_status(turn)], retired, state
 
     def record_legacy_update(self, backend, previous, retired, learned):
         """Bind retirement IDs to the actual newly published learned generation."""
@@ -361,7 +387,7 @@ def working_history(history, session_id=""):
     GUI turns already carry per-session IDs. Tool-round additions in that case
     are ephemeral and are deliberately never eligible for retirement.
     """
-    history = list(history or ())
+    history = [turn for turn in (history or ()) if not is_studio_status(turn)]
     if any(isinstance(turn, TranscriptTurn) for turn in history):
         return history
     digest = hashlib.sha256(str(session_id).encode("utf-8") + b"\x00")
@@ -379,7 +405,7 @@ def working_history(history, session_id=""):
 
 def ordinary_turn(turn):
     text = turn.get("content")
-    return (isinstance(turn, TranscriptTurn) and isinstance(text, str) and bool(text.strip())
+    return (not is_studio_status(turn) and isinstance(turn, TranscriptTurn) and isinstance(text, str) and bool(text.strip())
             and not turn.get("tool_calls") and not turn.get("function_call")
             and "<tool_call>" not in text and "<media_call>" not in text
             and not text.startswith(("Actual tool result (", "Local media tool result (")))
@@ -390,6 +416,8 @@ def _ordinary_exchanges(history):
     pending = []
     reply = None
     for index, turn in enumerate(history):
+        if is_studio_status(turn):
+            continue
         role = turn.get("role")
         if reply is not None:
             if role not in {"assistant", "tool", "function"}:

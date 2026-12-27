@@ -98,6 +98,8 @@ BEST_WORK_GUIDE = (
     "A candidate may contain thinking, prose, code, and optionally one real "
     "tool call in <tool_call>{\"name\":\"web_search\",\"arguments\":{\"query\":\"...\"}}</tool_call> "
     "or <media_call>{\"name\":\"media_generate\",\"arguments\":{\"kind\":\"image\",\"prompt\":\"...\"}}</media_call>. "
+    'Discover installed generation models, types and defaults with <media_call>{"name":"media_list_models","arguments":{}}</media_call>. '
+    "For media generation omit model_id to use the user default, or specify an exact compatible ID returned by the list. "
     "If a tool result is needed, stop the candidate immediately after the "
     "closing call tag: do not fake the result or continue the response. "
     "If no tool is needed, finish with a normal answer. "
