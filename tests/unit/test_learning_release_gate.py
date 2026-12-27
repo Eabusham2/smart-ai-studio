@@ -10,13 +10,14 @@ import yaml
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/ci-build-release.yml"
 
 
-def job_allowed(job, event, ref, publish=False, *, verify_packages=False, reuse=False, recurrent_reuse=False, failure=None):
+def job_allowed(job, event, ref, publish=False, *, verify_packages=False, reuse=False, recurrent_reuse=False, cuda_reuse=False, failure=None, skipped=None):
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
     required = jobs[job]["needs"]
-    results = {name: SimpleNamespace(result="failure" if name == failure else "success") for name in required}
+    results = {name: SimpleNamespace(result="failure" if name == failure else "skipped" if name == skipped else "success") for name in required}
     results["preflight"].outputs = SimpleNamespace(
         reuse_green="true" if reuse else "false",
         recurrent_reuse_run_id="12345" if recurrent_reuse else "",
+        cuda_reuse_run_id="67890" if cuda_reuse else "",
     )
     expression = jobs[job]["if"].replace("&&", " and ").replace("||", " or ")
     expression = re.sub(r"needs\.([\w-]+)", lambda m: f'needs["{m[1]}"]', expression)
@@ -128,4 +129,7 @@ def test_cuda_compiles_are_separate_parallel_required_jobs():
     assert 'package-cuda-wheel-downloads' in build['env']['SMARTAI_PREBUILT_CUDA_WHEELS_DIR']
     for component in ('media', 'wheels'):
         downloads = [step for step in package['steps'] if step.get('uses') == 'actions/download-artifact@v4' and step.get('with', {}).get('name', '').endswith('-' + component) and 'SmartAI-package-cuda-' in step['with']['name']]
-        assert len(downloads) == 1 and 'run-id' not in downloads[0]['with']
+        assert len(downloads) == 1 and downloads[0]['with']['run-id'] == '${{ needs.preflight.outputs.cuda_reuse_run_id || github.run_id }}'
+    assert job_allowed('package','push','refs/heads/main',cuda_reuse=True,skipped='package-cuda-build')
+    assert not job_allowed('package','push','refs/heads/main',skipped='package-cuda-build')
+    assert not job_allowed('package','push','refs/heads/main',cuda_reuse=True,failure='package-cuda-build')
