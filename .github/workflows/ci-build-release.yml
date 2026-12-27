@@ -9,6 +9,10 @@ on:
     branches: [ master, main ]
   workflow_dispatch:
     inputs:
+      publish_verified_v2310:
+        description: "Publish only the already verified v2.3.10 packages"
+        type: boolean
+        default: false
       publish_release:
         description: 'Publish packages after green CI (default branch or version tag only)'
         required: false
@@ -36,9 +40,10 @@ concurrency:
 
 jobs:
   preflight:
+    if: github.event_name != 'workflow_dispatch' || !inputs.publish_verified_v2310
     name: Verify Existing Green Gate
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     outputs:
       reuse_green: ${{ steps.green.outputs.reuse_green }}
       verified_pr_head: ${{ steps.green.outputs.verified_pr_head }}
@@ -49,7 +54,27 @@ jobs:
       cuda_reuse_run_id: ${{ steps.cuda.outputs.cuda_reuse_run_id }}
       package_base_run_id: ${{ steps.package_base.outputs.package_base_run_id }}
       package_base_commit: ${{ steps.package_base.outputs.package_base_commit }}
+      release_already_published: ${{ steps.existing_release.outputs.release_already_published }}
     steps:
+      - name: Avoid rebuilding packages for an already published version
+        id: existing_release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            core.setOutput('release_already_published','false');
+            if(context.eventName!=='push'||!['refs/heads/main','refs/heads/master'].includes(context.ref))return;
+            try {
+              const {data:file}=await github.rest.repos.getContent({...context.repo,path:'pyproject.toml',ref:context.sha});
+              if(file.type!=='file'||file.encoding!=='base64')return;
+              const version=Buffer.from(file.content,'base64').toString('utf8').match(/^version\s*=\s*"([0-9][A-Za-z0-9_.+-]*)"/m);
+              if(!version)return;
+              const {data:release}=await github.rest.repos.getReleaseByTag({...context.repo,tag:'v'+version[1]});
+              if(!release.draft&&!release.prerelease&&release.tag_name==='v'+version[1]&&release.assets?.length>0){
+                core.setOutput('release_already_published','true');
+                core.notice('Version is already published; source tests still run, package assembly is unnecessary.');
+              }
+            }catch(error){core.notice('Version is not confirmed published; normal packaging remains enabled.');}
+
       - name: Detect already-green merged PR head
         id: green
         uses: actions/github-script@v7
@@ -167,7 +192,7 @@ jobs:
               if (start < 0) return null;
               let end = start + 1;
               while (end < lines.length && !/^  [A-Za-z][A-Za-z0-9_-]*:/.test(lines[end])) end++;
-              return header + '\n' + lines.slice(start, end).filter(line => !/^    if:/.test(line)).join('\n').trimEnd();
+              return lines.slice(start, end).filter(line => !/^    if:/.test(line)).join('\n').trimEnd();
             }
             async function fileAt(path, ref) {
               const { data } = await github.rest.repos.getContent({ owner, repo, path, ref });
@@ -394,7 +419,7 @@ jobs:
               // must match exactly, so package-only fixes do not recompile Pro.
               const {data:toolFiles} = await github.rest.git.getTree({owner,repo,tree_sha:toolTree.sha});
               if (toolFiles.truncated || !toolFiles.tree.some(entry => entry.path === 'build_release_package.py' && entry.type === 'blob')) throw Error('Unverifiable tool tree');
-              const compiledInputs = toolFiles.tree.filter(entry => !['build_release_package.py','build_incremental_packages.py','verify_release_packages.py','fast_package.py','run_ci_tests.py'].includes(entry.path))
+              const compiledInputs = toolFiles.tree.filter(entry => !['build_release_package.py','build_incremental_packages.py','verify_release_packages.py','fast_package.py','run_ci_tests.py','prepare_release_helpers.py','portable_download.py','render_release_notes.py'].includes(entry.path))
                 .map(({path,type,mode,sha}) => ({path,type,mode,sha})).sort((a,b) => a.path.localeCompare(b.path));
               if (!compiledInputs.length || compiledInputs.some(entry => !/^[a-f0-9]{40}$/.test(entry.sha))) throw Error('Unverifiable tool entries');
               return JSON.stringify([compiledInputs, media.sha]);
@@ -1019,6 +1044,7 @@ jobs:
     if: >-
       needs.preflight.result == 'success' &&
       needs.preflight.outputs.cuda_reuse_run_id == '' &&
+      needs.preflight.outputs.release_already_published != 'true' &&
       (github.event_name == 'push' ||
        (github.event_name == 'workflow_dispatch' &&
         (inputs.verify_packages ||
@@ -1095,6 +1121,7 @@ jobs:
     needs: [preflight, native-build, reuse-native, recurrent-build, recurrent-media-build, package-cuda-build]
     if: >-
       always() && needs.preflight.result == 'success' &&
+      needs.preflight.outputs.release_already_published != 'true' &&
       (needs.package-cuda-build.result == 'success' ||
        (needs.package-cuda-build.result == 'skipped' && needs.preflight.outputs.cuda_reuse_run_id != '')) &&
       (needs.preflight.outputs.reuse_green == 'true' ||
@@ -1336,7 +1363,8 @@ jobs:
       - name: Validate portable, Setup and Mac installer artifacts
         shell: bash
         run: |
-          python tools/verify_release_packages.py dist --require-cuda --commit "$GITHUB_SHA"
+          TAG="v$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
+          python -m tools.prepare_release_helpers dist --commit "$GITHUB_SHA" --tag "$TAG" --repository "$GITHUB_REPOSITORY"
           python -m tools.build_macos_full_installer \
             --receipt dist/SmartAI-macOS-arm64.receipt.json \
             --output-dir dist \
@@ -1350,6 +1378,107 @@ jobs:
           name: SmartAI-verified-package-manifest
           path: release-assets.json
           if-no-files-found: error
+
+  publish-verified-v2310:
+    name: Publish already verified v2.3.10 packages
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_verified_v2310 && github.ref == 'refs/heads/main'
+    concurrency:
+      group: smartai-release-${{ github.repository }}-latest
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: v2.3.10
+      RELEASE_COMMIT: 55ae8017a194fd6a380541a3f1d4688f78a560a9
+      SOURCE_RUN: '52144657045'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify exact trusted source run and package artifacts
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const {owner,repo}=context.repo;
+            const run_id=Number(process.env.SOURCE_RUN);
+            const {data:run}=await github.rest.actions.getWorkflowRun({owner,repo,run_id});
+            if(run.head_sha!==process.env.RELEASE_COMMIT||run.head_branch!=='main'||run.event!=='push'||run.head_repository.full_name!==`${owner}/${repo}`||run.status!=='completed'||run.path!=='.github/workflows/ci-build-release.yml')throw Error('Wrong source build');
+            const {data:relation}=await github.rest.repos.compareCommits({owner,repo,base:process.env.RELEASE_COMMIT,head:context.sha});
+            if(!['ahead','identical'].includes(relation.status))throw Error('Source build is not an ancestor');
+            const jobs=await github.paginate(github.rest.actions.listJobsForWorkflowRun,{owner,repo,run_id,filter:'latest',per_page:100});
+            const names=['Verify Existing Green Gate','Regression Gate (ubuntu-latest, Python 3.11)','Native MLX Learning (ubuntu-latest, cpu)','Native MLX Learning (windows-latest, cpu)','Native MLX Learning (macos-latest, metal)','Reuse Native Verifier (cpu, verified artifact)','Reuse Native Verifier (metal, verified artifact)',
+              ...['Linux-x86_64','Windows-x86_64','macOS-arm64'].map(target=>`Portable and Setup (${target}, no models)`),
+              ...['Linux-x86_64','Windows-x86_64'].flatMap(target=>['media','wheels'].map(component=>`Compile Package CUDA (${target}, ${component}, no models)`))];
+            if(!names.every(name=>jobs.filter(job=>job.name===name&&job.conclusion==='success').length===1))throw Error('A required build or verification job failed');
+            const artifacts=await github.paginate(github.rest.actions.listWorkflowRunArtifacts,{owner,repo,run_id,per_page:100});
+            for(const [name,id] of [['SmartAI-ready-Windows-x86_64',17999842622],['SmartAI-ready-Linux-x86_64',17999183764],['SmartAI-ready-macOS-arm64',17998962906]]) {
+              const matches=artifacts.filter(a=>a.name===name);
+              if(matches.length!==1||matches[0].id!==id||matches[0].expired||!/^sha256:[a-f0-9]{64}$/.test(matches[0].digest||''))throw Error('Unverified original artifact: '+name);
+            }
+            const {data:ref}=await github.rest.git.getRef({owner,repo,ref:'heads/main'});
+            if(ref.object.sha!==context.sha)throw Error('Newer source work superseded this publication');
+      - name: Fetch exact successful package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: SmartAI-ready-*
+          path: dist
+          merge-multiple: true
+          run-id: '52144657045'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify original package bytes and split Setup helpers
+        run: python -m tools.prepare_release_helpers dist --commit "$RELEASE_COMMIT" --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY"
+      - name: Build and verify the canonical Mac installer
+        run: |
+          python -m tools.build_macos_full_installer --receipt dist/SmartAI-macOS-arm64.receipt.json --output-dir dist --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT"
+          unzip -p dist/Install-SmartAI-macOS-Full.zip Install-SmartAI-macOS-Full.command | /bin/bash -n
+          python tools/verify_release_packages.py dist --require-cuda --commit "$RELEASE_COMMIT" --include-installer --manifest release-assets.json
+      - name: Create immutable version draft and upload verified assets
+        shell: bash
+        run: |
+          if gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null | grep -qx false; then
+            echo "Version already published; never overwrite." >&2; exit 1
+          fi
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --target "$RELEASE_COMMIT" --title "Smart AI Studio $RELEASE_TAG" --draft --notes "Packaging verified release assets"
+          fi
+          python - <<'PYUPLOAD'
+          from pathlib import Path
+          import json,os,subprocess
+          rows=json.loads(Path('release-assets.json').read_text())['assets']
+          for row in rows:
+              subprocess.run(['gh','release','upload',os.environ['RELEASE_TAG'],str(Path('dist')/row['name']),'--clobber'],check=True)
+          PYUPLOAD
+          GITHUB_SHA="$RELEASE_COMMIT" python tools/render_release_notes.py
+      - name: Verify remote uploaded digests then publish exact tested commit
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs=require('fs').promises,{owner,repo}=context.repo;
+            const tag=process.env.RELEASE_TAG,commit=process.env.RELEASE_COMMIT;
+            const manifest=JSON.parse(await fs.readFile('release-assets.json','utf8'));
+            if(manifest.schema!==1||manifest.commit!==commit||!Array.isArray(manifest.assets)||manifest.assets.length<10||manifest.assets.length>64||new Set(manifest.assets.map(x=>x.name)).size!==manifest.assets.length)throw Error('Invalid release manifest');
+            const releases=await github.paginate(github.rest.repos.listReleases,{owner,repo,per_page:100});
+            const release=releases.find(item=>item.tag_name===tag&&item.draft);
+            if(!release)throw Error('No matching draft; refusing to overwrite published release');
+            const assets=await github.paginate(github.rest.repos.listReleaseAssets,{owner,repo,release_id:release.id,per_page:100});
+            if(assets.length!==manifest.assets.length)throw Error('Unexpected extra assets');
+            for(const row of manifest.assets){
+              const matches=assets.filter(a=>a.name===row.name);
+              if(matches.length!==1||matches[0].state!=='uploaded'||matches[0].size!==row.size||matches[0].digest!=='sha256:'+row.sha256)throw Error('Asset verification failed: '+row.name);
+            }
+            const {data:ref}=await github.rest.git.getRef({owner,repo,ref:'heads/main'});
+            if(ref.object.sha!==context.sha)throw Error('Newer source work superseded publication');
+            try {
+              const {data:existing}=await github.rest.git.getRef({owner,repo,ref:'tags/'+tag});
+              if(existing.object.type!=='commit'||existing.object.sha!==commit)throw Error('Version tag already points elsewhere');
+            }catch(error){if(error.status!==404)throw error;}
+            await github.rest.repos.updateRelease({owner,repo,release_id:release.id,name:'Smart AI Studio '+tag,body:await fs.readFile('smartai-release-notes.md','utf8'),target_commitish:commit,draft:false,make_latest:'true'});
+            const {data:published}=await github.rest.repos.getReleaseByTag({owner,repo,tag});
+            const {data:versionRef}=await github.rest.git.getRef({owner,repo,ref:'tags/'+tag});
+            if(published.draft||versionRef.object.sha!==commit)throw Error('Published version identity mismatch');
+            core.notice('Published exact verified v2.3.10 package commit '+commit);
 
   build-and-release:
     name: Build & Auto-Publish Release Packages
@@ -1431,6 +1560,11 @@ jobs:
           pattern: SmartAI-ready-*
           path: dist
           merge-multiple: true
+      - name: Prepare version-pinned split download helpers
+        if: steps.release_info.outputs.skip != 'true'
+        env:
+          RELEASE_TAG: ${{ steps.release_info.outputs.tag_name }}
+        run: python -m tools.prepare_release_helpers dist --commit "$GITHUB_SHA" --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY"
       - name: Verify the canonical portable and setup packages
         if: steps.release_info.outputs.skip != 'true'
         run: python tools/verify_release_packages.py dist --require-cuda --commit "$GITHUB_SHA"
@@ -1473,8 +1607,31 @@ jobs:
           rows = verify('dist', os.environ['GITHUB_SHA'], include_installer=True, require_cuda=True)
           if rows != json.loads(Path('release-assets.json').read_text())['assets']:
               raise RuntimeError('Release files changed after verification')
-          for item in rows:
-              subprocess.run(['gh', 'release', 'upload', os.environ['RELEASE_TAG'], str(Path('dist') / item['name']), '--clobber'], check=True)
+          # Upload distinct immutable asset names in parallel. Resume a draft
+          # only when the server already reports the exact verified bytes.
+          from concurrent.futures import ThreadPoolExecutor
+          import time
+          repo, tag = os.environ['GITHUB_REPOSITORY'], os.environ['RELEASE_TAG']
+          releases = json.loads(subprocess.check_output(['gh','api','--paginate','--slurp',f'repos/{repo}/releases?per_page=100'],text=True))
+          draft = next((release for page in releases for release in page if release.get('tag_name')==tag),{})
+          if not draft.get('draft') or draft.get('tag_name') != tag:
+              raise RuntimeError('Refusing to upload to a published release')
+          uploaded = {asset['name']:asset for asset in draft.get('assets',[])}
+          def upload(item):
+              existing=uploaded.get(item['name'],{})
+              if existing.get('state')=='uploaded' and existing.get('size')==item['size'] and existing.get('digest')=='sha256:'+item['sha256']:
+                  print('Already verified:',item['name'],flush=True)
+                  return
+              for attempt in range(3):
+                  try:
+                      subprocess.run(['gh', 'release', 'upload', os.environ['RELEASE_TAG'], str(Path('dist') / item['name']), '--clobber'], check=True)
+                      return
+                  except subprocess.CalledProcessError:
+                      if attempt==2:raise
+                      time.sleep(5*(attempt+1))
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              futures=[pool.submit(upload,item) for item in rows]
+              for future in futures:future.result()
           PYUPLOAD
           python tools/render_release_notes.py
       - name: Verify Release Assets and Update Rolling Tag
@@ -1495,7 +1652,7 @@ jobs:
             const manifest = JSON.parse(await fs.readFile('release-assets.json', 'utf8'));
             const expected = manifest.assets;
             if (manifest.schema !== 1 || manifest.commit !== context.sha || !Array.isArray(expected) ||
-                expected.length < 10 || expected.length > 31 || new Set(expected.map(item => item.name)).size !== expected.length) {
+                expected.length < 10 || expected.length > 64 || new Set(expected.map(item => item.name)).size !== expected.length) {
               throw new Error('Invalid canonical release asset manifest.');
             }
             let release;

@@ -260,7 +260,8 @@ def test_pipeline_bundles_native_artifacts_and_uploads_only_verified_allowlist()
     assert 'run-id: ${{ needs.preflight.outputs.verified_run_id || github.run_id }}' in package
     assert source.index('- name: Build one Mac installer') < source.index('- name: Upload only the verified download set') < source.index('- name: ' + STEP_NAME)
     assert 'build_bonsai2_bundled_zip.py' not in source and 'build_macos_noadmin_portable.py' not in source
-    assert "for item in rows:" in source and "str(Path('dist') / item['name'])" in source
+    assert "ThreadPoolExecutor(max_workers=3)" in source and "str(Path('dist') / item['name'])" in source
+    assert "draft.get('draft')" in source and "existing.get('digest')" in source
     assert 'cancel-in-progress: false' in source
 
 
@@ -314,3 +315,23 @@ def test_verified_optional_incremental_assets_do_not_replace_full_installers(tmp
     (root/f'SmartAI-{target}-portable.zip').unlink()
     with pytest.raises(RuntimeError,match='missing'):
         verify(root,SHA,include_installer=True)
+
+
+def test_setup_split_artifact_can_be_verified_with_its_own_downloader(tmp_path):
+    from tools.build_release_package import split_large
+    from tools.portable_download import write_linux_downloader
+    root=tmp_path/'dist'
+    package_fixture(root)
+    target='Linux-x86_64'
+    archive=root/f'SmartAI-{target}-Setup.zip'
+    parts=split_large(archive,limit=10)
+    helper=write_linux_downloader(archive.with_name(archive.name+'.parts.json'),root,repository='Eabusham2/smart-ai-studio',tag='v2.3.10')
+    assert helper.name=='Download-SmartAI-Linux-Setup.sh'
+    receipt=root/f'SmartAI-{target}.receipt.json'
+    value=json.loads(receipt.read_text())
+    value['files']=[row for row in value['files'] if row['name']!=archive.name]+[file_record(path) for path in [*parts,helper]]
+    receipt.write_text(json.dumps(value))
+    names={item['name'] for item in verify(root,SHA,include_installer=True)}
+    assert helper.name in names
+    assert archive.name+'.part000' in names
+    assert 'Download-SmartAI-Linux.sh' in names

@@ -10,7 +10,7 @@ import yaml
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/ci-build-release.yml"
 
 
-def job_allowed(job, event, ref, publish=False, *, verify_packages=False, reuse=False, recurrent_reuse=False, cuda_reuse=False, failure=None, skipped=None):
+def job_allowed(job, event, ref, publish=False, *, verify_packages=False, reuse=False, recurrent_reuse=False, cuda_reuse=False, already_published=False, failure=None, skipped=None):
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
     required = jobs[job]["needs"]
     results = {name: SimpleNamespace(result="failure" if name == failure else "skipped" if name == skipped else "success") for name in required}
@@ -18,6 +18,7 @@ def job_allowed(job, event, ref, publish=False, *, verify_packages=False, reuse=
         reuse_green="true" if reuse else "false",
         recurrent_reuse_run_id="12345" if recurrent_reuse else "",
         cuda_reuse_run_id="67890" if cuda_reuse else "",
+        release_already_published="true" if already_published else "false",
     )
     expression = jobs[job]["if"].replace("&&", " and ").replace("||", " or ")
     expression = re.sub(r"needs\.([\w-]+)", lambda m: f'needs["{m[1]}"]', expression)
@@ -133,3 +134,10 @@ def test_cuda_compiles_are_separate_parallel_required_jobs():
     assert job_allowed('package','push','refs/heads/main',cuda_reuse=True,skipped='package-cuda-build')
     assert not job_allowed('package','push','refs/heads/main',skipped='package-cuda-build')
     assert not job_allowed('package','push','refs/heads/main',cuda_reuse=True,failure='package-cuda-build')
+
+
+def test_already_published_source_commit_skips_packaging_without_bypassing_manual_verification():
+    ref='refs/heads/main'
+    assert not job_allowed('package','push',ref,already_published=True)
+    assert not job_allowed('package-cuda-build','push',ref,already_published=True)
+    assert job_allowed('package','workflow_dispatch',ref,verify_packages=True)
