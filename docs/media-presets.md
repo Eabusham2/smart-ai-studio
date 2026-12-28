@@ -130,7 +130,17 @@ GPU computations may differ slightly in floating-point rounding.
 - Intel Lunar Lake Arc 130V/140V running the pinned Vulkan Qwen Image 2.1
   pipeline uses explicit flash attention at 1024×1024-equivalent resolution or above instead of the small automatic probe
   that can mispredict high-resolution performance. Smaller images and other GPU families retain
-  automatic kernel selection. The original route remains the retry fallback.
+  automatic kernel selection. On the matching native Vulkan path on Windows and
+  Linux, large Qwen Image 2.1 images (at least 1024×1024-equivalent area, both
+  sides at least 640 pixels) also use direct VAE convolution with overlapping
+  640-pixel spatial tiles. The final image dimensions, model, precision and
+  sampling settings are unchanged; tiled decoding may have slight numerical
+  differences. The original route remains the retry fallback. In a matched
+  1024×1024 Arc 140V Windows test of the pinned 400a530 runtime, total time
+  fell from 296.93 to 268.56 s, VAE time from 50.61 to 21.54 s, and its
+  reported CPU workspace from 8641 MiB to 0 MiB (57.57 dB image PSNR).
+  These measurements are specific to the tested hardware/model; Wan GGUF
+  video keeps its existing VAE tiling, and other media paths remain unchanged.
   A separately built exact-revision SYCL media bundle can be tested by setting
   `SMARTAI_MEDIA_SYCL_DIR` to its verified runtime directory; this release does
   not claim a measured or bundled SYCL image backend.

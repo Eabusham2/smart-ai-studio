@@ -35,6 +35,7 @@ REGRESSION = (
     "test_media_generation.py",
     "test_bonsai_image_runtime.py",
     "test_gguf_image_runtime.py",
+    "test_native_media_backends.py",
     "test_wan_gguf_runtime.py",
     "test_mlx_video_runtime.py",
     "test_media_orchestrator.py",

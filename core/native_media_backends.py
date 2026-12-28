@@ -260,12 +260,19 @@ _DEVICE_LISTINGS = {}
 
 
 def image_tuning_arguments(executable, architecture, width, height, *, cancel_event=None):
-    """Avoid the measured Lunar Lake Vulkan large-attention performance cliff.
+    """Avoid measured Lunar Lake Vulkan attention and VAE workspace cliffs.
 
     The publisher's small automatic attention probe can select ordinary
     attention despite the severe high-token-count cost. Restrict the override
     to the tested architecture and comparable Arc 130V/140V (Lunar Lake) GPUs;
     other devices/families keep their existing native auto-tuning.
+
+    Qwen 2.1's Wan VAE can exceed the Arc iGPU's Vulkan storage-buffer
+    binding range at large resolutions. Spatially tiled decode avoids
+    that CPU spill without constraining model/VRAM size or changing the
+    diffusion schedule. The overlap keeps tile seams negligible. Keep
+    full-frame decode for small/very narrow images and the original
+    untuned retry if the selected runtime rejects the profile.
     """
     native = _native_runtime()
     if (architecture != 'qwen_image_2_1' or int(width) * int(height) < 1024**2
@@ -286,7 +293,11 @@ def image_tuning_arguments(executable, architecture, width, height, *, cancel_ev
             name, _, description = line.partition('\t')
             if name.strip().lower() == backend[1].lower() and re.search(r'Intel',description,re.I) and re.search(
                     r'\b(?:130V|140V|Lunar Lake|LNL)\b',description,re.I):
-                return ['--flash-attn','on']
+                args = ['--flash-attn','on']
+                if min(int(width), int(height)) >= 640:
+                    args += ['--conv-direct','auto,vae=on','--vae-tiling',
+                             '--vae-tile-size','640','--vae-tile-overlap','0.4']
+                return args
     except native.GGUFMediaCancelled:
         raise
     except (RuntimeError, OSError):

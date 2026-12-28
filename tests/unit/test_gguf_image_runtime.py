@@ -375,7 +375,9 @@ def test_native_live_preview_delivers_two_distinct_sampling_snapshots(selected, 
 
 def test_tuned_image_failure_retries_exact_original_command(selected,native_fixture,tmp_path,monkeypatch):
     from core import native_media_backends
-    monkeypatch.setattr(native_media_backends,'image_tuning_arguments',lambda *a,**k:['--flash-attn','on'])
+    tuning = ['--flash-attn','on','--conv-direct','auto,vae=on','--vae-tiling',
+              '--vae-tile-size','640','--vae-tile-overlap','0.4']
+    monkeypatch.setattr(native_media_backends,'image_tuning_arguments',lambda *a,**k:tuning)
     original=runtime.run_gguf_media_command
     attempts=[]
     def run(argv,**kwargs):
@@ -386,4 +388,4 @@ def test_tuned_image_failure_retries_exact_original_command(selected,native_fixt
     monkeypatch.setattr(runtime,'run_gguf_media_command',run)
     result=runtime.generate_gguf_image(selected,'same prompt',tmp_path/'retry.png',width=64,height=64,steps=4,seed=23)
     assert result['status']=='success'
-    assert len(attempts)==2 and attempts[0][:-2]==attempts[1]
+    assert len(attempts)==2 and attempts[0][:-len(tuning)]==attempts[1]

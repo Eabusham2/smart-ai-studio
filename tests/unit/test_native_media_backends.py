@@ -67,15 +67,26 @@ def test_fallback_keeps_all_generation_parameters(monkeypatch):
     assert backends.original_command(original,'old')==['old','--seed','123','--steps','8','--sigmas','1,0.1,0','--lora-apply-mode','at_runtime','--backend','vulkan0']
 
 
-def test_arc_profile_scoped_to_matching_actual_gpu_and_image_family(monkeypatch):
-    monkeypatch.setattr(backends.platform,'system',lambda:'Windows')
+@pytest.mark.parametrize('system,gpu', [('Windows','140V'), ('Windows','130V'), ('Linux','140V'), ('Linux','130V')])
+def test_arc_profile_scoped_to_matching_actual_gpu_and_image_family(monkeypatch, system, gpu):
+    monkeypatch.setattr(backends.platform,'system',lambda:system)
     monkeypatch.delenv('SMARTAI_MEDIA_NATIVE_CONSERVATIVE',raising=False)
     monkeypatch.delenv('SMARTAI_GGUF_MEDIA_DIR',raising=False)
     monkeypatch.setattr(backends,'_DEVICE_LISTINGS',{})
     monkeypatch.setattr(native,'native_backend_arguments',lambda _:['--backend','vulkan0'])
     calls=[]
-    monkeypatch.setattr(native,'run_gguf_media_command',lambda *a,**k:calls.append(a) or 'Vulkan0\tIntel(R) Arc(TM) 140V GPU (16GB)')
-    assert backends.image_tuning_arguments('sd-cli','qwen_image_2_1',1024,1024)==['--flash-attn','on']
+    monkeypatch.setattr(native,'run_gguf_media_command',lambda *a,**k:calls.append(a) or f'Vulkan0\tIntel(R) Arc(TM) {gpu} GPU (16GB)')
+    assert backends.image_tuning_arguments('sd-cli','qwen_image_2_1',1024,1024)==[
+        '--flash-attn','on','--conv-direct','auto,vae=on','--vae-tiling',
+        '--vae-tile-size','640','--vae-tile-overlap','0.4']
+    assert backends.image_tuning_arguments('sd-cli','qwen_image',1024,1024)==[]
+    assert backends.image_tuning_arguments('sd-cli','qwen_image_2_1',2048,512)==['--flash-attn','on']
+    monkeypatch.setenv('SMARTAI_MEDIA_NATIVE_CONSERVATIVE','1')
+    assert backends.image_tuning_arguments('sd-cli','qwen_image_2_1',1024,1024)==[]
+    monkeypatch.delenv('SMARTAI_MEDIA_NATIVE_CONSERVATIVE')
+    monkeypatch.setattr(native,'native_backend_arguments',lambda _:['--backend','cuda0'])
+    assert backends.image_tuning_arguments('sd-cli','qwen_image_2_1',1024,1024)==[]
+    monkeypatch.setattr(native,'native_backend_arguments',lambda _:['--backend','vulkan0'])
     assert backends.image_tuning_arguments('sd-cli','z_image',1024,1024)==[]
     assert backends.image_tuning_arguments('sd-cli','qwen_image_2_1',512,512)==[]
     assert len(calls)==1
