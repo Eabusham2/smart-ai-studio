@@ -63,6 +63,7 @@ REGRESSION = (
     "test_portable_download.py",
     "test_release_provenance.py",
     "test_learning_release_gate.py",
+    "test_recurrent_ci_reuse.py",
     "test_macos_full_installer.py",
     "test_macos_dependency_bundle.py",
     "test_dependency_bootstrap_contract.py",

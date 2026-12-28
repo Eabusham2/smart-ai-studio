@@ -46,6 +46,7 @@ jobs:
       native_reuse_run_id: ${{ steps.native.outputs.native_reuse_run_id }}
       native_reuse_matrix: ${{ steps.native.outputs.native_reuse_matrix }}
       recurrent_reuse_run_id: ${{ steps.recurrent.outputs.recurrent_reuse_run_id }}
+      recurrent_text_reuse_run_id: ${{ steps.recurrent.outputs.recurrent_text_reuse_run_id }}
       cuda_reuse_run_id: ${{ steps.cuda.outputs.cuda_reuse_run_id }}
       package_base_run_id: ${{ steps.package_base.outputs.package_base_run_id }}
       package_base_commit: ${{ steps.package_base.outputs.package_base_commit }}
@@ -395,91 +396,93 @@ jobs:
         with:
           script: |
             core.setOutput('recurrent_reuse_run_id', '');
-            // Only reuse trusted push-run workers. This never reuses the Python
-            // regression/MLX gates or package verification. Compiled input trees,
-            // exact job definitions and every artifact must match; package build
-            // still validates all current build keys, pinned source and file hashes.
+            core.setOutput('recurrent_text_reuse_run_id', '');
+            // Reuse text and media workers independently. Every selected job
+            // must have succeeded, with exact compiler inputs and artifacts.
+            // Regression, relocated launch and package receipt checks remain.
             if (context.eventName !== 'push' || context.ref !== 'refs/heads/master') return;
-            const {owner, repo} = context.repo;
-                        const workflowPath = '.github/workflows/ci-build-release.yml';
-            const targets = ['Linux-x86_64','Windows-x86_64','macOS-arm64'];
-            const kinds = ['gguf','prism','bitnet','strata'];
-            const jobNames = targets.flatMap(target => kinds.map(kind => `Compile Pro Worker (${target}, ${kind}, no models)`));
-            jobNames.push(...targets.map(target => `Compile Pro Media Worker (${target}, no models)`));
-            const names = targets.flatMap(target => kinds.map(kind => `SmartAI-depth-${target}-${kind}`));
-            names.push(...targets.map(target => `SmartAI-recurrent-media-${target}`));
-            names.push(...targets.slice(0,2).flatMap(target => ['gpu','cuda'].map(kind => `SmartAI-recurrent-media-${kind}-${target}`)));
-            function definition(source) {
-              source = source.replace(/\r\n/g, '\n');
-              if (/^(env|defaults):/m.test(source)) return null;
-              const lines = source.split('\n');
-              return ['recurrent-build','recurrent-media-build'].map(name => {
-                const start = lines.indexOf(`  ${name}:`);
-                if (start < 0) throw Error(`Missing compile job ${name}`);
-                let end = start + 1;
-                while (end < lines.length && !/^  [A-Za-z][A-Za-z0-9_-]*:/.test(lines[end])) end++;
-                return lines.slice(start,end).filter(line => !/^    if:/.test(line)).join('\n').trimEnd();
-              }).join('\n');
+            const {owner,repo}=context.repo;
+            const workflowPath='.github/workflows/ci-build-release.yml';
+            const targets=['Linux-x86_64','Windows-x86_64','macOS-arm64'];
+            const kinds=['gguf','prism','bitnet','strata'];
+            const groups={
+              text:{job:'recurrent-build',output:'recurrent_text_reuse_run_id',jobs:targets.flatMap(t=>kinds.map(k=>`Compile Pro Worker (${t}, ${k}, no models)`)),names:targets.flatMap(t=>kinds.map(k=>`SmartAI-depth-${t}-${k}`))},
+              media:{job:'recurrent-media-build',output:'recurrent_reuse_run_id',jobs:targets.map(t=>`Compile Pro Media Worker (${t}, no models)`),names:[...targets.map(t=>`SmartAI-recurrent-media-${t}`),...targets.slice(0,2).flatMap(t=>['gpu','cuda'].map(k=>`SmartAI-recurrent-media-${k}-${t}`))]}
+            };
+            function definition(source, job) {
+              source=source.replace(/\r\n/g,'\n');
+              if (/^(env|defaults):/m.test(source)) throw Error('Global compiler environment changed');
+              const lines=source.split('\n'),start=lines.indexOf(`  ${job}:`);
+              if(start<0)throw Error(`Missing compile job ${job}`);
+              let end=start+1;
+              while(end<lines.length&&!/^  [A-Za-z][A-Za-z0-9_-]*:/.test(lines[end]))end++;
+              // Conditions and job timeout schedule work; they do not change compiler arguments.
+              return lines.slice(start,end).filter(l=>!/^    (if|timeout-minutes):/.test(l)).join('\n').trimEnd();
             }
-            async function workflowAt(ref) {
-              const {data} = await github.rest.repos.getContent({owner,repo,path:workflowPath,ref});
-              if (data.type !== 'file' || data.encoding !== 'base64') throw Error('Unverifiable workflow');
-              return definition(Buffer.from(data.content,'base64').toString('utf8'));
+            async function readBlob(sha) {
+              const {data}=await github.rest.git.getBlob({owner,repo,file_sha:sha});
+              if(data.encoding!=='base64'||data.sha!==sha)throw Error('Unverifiable blob');
+              return Buffer.from(data.content,'base64');
             }
-            async function buildInputs(ref) {
-              const {data:commit} = await github.rest.repos.getCommit({owner,repo,ref});
-              const {data:root} = await github.rest.git.getTree({owner,repo,tree_sha:commit.commit.tree.sha});
-              const toolTree = root.tree.find(entry => entry.path === 'tools' && entry.type === 'tree');
-              const coreTree = root.tree.find(entry => entry.path === 'core' && entry.type === 'tree');
-              if (!toolTree || !coreTree) throw Error('Missing source tree');
-              const {data:coreFiles} = await github.rest.git.getTree({owner,repo,tree_sha:coreTree.sha});
-              const media = coreFiles.tree.find(entry => entry.path === 'gguf_image_runtime.py' && entry.type === 'blob');
-              if (!media || ![toolTree.sha,media.sha].every(sha => /^[a-f0-9]{40}$/.test(sha))) throw Error('Unverifiable compiler inputs');
-              // Package assemblers are outside recurrent compiler inputs.
-              // Exact reviewed ordinary Vulkan-only changes may also preserve
-              // recurrent artifacts; every other tool input must match.
-              const {data:toolFiles} = await github.rest.git.getTree({owner,repo,tree_sha:toolTree.sha});
-              if (toolFiles.truncated || !toolFiles.tree.some(entry => entry.path === 'build_release_package.py' && entry.type === 'blob')) throw Error('Unverifiable tool tree');
-              const compiledInputs = toolFiles.tree.filter(entry => !['build_release_package.py','build_incremental_packages.py','verify_release_packages.py','fast_package.py','ci_reuse_contract.py','run_ci_tests.py','prepare_release_helpers.py','portable_download.py','render_release_notes.py'].includes(entry.path))
-                .map(({path,type,mode,sha}) => ({path,type,mode,sha})).sort((a,b) => a.path.localeCompare(b.path));
-              if (!compiledInputs.length || compiledInputs.some(entry => !/^[a-f0-9]{40}$/.test(entry.sha))) throw Error('Unverifiable tool entries');
-              const builder = compiledInputs.find(entry => entry.path === 'build_gguf_media_runtime.py' && entry.type === 'blob');
-              if (!builder) throw Error('Missing ordinary media builder');
-              const {data:builderBlob}=await github.rest.git.getBlob({owner,repo,file_sha:builder.sha});
-              if(builderBlob.encoding!=='base64'||builderBlob.sha!==builder.sha)throw Error('Unverifiable ordinary media builder source');
-              const builderContract=require('child_process').execFileSync('python3',['tools/ci_reuse_contract.py','unaffected-builder'],
-                {input:Buffer.from(builderBlob.content,'base64'),encoding:'utf8',timeout:30000}).trim();
-              if(!/^[a-f0-9]{64}$/.test(builderContract))throw Error('Invalid ordinary media builder contract');
-              builder.sha=builderContract;
-              const {data:blob}=await github.rest.git.getBlob({owner,repo,file_sha:media.sha});
-              if(blob.encoding!=='base64'||blob.sha!==media.sha)throw Error('Unverifiable runtime source');
-              const mediaContract=require('child_process').execFileSync('python3',['tools/ci_reuse_contract.py','unaffected-media'],
-                {input:Buffer.from(blob.content,'base64'),encoding:'utf8',timeout:30000}).trim();
-              if(!/^[a-f0-9]{64}$/.test(mediaContract))throw Error('Invalid media compiler contract');
-              return JSON.stringify([compiledInputs, mediaContract]);
+            async function typesAt(ref) {
+              const {data}=await github.rest.repos.getContent({owner,repo,path:workflowPath,ref});
+              if(data.type!=='file'||data.encoding!=='base64')throw Error('Unverifiable workflow');
+              const src=Buffer.from(data.content,'base64').toString('utf8');
+              const {data:commit}=await github.rest.repos.getCommit({owner,repo,ref});
+              const tree=async sha=>{const {data}=await github.rest.git.getTree({owner,repo,tree_sha:sha});if(data.truncated)throw Error('Truncated input tree');return data.tree;};
+              const root=await tree(commit.commit.tree.sha);
+              const toolsRoot=root.find(e=>e.path==='tools'&&e.type==='tree');
+              const coreRoot=root.find(e=>e.path==='core'&&e.type==='tree');
+              if(!toolsRoot||!coreRoot)throw Error('Missing root input');
+              const toolFiles=await tree(toolsRoot.sha);
+              const depth=toolFiles.find(e=>e.path==='native_depth'&&e.type==='tree');
+              const spirv=toolFiles.find(e=>e.path==='provision_spirv_headers.py'&&e.type==='blob');
+              if(!depth||!spirv)throw Error('Missing compiler input');
+              const entries=x=>x.map(({path,type,mode,sha})=>{if(!/^[a-f0-9]{40}$/.test(sha))throw Error('Invalid compiler input');return {path,type,mode,sha};}).sort((a,b)=>a.path.localeCompare(b.path));
+              const depthFiles=entries(await tree(depth.sha));
+              // Text worker imports only siblings in native_depth; exclude the
+              // three separately compiled media-only files, not arbitrary tools.
+              const textFiles=depthFiles.filter(e=>!['build_media_worker.py','patch_media_runtime.py','media-depth.hpp'].includes(e.path));
+              if(!['build_worker.py','patch_runtime.py','recurrent-depth.h','patch_vision.py','vision-depth.h','bitnet-tile.h','patch_strata.py'].every(p=>textFiles.some(e=>e.path===p&&e.type==='blob')))throw Error('Missing text compiler input');
+              const text=JSON.stringify([definition(src,groups.text.job),textFiles,entries([spirv])]);
+              const compiled=entries(toolFiles.filter(e=>!['build_release_package.py','build_incremental_packages.py','verify_release_packages.py','fast_package.py','ci_reuse_contract.py','run_ci_tests.py','prepare_release_helpers.py','portable_download.py','render_release_notes.py','native_depth'].includes(e.path)));
+              const builder=compiled.find(e=>e.path==='build_gguf_media_runtime.py'&&e.type==='blob');
+              const mediaBuilder=depthFiles.find(e=>e.path==='build_media_worker.py'&&e.type==='blob');
+              const coreFiles=await tree(coreRoot.sha),media=coreFiles.find(e=>e.path==='gguf_image_runtime.py'&&e.type==='blob');
+              if(!builder||!mediaBuilder||!media)throw Error('Missing media build input');
+              const hash=(mode,input)=>{const h=require('child_process').execFileSync('python3',['tools/ci_reuse_contract.py',mode],{input,encoding:'utf8',timeout:30000}).trim();if(!/^[a-f0-9]{64}$/.test(h))throw Error('Invalid media contract');return h;};
+              builder.sha=hash('unaffected-builder',await readBlob(builder.sha));
+              // The exact validator-only change accepts the original receipt
+              // under the same reviewed source digests, never arbitrary keys.
+              const digest=require('crypto').createHash('sha256').update(await readBlob(mediaBuilder.sha)).digest('hex');
+              mediaBuilder.sha=['7ab6a3ee496d0dd4a86982a736f8d480c51eef8ddf6af2901c945dfc6911c26b','54e9f8b64d43e57ef6802f88cc6eb4daa44ca96fb4da0350d9338e963c5c0210'].includes(digest)?'7ab6a3ee496d0dd4a86982a736f8d480c51eef8ddf6af2901c945dfc6911c26b':digest;
+              return {text,media:JSON.stringify([definition(src,groups.media.job),compiled,depthFiles,hash('unaffected-media',await readBlob(media.sha))])};
             }
             try {
-              const [inputs,currentDefinition] = await Promise.all([buildInputs(context.sha),workflowAt(context.sha)]);
-              if (!currentDefinition) return;
-              const {data} = await github.rest.actions.listWorkflowRunsForRepo({owner,repo,event:'push',status:'completed',per_page:50});
-              for (const run of data.workflow_runs) {
-                if (run.id === context.runId || run.name !== context.workflow || run.path !== workflowPath ||
-                    run.head_repository?.full_name !== `${owner}/${repo}` || !['main','master'].includes(run.head_branch)) continue;
-                try {
-                  const {data:comparison} = await github.rest.repos.compareCommits({owner,repo,base:run.head_sha,head:context.sha});
-                  if (!['ahead','identical'].includes(comparison.status)) continue;
-                  if (await buildInputs(run.head_sha) !== inputs || await workflowAt(run.head_sha) !== currentDefinition) continue;
-                  const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun,{owner,repo,run_id:run.id,filter:'latest',per_page:100});
-                  if (!jobNames.every(name => jobs.filter(job => job.name === name && job.conclusion === 'success').length === 1)) continue;
-                  const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts,{owner,repo,run_id:run.id,per_page:100});
-                  if (!names.every(name => artifacts.filter(item => item.name === name && !item.expired &&
-                      item.size_in_bytes > 0 && Date.parse(item.expires_at) > Date.now()).length === 1)) continue;
-                  core.setOutput('recurrent_reuse_run_id', String(run.id));
-                  core.notice(`Reusing ${names.length} compiled artifacts from identical trusted compiler inputs in run ${run.id}; regression and package gates still run.`);
-                  return;
-                } catch (error) { core.notice(`Recurrent artifacts from run ${run.id} are not verifiable: ${error.message}`); }
+              const current=await typesAt(context.sha);
+              const {data}=await github.rest.actions.listWorkflowRunsForRepo({owner,repo,event:'push',status:'completed',per_page:50});
+              const found=new Set();
+              for(const run of data.workflow_runs){
+                if(run.id===context.runId||run.name!==context.workflow||run.path!==workflowPath||run.head_repository?.full_name!==`${owner}/${repo}`||!['main','master'].includes(run.head_branch))continue;
+                try{
+                  const {data:comparison}=await github.rest.repos.compareCommits({owner,repo,base:run.head_sha,head:context.sha});
+                  if(!['ahead','identical'].includes(comparison.status))continue;
+                  const previous=await typesAt(run.head_sha);
+                  const matching=Object.keys(groups).filter(k=>!found.has(k)&&previous[k]===current[k]);
+                  if(!matching.length)continue;
+                  const jobs=await github.paginate(github.rest.actions.listJobsForWorkflowRun,{owner,repo,run_id:run.id,filter:'latest',per_page:100});
+                  const artifacts=await github.paginate(github.rest.actions.listWorkflowRunArtifacts,{owner,repo,run_id:run.id,per_page:100});
+                  for(const key of matching){
+                    const group=groups[key];
+                    if(!group.jobs.every(name=>jobs.filter(j=>j.name===name&&j.conclusion==='success').length===1))continue;
+                    if(!group.names.every(name=>artifacts.filter(a=>a.name===name&&!a.expired&&a.size_in_bytes>0&&Date.parse(a.expires_at)>Date.now()).length===1))continue;
+                    core.setOutput(group.output,String(run.id));found.add(key);
+                    core.notice(`Reusing ${group.names.length} exact ${key} Pro artifacts from run ${run.id}; package checks still run.`);
+                  }
+                  if(found.size===2)return;
+                }catch(error){core.notice(`Recurrent artifacts from run ${run.id} unavailable: ${error.message}`);}
               }
-            } catch (error) { core.notice(`Recurrent reuse unavailable; compiling: ${error.message}`); }
+            }catch(error){core.notice(`Recurrent reuse unavailable; compiling: ${error.message}`);}
 
   test:
     name: Regression Gate (${{ matrix.os }}, Python ${{ matrix.python-version }})
@@ -821,12 +824,12 @@ jobs:
   recurrent-build:
     name: Compile Pro Worker (${{ matrix.target }}, ${{ matrix.kind }}, no models)
     needs: preflight
-    if: needs.preflight.outputs.reuse_green != 'true' && needs.preflight.outputs.recurrent_reuse_run_id == ''
+    if: needs.preflight.outputs.reuse_green != 'true' && needs.preflight.outputs.recurrent_text_reuse_run_id == ''
     permissions:
       contents: read
       actions: read
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 200
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -1160,7 +1163,7 @@ jobs:
        (needs.package-cuda-build.result == 'skipped' && needs.preflight.outputs.cuda_reuse_run_id != '')) &&
       (needs.preflight.outputs.reuse_green == 'true' ||
        needs.native-build.result == 'success' || needs.reuse-native.result == 'success') &&
-      (needs.preflight.outputs.reuse_green == 'true' || needs.preflight.outputs.recurrent_reuse_run_id != '' || needs.recurrent-build.result == 'success') &&
+      (needs.preflight.outputs.reuse_green == 'true' || needs.preflight.outputs.recurrent_text_reuse_run_id != '' || needs.recurrent-build.result == 'success') &&
       (needs.preflight.outputs.reuse_green == 'true' || needs.preflight.outputs.recurrent_reuse_run_id != '' || needs.recurrent-media-build.result == 'success') &&
       (github.event_name == 'push' ||
        (github.event_name == 'workflow_dispatch' &&
@@ -1206,7 +1209,7 @@ jobs:
           pattern: SmartAI-depth-${{ matrix.target }}-*
           path: recurrent-runtime-downloads
           merge-multiple: true
-          run-id: ${{ needs.preflight.outputs.verified_run_id || needs.preflight.outputs.recurrent_reuse_run_id || github.run_id }}
+          run-id: ${{ needs.preflight.outputs.verified_run_id || needs.preflight.outputs.recurrent_text_reuse_run_id || github.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Fetch verified Pro media worker for this platform
         uses: actions/download-artifact@v4

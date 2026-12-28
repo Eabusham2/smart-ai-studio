@@ -98,3 +98,22 @@ def test_all_native_media_builds_gate_packaging_without_generating_on_ci():
     commands = "\n".join(step.get("run", "") for step in job["steps"])
     assert "tools.native_depth.build_media_worker" in commands
     assert "huggingface" not in commands and "generate" not in commands
+
+
+def test_exact_reviewed_legacy_media_receipt_still_verifies(tmp_path, monkeypatch):
+    source = tmp_path / "legacy"
+    filename = fixture_worker(source)
+    key = builder._legacy_pro_media_key()
+    assert key == "7aca71e180fa56dec4ee3b72c3d096f9277dfd922e30e41e75040c4d0a941667"
+    path = source / builder.ordinary.RECEIPT_NAME
+    receipt = json.loads(path.read_text())
+    receipt["studio_depth"]["build_key"] = key
+    path.write_text(json.dumps(receipt))
+    assert builder.validate_worker(source, probe=False) == source / filename
+    # The compatibility key is confined to exact current source inputs.
+    different = tmp_path / "different-builder.py"
+    different.write_text("# altered compiler source\n")
+    monkeypatch.setattr(builder.ordinary, "__file__", str(different))
+    assert builder._legacy_pro_media_key() is None
+    with pytest.raises(ValueError, match="build does not match"):
+        builder.validate_worker(source, probe=False)

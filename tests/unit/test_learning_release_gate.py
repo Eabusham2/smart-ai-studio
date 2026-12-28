@@ -17,6 +17,7 @@ def job_allowed(job, event, ref, publish=False, *, verify_packages=False, reuse=
     results["preflight"].outputs = SimpleNamespace(
         reuse_green="true" if reuse else "false",
         recurrent_reuse_run_id="12345" if recurrent_reuse else "",
+        recurrent_text_reuse_run_id="12345" if recurrent_reuse else "",
         cuda_reuse_run_id="67890" if cuda_reuse else "",
         release_already_published="true" if already_published else "false",
     )

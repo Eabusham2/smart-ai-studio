@@ -25,6 +25,32 @@ def build_key():
     return identity.hexdigest()
 
 
+# BEGIN exact historical Pro-media compiler equivalence
+# The ordinary Vulkan-only patch never enters the separate Pro graph builder.
+# Keep the older receipt valid ONLY for the reviewed compiler inputs.  The
+# ordinary bundle validator still checks the pinned archives and every file.
+def _legacy_pro_media_key():
+    source = Path(__file__).read_text(encoding="utf-8")
+    start = source.index("# BEGIN exact historical Pro-media compiler equivalence\n")
+    end = source.index("# END exact historical Pro-media compiler equivalence\n", start)
+    restored = source[:start] + source[end + len("# END exact historical Pro-media compiler equivalence\n"):]
+    restored = restored.replace(
+        '    legacy = _legacy_pro_media_key()\n'
+        '    compatible = {build_key()} | ({legacy} if legacy else set())\n'
+        '    if receipt.get("studio_depth") not in [{"abi": ABI, "build_key": key} for key in compatible]:\n',
+        '    if receipt.get("studio_depth") != {"abi": ABI, "build_key": build_key()}:\n',
+    )
+    if hashlib.sha256(restored.encode()).hexdigest() != "7ab6a3ee496d0dd4a86982a736f8d480c51eef8ddf6af2901c945dfc6911c26b":
+        return None
+    inputs = {
+        HERE / "patch_media_runtime.py": "2fb5d0042a4059400b7801ce8f6a3f36cca028aa708ccb839cbe158b252a3d9e",
+        HERE / "media-depth.hpp": "aaf02457be5c862e562c33195cef346d49bc11cae090a561a2d842fa1e51711b",
+        Path(ordinary.__file__): "f6537c577d4d77db7134a93f08a407890fef6a3cac2dbd93d3a1565804f39212",
+    }
+    if any(hashlib.sha256(path.read_text(encoding="utf-8").encode()).hexdigest() != digest for path, digest in inputs.items()):
+        return None
+    return "7aca71e180fa56dec4ee3b72c3d096f9277dfd922e30e41e75040c4d0a941667"
+# END exact historical Pro-media compiler equivalence
 def validate_worker(directory, *, probe=True):
     directory = Path(directory)
     if directory.is_symlink() or not directory.is_dir():
@@ -32,7 +58,9 @@ def validate_worker(directory, *, probe=True):
     if any(path.is_symlink() or not path.is_file() for path in directory.iterdir()):
         raise ValueError("Expected only regular files in the native recurrent media bundle")
     executable, receipt = ordinary.validate_runtime_bundle(directory)
-    if receipt.get("studio_depth") != {"abi": ABI, "build_key": build_key()}:
+    legacy = _legacy_pro_media_key()
+    compatible = {build_key()} | ({legacy} if legacy else set())
+    if receipt.get("studio_depth") not in [{"abi": ABI, "build_key": key} for key in compatible]:
         raise ValueError("Native recurrent media build does not match this Studio version")
     if probe:
         value = ordinary._runtime.run_gguf_media_command(
