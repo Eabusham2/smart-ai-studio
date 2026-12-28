@@ -530,15 +530,19 @@ class PrismSpeculativeReasoningBackend:
                         offset = len(boundary.text)
                         stopped = boundary.feed(content)
                         content = boundary.text[offset:]
-                    if content:
-                        yield content
                     if stopped:
+                        # The outer tool router can close this generator as
+                        # soon as it sees the final delimiter. Publish the
+                        # boundary before yielding that piece, not after it.
                         usage = ({"prompt_tokens": prompt_tokens, "completion_tokens": meter.tokens,
                                   "total_tokens": prompt_tokens + meter.tokens}
                                  if type(meter.tokens) is int else None)
                         self.last_generation = {"status": "completed", "usage": usage,
                                                 "stop_type": "tool_boundary", "timings": dict(item.get("timings") or {})}
                         completed = True
+                    if content:
+                        yield content
+                    if stopped:
                         break
                     if isinstance(item.get("timings"), dict):
                         self._last_timings = dict(item["timings"])

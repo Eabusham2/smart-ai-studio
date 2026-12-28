@@ -184,6 +184,9 @@ def http_backend():
                 body = b'data: {"content":"prefix"}\n\n'
             elif mode["response"] == "malformed":
                 body = b'data: invalid json\n\n'
+            elif mode["response"] == "tool-boundary":
+                event = {"content": '<tool_call>{"name":"read_file","arguments":{"path":"x"}}</tool_call>', "tokens": [1]}
+                body = ("data: " + json.dumps(event) + "\n\n").encode()
             else:
                 body = (': heartbeat\r\n\r\ndata: {"content":"hello "}\r\n\r\n'
                         'data: {"content":"世界",\n'
@@ -470,3 +473,24 @@ def test_new_request_after_cancel_restarts_with_exact_selected_context_budget(ht
     with pytest.raises(ValueError, match="Prompt exhausts"):
         list(backend.stream_generate_tokens("test", max_tokens=100))
     assert sum(path == "/completion" for path, _ in received) == 1
+
+
+def test_managed_bonsai_tool_router_closes_at_delimiter_and_preserves_prefix(http_backend):
+    from core.engines.bonsai25_engine import Bonsai25ReasoningBackend
+    fixture, received, mode, _ = http_backend
+    backend = Bonsai25ReasoningBackend('unused.gguf', 'unused-server', mode='mtp')
+    backend._port = fixture._port
+    backend._plan = fixture._plan
+    backend.is_loaded = True
+    backend._managed_runtime_verified = True
+    backend._native_help = '--cache-prompt --cache-reuse'
+    backend.model = backend.tokenizer = _NativeModelProxy(backend)
+    mode['response'] = 'tool-boundary'
+    stream = backend.stream_generate_tokens('full prompt', 16, stop_at_tool_boundary=True)
+    assert next(stream).endswith('</tool_call>')
+    # This is how the actual outer tool router consumes native output.
+    stream.close()
+    assert backend.last_generation['stop_type'] == 'tool_boundary'
+    assert backend._prefix_reusable
+    assert backend._active_connection is None
+    assert backend._completion_payload('full prompt + real tool response', 16, .75, .92)['cache_prompt'] is True

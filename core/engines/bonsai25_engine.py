@@ -8,12 +8,16 @@ assumed. The strict Bonsai 2 / DFlash launch settings remain unchanged.
 from __future__ import annotations
 
 from dataclasses import replace
+import http.client
 import logging
 import math
 import os
 import platform
 import re
+from pathlib import Path
 import subprocess
+import tempfile
+import uuid
 import threading
 import time
 
@@ -83,6 +87,8 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         self._auto_profile_enabled = bool(kwargs.pop("auto_profile_enabled", True))
         self._native_prompt_reuse_enabled = bool(kwargs.pop("prompt_reuse", True))
         self._prefix_reusable = False
+        self._slot_directory = None
+        self._native_disk_prompt_cache_enabled = False
         self._calibrating = False
         self._native_help = ""
         self._execution_profile = {}
@@ -354,6 +360,14 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         self.chat_handler = bool(self.mmproj_path)
 
     def _start_verified_server(self, cancelled_now, *, startup_timeout=180.0):
+        # The verified publisher server can serialize the target, hybrid
+        # checkpoints and MTP draft state together. The directory is private
+        # to this worker; no slot is saved unless the media lease asks for it.
+        if self._managed_runtime_verified and "--slot-save-path" in self._native_help:
+            try:
+                self._slot_directory = tempfile.TemporaryDirectory(prefix="smartai-native-slot-", ignore_cleanup_errors=True)
+            except OSError:
+                self._slot_directory = None
         started = time.monotonic()
         self._startup_retryable = False
         self._sycl_memory_pressure = False
@@ -435,6 +449,8 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         elif profile.get("bonsai_flash") in (2, 3) and "--flash-attn" in self._native_help:
             command += ["--flash-attn", "on" if profile["bonsai_flash"] == 2 else "off"]
         command += ["--jinja", "--no-webui"]
+        if self._slot_directory is not None:
+            command += ["--slot-save-path", self._slot_directory.name]
         if "--cache-reuse" in self._native_help:
             command += ["--cache-reuse", "0"]
         if "--cache-ram" in self._native_help:
@@ -528,28 +544,121 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
             finally:
                 if emitted and not self._calibrating and self.last_generation.get("status") == "completed":
                     self._recovery_attempts = 0
+                # A tool boundary deliberately closes a stream. The pinned
+                # publisher releases its slot but retains its evaluated prefix;
+                # the next request still performs native token-prefix matching.
+                # Never reuse on a transport failure or an unverified binary.
                 self._prefix_reusable = bool(emitted and not self._calibrating and not self._cancelled.is_set()
+                                             and not self._external_cancelled(cancelled)
                                              and self.last_generation.get("status") == "completed"
-                                             and self.last_generation.get("stop_type") != "tool_boundary")
+                                             and (self.last_generation.get("stop_type") != "tool_boundary"
+                                                  or self._managed_runtime_verified))
 
     def _native_prefix_supported(self):
         return all(flag in self._native_help for flag in ("--cache-prompt", "--cache-reuse"))
 
     def configure_native_prompt_reuse(self, enabled):
-        self._native_prompt_reuse_enabled = bool(enabled)
-        self._prefix_reusable = False
-        return self._native_prompt_reuse_enabled and self._native_prefix_supported()
+        enabled = bool(enabled)
+        with self._io_lock:
+            if enabled != self._native_prompt_reuse_enabled or not self._native_prefix_supported():
+                self._prefix_reusable = False
+            self._native_prompt_reuse_enabled = enabled
+            return enabled and self._native_prefix_supported()
+
+    def configure_native_disk_prompt_cache(self, enabled):
+        with self._io_lock:
+            self._native_disk_prompt_cache_enabled = bool(enabled)
+            return bool(enabled and self._slot_directory is not None and self._native_prompt_reuse_enabled)
+
+    def _slot_checkpoint_identity(self):
+        # Only the same verified runtime, weights and execution profile may
+        # restore a checkpoint. Learned adapters, other binaries and precision
+        # changes require normal prompt evaluation instead.
+        if (not self._managed_runtime_verified or self._slot_directory is None
+                or not self._native_prompt_reuse_enabled or not self._native_prefix_supported()
+                or not self._plan or self.adapter_path or self.training_base_model_id):
+            return None
+        return (self.model_path, self._plan.target_sha256, self.server_path,
+                self.mmproj_path, self._compact_text_only, self.n_ctx, self.n_gpu_layers,
+                self.kv_cache_precision, self._plan.active_mode, self._plan.max_draft_tokens,
+                tuple(sorted(self._execution_profile.items())))
+
+    def save_media_prefix(self, directory):
+        """Save a completed native slot only for an explicit disk-cache media lease."""
+        with self._io_lock:
+            identity = self._slot_checkpoint_identity()
+            if (identity is None or not self._prefix_reusable or self._calibrating
+                    or self._cancelled.is_set() or not self.is_loaded
+                    or self.worker_recovery_needed()):
+                return None
+            filename = uuid.uuid4().hex + ".bin"
+            source = Path(self._slot_directory.name) / filename
+            destination = Path(directory) / filename
+            try:
+                result = self._request("/slots/0?action=save", {"filename": filename}, timeout=60.0)
+                tokens, size = result.get("n_saved"), result.get("n_written")
+                if (type(tokens) is not int or tokens <= 0 or type(size) is not int
+                        or size <= 0 or not source.is_file() or source.stat().st_size != size):
+                    return None
+                # Both directories are created in the local temporary directory.
+                # Rename, rather than copy large cache files or retain a second RAM copy.
+                source.replace(destination)
+                return (identity, destination, tokens, size)
+            except (OSError, RuntimeError, http.client.HTTPException):
+                return None
+            finally:
+                try:
+                    source.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def restore_media_prefix(self, checkpoint):
+        with self._io_lock:
+            identity, source, tokens, size = checkpoint
+            if (identity != self._slot_checkpoint_identity() or not self.is_loaded
+                    or self._cancelled.is_set() or self.worker_recovery_needed()):
+                return False
+            filename = uuid.uuid4().hex + ".bin"
+            destination = Path(self._slot_directory.name) / filename
+            self._prefix_reusable = False
+            try:
+                if source.stat().st_size != size:
+                    return False
+                source.replace(destination)
+                result = self._request("/slots/0?action=restore", {"filename": filename}, timeout=60.0)
+                self._prefix_reusable = (result.get("n_restored") == tokens and result.get("n_read") == size)
+                return self._prefix_reusable
+            except (OSError, RuntimeError, http.client.HTTPException):
+                return False
+            finally:
+                try:
+                    destination.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def cancel_generation(self):
-        self._prefix_reusable = False
-        request = self._load_cancel_request
-        if self._cleanup_thread != threading.get_ident():
-            if request is not None:
-                request.set()
+        # A stop on an idle, verified worker does not change its completed
+        # slot. An active cancellation still invalidates the uncertain state.
+        # Never wait for the IO lock: cancellation must interrupt blocked I/O.
+        idle_lock = self._io_lock.acquire(blocking=False)
+        try:
+            request = self._load_cancel_request
             recovery = self._recovery_cancel_request
-            if recovery is not None:
-                recovery.set()
-        return super().cancel_generation()
+            if not (idle_lock and self._managed_runtime_verified and self.is_loaded
+                    and self._process is not None and self._process.poll() is None
+                    and self._active_connection is None and not self._calibrating
+                    and self._cleanup_thread != threading.get_ident()
+                    and request is None and recovery is None):
+                self._prefix_reusable = False
+            if self._cleanup_thread != threading.get_ident():
+                if request is not None:
+                    request.set()
+                if recovery is not None:
+                    recovery.set()
+            return super().cancel_generation()
+        finally:
+            if idle_lock:
+                self._io_lock.release()
 
     def unload_model(self):
         # Explicit unload cancels an in-flight recovery before waiting for
@@ -568,7 +677,14 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
         previous = self._cleanup_thread
         self._cleanup_thread = threading.get_ident()
         try:
-            return super()._unload_locked()
+            result = super()._unload_locked()
+            if self._slot_directory is not None:
+                try:
+                    self._slot_directory.cleanup()
+                except OSError:
+                    logging.getLogger(__name__).warning("Native cache directory cleanup failed")
+                self._slot_directory = None
+            return result
         finally:
             self._cleanup_thread = previous
 
@@ -708,8 +824,26 @@ class Bonsai25ReasoningBackend(PrismSpeculativeReasoningBackend):
     def configure_auto_speed(self, enabled=True, force=False, progress=None, cancelled=None):
         from core.bonsai_speed_tuning import configure_native_speed
         with self._io_lock:
-            result = configure_native_speed(self, enabled=enabled, force=force,
-                                            progress=progress, cancelled=cancelled)
+            if not (force and enabled and self._native_disk_prompt_cache_enabled and self._prefix_reusable):
+                result = configure_native_speed(self, enabled=enabled, force=force,
+                                                progress=progress, cancelled=cancelled)
+            else:
+                # Retuning deliberately replaces the slot with synthetic inputs.
+                # Restore the original cache only if the exact execution identity
+                # is still active. Actual profile changes remain cold.
+                try:
+                    directory = tempfile.TemporaryDirectory(prefix="smartai-retune-prefix-", ignore_cleanup_errors=True)
+                except OSError:
+                    directory = None
+                try:
+                    checkpoint = self.save_media_prefix(directory.name) if directory is not None else None
+                    result = configure_native_speed(self, enabled=enabled, force=force,
+                                                    progress=progress, cancelled=cancelled)
+                    if checkpoint and not self._external_cancelled(cancelled) and not self._prefix_reusable:
+                        self.restore_media_prefix(checkpoint)
+                finally:
+                    if directory is not None:
+                        directory.cleanup()
             self.auto_speed_result = dict(result)
             return result
 

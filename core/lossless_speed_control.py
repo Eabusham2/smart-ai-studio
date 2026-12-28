@@ -125,6 +125,9 @@ def apply_loaded_options(engine, options=None):
         prefix = getattr(backend, "configure_native_prompt_reuse", None)
         if callable(prefix) and prefix(selected["enabled"] and selected["prompt_reuse"]):
             configured.append("prompt_reuse")
+        disk_prefix = getattr(backend, "configure_native_disk_prompt_cache", None)
+        if callable(disk_prefix) and disk_prefix(selected["enabled"] and selected["prompt_reuse"] and selected["persistent_cache"]):
+            configured.append("persistent_cache")
         return {"status": "configured", "message": "Native target verification is configured.",
                 "configured_speedups": configured, "benchmark_required": False, "backend": telemetry}
     return {"status": "pending", "message": "Speed options saved for a compatible model load."}

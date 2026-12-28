@@ -809,3 +809,28 @@ def test_every_builtin_media_model_has_consistent_output_limits():
             assert caps["max_duration_seconds"]==selected["frames"]/selected["fps"]
         if info["model_type"]=="audio":
             assert selected["duration_seconds"]==caps["max_duration_seconds"]
+
+
+def test_native_prefix_restored_only_for_opted_in_disk_cache(env):
+    c,a,_,tmp = env
+    c._room=lambda needed:not a.engine.is_model_loaded
+    calls=[]
+    def save(directory):
+        path=Path(directory)/'fixture.bin'
+        path.write_bytes(b'cache')
+        calls.append(('save', path))
+        return path
+    def restore(path):
+        assert path.read_bytes()==b'cache'
+        calls.append(('restore', path))
+    a.engine.gguf_backend.save_media_prefix=save
+    a.engine.gguf_backend.restore_media_prefix=restore
+    a.engine.lossless_speed_options={'persistent_cache':False}
+    with c._lease(10):
+        assert not a.engine.is_model_loaded
+    assert not calls
+    a.engine.lossless_speed_options={'persistent_cache':True}
+    with c._lease(10):
+        assert not a.engine.is_model_loaded
+    assert [x[0] for x in calls]==['save','restore']
+    assert not calls[0][1].exists()

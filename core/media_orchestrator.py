@@ -649,6 +649,8 @@ class MediaController:
                             else getattr(engine, "controller_backend", None))
         model_path = getattr(original_backend, "model_path", None)
         scoped_checkpoint = None
+        prefix_directory = None
+        prefix_checkpoint = None
         if was_loaded and not self._room(needed_gb):
             backend = original_backend
             local_controller = (backend_name == "controller" and original_load_spec
@@ -689,6 +691,18 @@ class MediaController:
                         checkpoint = backend.run_on_mlx_owner(snapshot_mlx_adapters)
                         if checkpoint is not None and scoped_checkpoint is None:
                             engine.lora_adapter_path = str(checkpoint)
+                    # Disk prompt cache is opt-in. Preserve a native slot only
+                    # when the backend supports complete state serialization.
+                    options = getattr(engine, "lossless_speed_options", {}) or {}
+                    save_prefix = getattr(backend, "save_media_prefix", None)
+                    if (options.get("enabled", True) and options.get("prompt_reuse", True)
+                            and options.get("persistent_cache", False) and callable(save_prefix)):
+                        import tempfile
+                        try:
+                            prefix_directory = tempfile.TemporaryDirectory(prefix="smartai-media-prefix-", ignore_cleanup_errors=True)
+                            prefix_checkpoint = save_prefix(prefix_directory.name)
+                        except (OSError, RuntimeError):
+                            prefix_checkpoint = None
                     watchdog = getattr(self.app, "watchdog", None)
                     if watchdog is not None:
                         self.app._memory_watchdog_epoch = getattr(self.app, "_memory_watchdog_epoch", 0) + 1
@@ -747,6 +761,15 @@ class MediaController:
 
                         self.app.is_model_loaded = True
                         engine.active_input_modalities = set(original_input_modalities)
+                        if prefix_checkpoint is not None:
+                            active = (getattr(engine, "gguf_backend", None) if backend_name == "gguf"
+                                      else getattr(engine, "controller_backend", None))
+                            restore_prefix = getattr(active, "restore_media_prefix", None)
+                            if callable(restore_prefix):
+                                try:
+                                    restore_prefix(prefix_checkpoint)
+                                except (OSError, RuntimeError):
+                                    pass  # normal request prefill is the fallback
                         resumed = getattr(engine, "mlx_backend", None)
                         if checkpoint:
                             if resumed is None or resumed.model is None:
@@ -773,6 +796,8 @@ class MediaController:
                                      + (f". Saved adapter retained: {checkpoint or original_adapter}"
                                         if checkpoint or original_adapter else ""))
                     finally:
+                        if prefix_directory is not None:
+                            prefix_directory.cleanup()
                         engine.lora_adapter_path = original_adapter
                         if checkpoint and restore_error is None:
                             checkpoint.unlink(missing_ok=True)
@@ -782,8 +807,11 @@ class MediaController:
                             pass
                     if restore_error is not None:
                         raise RuntimeError(f"Media finished, but text could not be restored: {restore_error}") from restore_error
-                elif cleanup_error is not None:
-                    raise RuntimeError(f"Media cleanup failed: {cleanup_error}") from cleanup_error
+                else:
+                    if prefix_directory is not None:
+                        prefix_directory.cleanup()
+                    if cleanup_error is not None:
+                        raise RuntimeError(f"Media cleanup failed: {cleanup_error}") from cleanup_error
 
     def _generation_references(self, args, info):
         refs = args.get("reference_media")

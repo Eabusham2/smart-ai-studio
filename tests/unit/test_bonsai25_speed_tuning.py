@@ -418,3 +418,94 @@ def test_bonsai_explicit_kv_precision_preserves_context_and_mtp(tmp_path, precis
     else:
         assert "--spec-draft-type-k" not in cmd
     assert backend.get_speculative_telemetry()["kv_cache_precision"] == precision
+
+
+def test_reapplying_prompt_reuse_and_managed_tool_boundary_preserves_prefix(monkeypatch, tmp_path):
+    backend, *_ = fixture_backend(monkeypatch, tmp_path)
+    backend._managed_runtime_verified = True
+    backend._prefix_reusable = True
+    assert backend.configure_native_prompt_reuse(True)
+    assert backend._prefix_reusable
+
+    def stream(owner, *args, **kwargs):
+        owner.last_generation = {'status': 'completed', 'stop_type': 'tool_boundary'}
+        yield '<tool_call>fixture</tool_call>'
+
+    monkeypatch.setattr(PrismSpeculativeReasoningBackend, 'stream_generate_tokens', stream)
+    assert list(backend.stream_generate_tokens('first'))
+    assert backend._completion_payload('first + result', 16, .7, .8)['cache_prompt']
+    backend._managed_runtime_verified = False
+    assert list(backend.stream_generate_tokens('first'))
+    assert not backend._prefix_reusable
+
+
+def test_native_media_slot_restores_only_same_runtime_and_complete_state(monkeypatch, tmp_path):
+    from pathlib import Path
+    first, *_ = fixture_backend(monkeypatch, tmp_path)
+    second, *_ = fixture_backend(monkeypatch, tmp_path)
+    for owner, name in ((first, 'first'), (second, 'second')):
+        directory = tmp_path / name
+        directory.mkdir()
+        owner._slot_directory = SimpleNamespace(name=str(directory))
+        owner._managed_runtime_verified = True
+    first._prefix_reusable = True
+    data = b'target-checkpoints-draft'
+    lease = tmp_path / 'lease'
+    lease.mkdir()
+
+    def save(path, payload, timeout):
+        assert path == '/slots/0?action=save'
+        (Path(first._slot_directory.name) / payload['filename']).write_bytes(data)
+        return {'n_saved': 500, 'n_written': len(data)}
+
+    def restore(path, payload, timeout):
+        assert path == '/slots/0?action=restore'
+        assert (Path(second._slot_directory.name) / payload['filename']).read_bytes() == data
+        return {'n_restored': 500, 'n_read': len(data)}
+
+    first._request = save
+    second._request = restore
+    state = first.save_media_prefix(lease)
+    assert state and not list(Path(first._slot_directory.name).iterdir())
+    second.kv_cache_precision = 'q8_0'
+    assert not second.restore_media_prefix(state) and state[1].exists()
+    second.kv_cache_precision = 'f16'
+    assert second.restore_media_prefix(state)
+    assert second._completion_payload('matching history', 16, .7, .8)['cache_prompt']
+    assert not list(lease.iterdir()) and not list(Path(second._slot_directory.name).iterdir())
+    state = first.save_media_prefix(lease)
+    second._request = lambda *a, **k: {'n_restored': 500, 'n_read': len(data) - 1}
+    assert not second.restore_media_prefix(state)
+    assert not second._prefix_reusable
+
+
+def test_retune_restores_prefix_only_with_disk_opt_in(monkeypatch, tmp_path):
+    backend, *_ = fixture_backend(monkeypatch, tmp_path)
+    backend._prefix_reusable = True
+    checkpoint = object()
+    saved, restored = [], []
+    backend.save_media_prefix = lambda directory: saved.append(directory) or checkpoint
+    backend.restore_media_prefix = lambda value: restored.append(value)
+    def tune_native(owner, **kwargs):
+        owner._prefix_reusable = False
+        return {'status': 'baseline'}
+    monkeypatch.setattr(tune, 'configure_native_speed', tune_native)
+    backend.configure_auto_speed(force=True)
+    assert not saved and not restored
+    backend._prefix_reusable = True
+    backend.configure_native_disk_prompt_cache(True)
+    backend.configure_auto_speed(force=True)
+    assert len(saved) == 1 and restored == [checkpoint]
+
+
+def test_idle_stop_does_not_discard_verified_completed_prefix(monkeypatch, tmp_path):
+    backend, *_ = fixture_backend(monkeypatch, tmp_path)
+    backend._managed_runtime_verified = True
+    backend._process = SimpleNamespace(poll=lambda: None)
+    backend._prefix_reusable = True
+    backend.cancel_generation()
+    assert backend._prefix_reusable
+    backend._cancelled.clear()
+    backend._active_connection = SimpleNamespace(sock=None)
+    backend.cancel_generation()
+    assert not backend._prefix_reusable
