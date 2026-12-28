@@ -52,3 +52,17 @@ For Windows desktop shortcuts, SmartAI.exe launches the bundled Python
 bootstrap directly with CREATE_NO_WINDOW rather than invoking CMD. Initial
 setup and errors are recorded in the private startup log; a native dialog
 reports launch failure. SmartAI.bat remains a visible diagnostic entry point.
+
+### Stable Audio private accelerator selection
+
+The native Stable Audio worker uses its own pinned Torch 2.7.1 environment.
+On Windows/Linux x86-64 it can select the official Intel XPU distribution
+even if the main application has CPU-only Torch. On Linux x86-64, AMD display
+hardware plus the ROCm kernel device (`/dev/kfd`) can select the pinned ROCm
+6.3 distribution. Hardware presence is a candidate, not proof of acceleration:
+the private worker validates its wheel identity and executes linear and FP16
+convolution operations on the selected device before marking the environment
+ready. Automatic mode reports an unavailable accelerator and falls back to
+a separate CPU generation environment; explicitly requested device errors
+remain errors. The checkpoint, sampling and output settings remain unchanged.
+No audio-generation speed claim is implied by the model-free capability probe.

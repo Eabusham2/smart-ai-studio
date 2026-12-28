@@ -5617,9 +5617,21 @@ class SmartAIChatbotApp:
                 kind = self.multimodal.media_kind(image_source_path)
                 path = str(Path(image_source_path).resolve())
                 record = {"artifact_id": Path(path).stem, "kind": kind, "path": path}
+                direct_vlm = (getattr(getattr(origin_engine, "controller_backend", None), "model_info", {})
+                              or {}).get("npu_format") == "openvino_vlm"
+                if direct_vlm and kind != "image":
+                    _post(0, lambda: self._append_ai_message(
+                        "This OpenVINO VLM accepts image attachments only.", studio_status=True))
+                    return
+                if direct_vlm:
+                    from core.media_engine import validate_media_file
+                    validate_media_file(path, "image")
                 origin_history.append({"role": "user", "content": f"Attached {kind}: {path}",
                                        "media": record, "media_context_only": True})
-                if self.multimodal._can_perceive(kind):
+                if direct_vlm:
+                    # Full structured chat consumes the authorized, typed image below.
+                    pass
+                elif self.multimodal._can_perceive(kind):
                     perception = self.multimodal._inspect_file({"path": path, "kind": kind,
                                  "prompt": user_prompt}, authorized_attachment=True)
                     if perception.get("status") == "success":

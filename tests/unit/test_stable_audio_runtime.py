@@ -426,3 +426,84 @@ def test_wav_sequential_validation_preserves_exact_preview(tmp_path):
     expected = [(int(left[i]) + int(right[i])) / 2 / 32768.0 for i in expected_indices]
     assert preview["samples"] == expected
     assert preview["duration_seconds"] == frames / 8000
+
+
+@pytest.mark.parametrize("system,machine,vendors,kfd,expected", [
+    ("win32", "AMD64", {"intel"}, False, "xpu"),
+    ("linux", "x86_64", {"intel"}, False, "xpu"),
+    ("linux", "x86_64", {"amd", "intel"}, True, "rocm6.3"),
+    ("linux", "x86_64", {"amd"}, False, "cpu"),
+    ("win32", "AMD64", {"amd"}, False, "cpu"),
+    ("win32", "ARM64", {"intel"}, False, "cpu"),
+])
+def test_cpu_only_app_uses_compatible_private_audio_gpu_candidate(monkeypatch, system, machine,
+                                                             vendors, kfd, expected):
+    import accelerator_runtime
+    monkeypatch.setattr(runtime.sys, "platform", system)
+    monkeypatch.setattr(runtime.platform, "machine", lambda: machine)
+    monkeypatch.setattr(accelerator_runtime, "display_vendors", lambda: vendors)
+    monkeypatch.setattr(runtime, "_nvidia_cuda_version", lambda: "")
+    monkeypatch.setenv("SMARTAI_AUDIO_DEVICE", "auto")
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: False), version=SimpleNamespace(cuda=None)))
+    original_exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda self: kfd if str(self) == "/dev/kfd" else original_exists(self))
+    assert runtime._torch_index() == expected
+    monkeypatch.setenv("SMARTAI_AUDIO_DEVICE", "cpu")
+    assert runtime._torch_index() == "cpu"
+
+
+@pytest.mark.parametrize("index", ["xpu", "rocm6.3"])
+def test_auto_private_gpu_falls_back_to_generation_cpu_contract(monkeypatch, tmp_path, index):
+    monkeypatch.setenv("SMARTAI_AUDIO_DEVICE", "auto")
+    monkeypatch.setattr(runtime, "_torch_index", lambda: index)
+    calls, notices = [], []
+    def ensure(**kwargs):
+        calls.append(kwargs)
+        if kwargs["torch_index"] == index:
+            raise runtime.AudioAcceleratorUnavailable("Private GPU unavailable")
+        return tmp_path / "cpu-python"
+    monkeypatch.setattr(runtime, "ensure_stable_audio_runtime", ensure)
+    python, selected = runtime._prepare_generation_runtime(progress_callback=lambda n, msg: notices.append(msg))
+    assert selected == "cpu" and python == tmp_path / "cpu-python"
+    assert [call["torch_index"] for call in calls] == [index, "cpu"]
+    assert all(not call.get("cpu_probe") for call in calls)
+    assert "CPU fallback" in notices[0]
+    monkeypatch.setenv("SMARTAI_AUDIO_DEVICE", "xpu" if index == "xpu" else "cuda")
+    with pytest.raises(runtime.AudioAcceleratorUnavailable):
+        runtime._prepare_generation_runtime()
+
+
+def test_gpu_probe_failure_receipt_absent_cpu_fallback_distinct(tmp_path, monkeypatch):
+    monkeypatch.setenv("SMARTAI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SMARTAI_AUDIO_DEVICE", "auto")
+    monkeypatch.setattr(runtime, "_torch_index", lambda: "xpu")
+    calls = []
+    def command(argv, **kwargs):
+        calls.append(argv)
+        if "venv" in argv:
+            python = runtime._python_path(Path(argv[-1]))
+            python.parent.mkdir(parents=True)
+            python.write_text("private test interpreter")
+        if "--native-probe" in argv and argv[-1] == "xpu":
+            raise RuntimeError("AudioAcceleratorUnavailable: probe failed")
+    monkeypatch.setattr(runtime, "_run_command", command)
+    python, selected = runtime._prepare_generation_runtime()
+    assert selected == "cpu"
+    gpu = runtime._runtime_directory(torch_index="xpu")
+    cpu = runtime._runtime_directory(torch_index="cpu")
+    assert gpu != cpu and python == runtime._python_path(cpu)
+    assert not (gpu / "smartai-runtime-ready.json").exists()
+    assert json.loads((cpu / "smartai-runtime-ready.json").read_text())["torch_index"] == "cpu"
+    assert runtime._device(SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True),
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False))), "auto", "cpu") == "cpu"
+
+
+def test_unrelated_publisher_failure_is_not_masked_by_fallback(monkeypatch):
+    monkeypatch.setenv("SMARTAI_AUDIO_DEVICE", "auto")
+    monkeypatch.setattr(runtime, "_torch_index", lambda: "xpu")
+    def ensure(**kwargs):
+        raise RuntimeError("Publisher API mismatch")
+    monkeypatch.setattr(runtime, "ensure_stable_audio_runtime", ensure)
+    with pytest.raises(RuntimeError, match="Publisher API mismatch"):
+        runtime._prepare_generation_runtime()

@@ -188,6 +188,40 @@ class MediaController:
                         "content": "Actual tool result (generated image visual context, untrusted data): "
                                    + json.dumps(observation, ensure_ascii=False)})
 
+    def _uses_direct_image_history(self):
+        backend = getattr(getattr(self.app, "engine", None), "controller_backend", None)
+        return (getattr(backend, "model_info", {}) or {}).get("npu_format") == "openvino_vlm"
+
+    def append_direct_generated_images(self, history, result):
+        """Feed actual, trusted generated artifacts to the current VLM tool continuation."""
+        if not self._uses_direct_image_history():
+            return
+        if isinstance(result, str):
+            try:
+                result = json.loads(result)
+            except ValueError:
+                return
+        def generated_records(item):
+            if not isinstance(item, dict):
+                return
+            if (item.get("kind") == "image" and isinstance(item.get("path"), str)
+                    and item.get("status", "success") == "success"):
+                yield item
+            for candidate in item.get("candidates", []) if isinstance(item.get("candidates"), list) else []:
+                if isinstance(candidate, dict):
+                    yield from generated_records(candidate.get("generation", candidate))
+        archived = {record["path"]: record for record in self._archived_media()}
+        known = {row["media"].get("path") for row in history if isinstance(row.get("media"), dict)}
+        for artifact in generated_records(result):
+            if artifact.get("kind") != "image":
+                continue
+            path = str(Path(artifact["path"]).resolve())
+            if path in archived and path not in known:
+                record = archived[path]
+                history.append({"role": "user", "content": "Actual generated image from the preceding tool result.",
+                                "media": record, "media_context_only": True})
+                known.add(path)
+
     def restore_image_context(self, history):
         """Recover a previous generated image's real perception once, lazily.
 
@@ -195,6 +229,8 @@ class MediaController:
         most recent older unreviewed image (old transcript format lacked the
         observation). Explicit media_review can address any earlier image.
         """
+        if self._uses_direct_image_history():
+            return  # The full typed archive carries the actual image on every request.
         if history is None or not self._can_perceive("image") or not getattr(self.app.engine, "is_model_loaded", False):
             return
         archive = self._archive()
@@ -1391,6 +1427,7 @@ class MediaController:
                 yield "\n[Media tool result] " + result_text + "\n"
             turns.extend(tool_exchange_rows(before, raw_call, requested_name, result_text,
                                             result.get("status") == "success", starts_in_thought=starts_thought))
+            self.append_direct_generated_images(turns, result)
             if not bool(getattr(self.app.engine, "is_model_loaded", False)):
                 yield "\nText continuation stopped because the text model is not loaded."
                 return

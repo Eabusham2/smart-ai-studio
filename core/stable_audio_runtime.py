@@ -46,6 +46,10 @@ class StableAudioCancelled(RuntimeError):
     pass
 
 
+class AudioAcceleratorUnavailable(RuntimeError):
+    """Only a private accelerator wheel/device setup failure, never model I/O."""
+
+
 def _check_cancelled(cancel_event):
     if cancel_event is not None and cancel_event.is_set():
         raise StableAudioCancelled("Audio generation cancelled; completed model downloads were kept.")
@@ -74,6 +78,19 @@ def _nvidia_cuda_version():
         return str(report.findtext("cuda_version") or "") if report.findall("gpu") else ""
     except (OSError, ValueError, ET.ParseError, subprocess.SubprocessError):
         return ""
+
+
+def _hardware_audio_index():
+    """Offer pinned private GPU wheels even if app Torch is CPU-only."""
+    if sys.platform not in {"win32", "linux"} or platform.machine().lower() not in {"amd64", "x86_64"}:
+        return "cpu"
+    from accelerator_runtime import display_vendors
+    vendors = display_vendors()
+    if sys.platform == "linux" and "amd" in vendors and Path("/dev/kfd").exists():
+        return "rocm6.3"
+    if "intel" in vendors:
+        return "xpu"
+    return "cpu"
 
 
 def _torch_index():
@@ -114,7 +131,7 @@ def _torch_index():
         if reported:
             available, cuda_version = True, reported
     if requested == "auto" and not available:
-        return "cpu"
+        return _hardware_audio_index()
     # These are the publisher-documented Torch 2.7.1 CUDA distributions. Reuse
     # a channel compatible with the app's working driver instead of taking a
     # CPU-only PyPI wheel on Windows. Explicit CUDA without an app CUDA build
@@ -126,7 +143,7 @@ def _torch_index():
     return "cu128" if version >= (12, 8) else "cu126" if not version or version >= (12, 6) else "cu118"
 
 
-def _runtime_contract(cpu_probe=False, *, mlx_audio=False):
+def _runtime_contract(cpu_probe=False, *, mlx_audio=False, torch_index=None):
     if mlx_audio:
         return {"schema": 1, "purpose": "mlx-audio-generation", "mlx_audio": MLX_AUDIO_VERSION,
                 "base_python": os.path.realpath(sys.executable), "python_version": list(sys.version_info[:3])}
@@ -137,13 +154,13 @@ def _runtime_contract(cpu_probe=False, *, mlx_audio=False):
             "base_python": os.path.realpath(sys.executable),
             "python_version": list(sys.version_info[:3])}
     if not cpu_probe:
-        contract["torch_index"] = _torch_index()
+        contract["torch_index"] = torch_index if torch_index is not None else _torch_index()
     return contract
 
 
-def _runtime_directory(cpu_probe=False, *, mlx_audio=False):
+def _runtime_directory(cpu_probe=False, *, mlx_audio=False, torch_index=None):
     from config.paths import get_portable_data_dir
-    digest = hashlib.sha256(json.dumps(_runtime_contract(cpu_probe, mlx_audio=mlx_audio), sort_keys=True).encode()).hexdigest()[:20]
+    digest = hashlib.sha256(json.dumps(_runtime_contract(cpu_probe, mlx_audio=mlx_audio, torch_index=torch_index), sort_keys=True).encode()).hexdigest()[:20]
     return Path(get_portable_data_dir()) / "runtimes" / "stable-audio-3" / digest
 
 
@@ -282,7 +299,7 @@ def _write_json(path, value):
 
 
 def ensure_stable_audio_runtime(*, cancel_event=None, progress_callback=None, force_probe=False, cpu_probe=False,
-                                mlx_audio=False):
+                                mlx_audio=False, torch_index=None):
     """Install publisher code/wheels only. CPU CI probes use a separate identity."""
     if sys.version_info < (3, 10):
         raise RuntimeError("Stable Audio 3 requires Python 3.10 or newer.")
@@ -292,8 +309,8 @@ def ensure_stable_audio_runtime(*, cancel_event=None, progress_callback=None, fo
         if (sys.platform != "darwin" or platform.machine().lower() not in {"arm64", "aarch64"}
                 or not mac_version.isdecimal() or int(mac_version) < 14 or sys.version_info < (3, 11) or cpu_probe):
             raise RuntimeError("The MLX Stable Audio presets require Apple Silicon, macOS 14 or newer and Python 3.11 or newer.")
-    directory = _runtime_directory(cpu_probe, mlx_audio=mlx_audio)
-    contract = _runtime_contract(cpu_probe, mlx_audio=mlx_audio)
+    contract = _runtime_contract(cpu_probe, mlx_audio=mlx_audio, torch_index=torch_index)
+    directory = _runtime_directory(cpu_probe, mlx_audio=mlx_audio, torch_index=contract.get("torch_index"))
     python = _python_path(directory)
     owner, receipt = directory / "smartai-runtime-owner.json", directory / "smartai-runtime-ready.json"
     with _setup_lock(directory.with_suffix(".lock"), cancel_event):
@@ -325,9 +342,16 @@ def ensure_stable_audio_runtime(*, cancel_event=None, progress_callback=None, fo
                 torch_index = "cpu" if cpu_probe else contract["torch_index"]
                 if torch_index != "pypi":
                     _notify(progress_callback, 0.05, f"Installing the private PyTorch {torch_index} audio runtime")
-                    _run_command([*pip, "--index-url", f"https://download.pytorch.org/whl/{torch_index}",
-                                  f"torch=={TORCH_VERSION}", f"torchaudio=={TORCH_VERSION}"],
-                                 env=_child_env(), label="Private audio tensor dependencies", cancel_event=cancel_event)
+                    try:
+                        _run_command([*pip, "--index-url", f"https://download.pytorch.org/whl/{torch_index}",
+                                      f"torch=={TORCH_VERSION}", f"torchaudio=={TORCH_VERSION}"],
+                                     env=_child_env(), label="Private audio tensor dependencies", cancel_event=cancel_event)
+                    except StableAudioCancelled:
+                        raise
+                    except RuntimeError as error:
+                        if torch_index not in {"xpu", "rocm6.3"}:
+                            raise
+                        raise AudioAcceleratorUnavailable(str(error)) from error
                 _notify(progress_callback, 0.08, "Installing the publisher's isolated Stable Audio dependencies")
                 _run_command([*pip, "--no-binary=stable-audio-3", f"transformers=={TRANSFORMERS_VERSION}",
                               f"stable-audio-3 @ {PUBLISHER_URL}#sha256={PUBLISHER_SHA256}"],
@@ -341,17 +365,25 @@ def ensure_stable_audio_runtime(*, cancel_event=None, progress_callback=None, fo
                 command.append("--cpu-probe")
             else:
                 command.extend(["--torch-index", contract["torch_index"]])
-            _run_command(hf_subprocess_command(command), env=_child_env(offline=True),
-                         label="Native audio runtime validation", cancel_event=cancel_event, timeout=180)
+            try:
+                _run_command(hf_subprocess_command(command), env=_child_env(offline=True),
+                             label="Native audio runtime validation", cancel_event=cancel_event, timeout=180)
+            except StableAudioCancelled:
+                raise
+            except RuntimeError as error:
+                if (contract.get("torch_index") not in {"xpu", "rocm6.3"}
+                        or "AudioAcceleratorUnavailable:" not in str(error)):
+                    raise
+                raise AudioAcceleratorUnavailable(str(error)) from error
             _write_json(receipt, contract)
     return python
 
 
 def _check_torch_build(torch, torch_index):
     if torch_index == "rocm6.3" and not getattr(torch.version, "hip", None):
-        raise RuntimeError("The private audio Torch wheel does not match the selected ROCm backend.")
+        raise AudioAcceleratorUnavailable("The private audio Torch wheel does not match the selected ROCm backend.")
     if torch_index == "xpu" and not getattr(torch.version, "xpu", None):
-        raise RuntimeError("The private audio Torch wheel does not match the selected xpu backend.")
+        raise AudioAcceleratorUnavailable("The private audio Torch wheel does not match the selected xpu backend.")
     expected = {"cpu": None, "cu118": "11.8", "cu126": "12.6", "cu128": "12.8"}
     if torch_index in expected and torch.version.cuda != expected[torch_index]:
         raise RuntimeError(f"The private audio Torch wheel does not match the selected {torch_index} backend.")
@@ -368,9 +400,14 @@ def _native_components(cpu_probe=False, torch_index=None):
     digest = (archive.get("hashes") or {}).get("sha256") or str(archive.get("hash", "")).removeprefix("sha256=")
     if direct.get("url") != PUBLISHER_URL or digest != PUBLISHER_SHA256:
         raise RuntimeError("The private audio runtime does not match the pinned publisher source.")
-    import torch
+    try:
+        import torch
+        import torchaudio  # noqa: F401
+    except (ImportError, OSError, RuntimeError) as error:
+        if torch_index not in {"xpu", "rocm6.3"}:
+            raise
+        raise AudioAcceleratorUnavailable(f"Private audio accelerator imports failed: {error}") from error
     import soundfile  # noqa: F401
-    import torchaudio  # noqa: F401
     from transformers import T5GemmaEncoderModel  # noqa: F401
     from stable_audio_3 import StableAudioModel
     from stable_audio_3.loading_utils import load_diffusion_cond
@@ -384,6 +421,8 @@ def _native_components(cpu_probe=False, torch_index=None):
 def _device(torch, requested="auto", torch_index=None):
     if requested not in {"auto", "cpu", "cuda", "xpu", "mps"}:
         raise ValueError("SMARTAI_AUDIO_DEVICE must be auto, cpu, cuda, xpu, or mps.")
+    if requested == "auto" and torch_index == "cpu":
+        requested = "cpu"
     if requested == "auto" and str(torch_index).startswith(("cu", "rocm")):
         requested = "cuda"
     if torch_index == "xpu" and requested == "auto":
@@ -392,17 +431,30 @@ def _device(torch, requested="auto", torch_index=None):
     xpu = bool(getattr(torch, "xpu", None) and torch.xpu.is_available())
     mps = bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
     if requested == "cuda" and not cuda or requested == "mps" and not mps or requested == "xpu" and not xpu:
-        raise RuntimeError(f"The explicitly selected audio device {requested} is unavailable.")
+        error = AudioAcceleratorUnavailable if torch_index in {"xpu", "rocm6.3"} else RuntimeError
+        raise error(f"The selected audio device {requested} is unavailable.")
     return ("cuda" if cuda else "xpu" if xpu else "mps" if mps else "cpu") if requested == "auto" else requested
 
 
 def _native_probe(cpu_probe=False, torch_index=None):
     torch, _, _ = _native_components(cpu_probe, torch_index)
     device = "cpu" if cpu_probe else _device(torch, os.getenv("SMARTAI_AUDIO_DEVICE", "auto").lower(), torch_index)
-    layer = torch.nn.Linear(8, 4).to(device)
-    result = layer(torch.ones((1, 8), device=device))
-    if tuple(result.shape) != (1, 4) or not bool(torch.isfinite(result).all()):
-        raise RuntimeError("The native audio tensor probe failed.")
+    try:
+        layer = torch.nn.Linear(8, 4).to(device)
+        result = layer(torch.ones((1, 8), device=device))
+        if tuple(result.shape) != (1, 4) or not bool(torch.isfinite(result).all()):
+            raise RuntimeError("The native audio tensor probe failed.")
+        if torch_index in {"xpu", "rocm6.3"}:
+            # The real worker uses FP16 accelerator kernels. Probe convolution
+            # as well as a linear layer, without loading any model weights.
+            conv = torch.nn.Conv1d(2, 2, 3).to(device=device, dtype=torch.float16)
+            waveform = conv(torch.ones((1, 2, 8), device=device, dtype=torch.float16))
+            if tuple(waveform.shape) != (1, 2, 6) or not bool(torch.isfinite(waveform).all()):
+                raise RuntimeError("The native audio FP16 convolution probe failed.")
+    except (RuntimeError, NotImplementedError, OSError) as error:
+        if torch_index not in {"xpu", "rocm6.3"}:
+            raise
+        raise AudioAcceleratorUnavailable(str(error)) from error
     print(f"Stable Audio publisher imports, T5Gemma, audio I/O and {device} tensor probe passed; no model weights loaded.", flush=True)
 
 
@@ -554,6 +606,19 @@ def _native_worker(request):
     sf.write(request["output_path"], samples, int(config["sample_rate"]), format="WAV", subtype="PCM_16")
 
 
+def _prepare_generation_runtime(*, mlx_audio=False, cancel_event=None, progress_callback=None):
+    options = dict(mlx_audio=mlx_audio, cancel_event=cancel_event, progress_callback=progress_callback)
+    index = None if mlx_audio else _torch_index()
+    try:
+        return ensure_stable_audio_runtime(**options, torch_index=index), index
+    except AudioAcceleratorUnavailable:
+        _check_cancelled(cancel_event)
+        if mlx_audio or index not in {"xpu", "rocm6.3"} or os.getenv("SMARTAI_AUDIO_DEVICE", "auto").lower() != "auto":
+            raise
+        _notify(progress_callback, 0.03, f"Private {index} audio accelerator unavailable; using CPU fallback")
+        return ensure_stable_audio_runtime(**options, torch_index="cpu"), "cpu"
+
+
 def prepare_stable_audio_model(model_info, *, lora_files=(), cancel_event=None, progress_callback=None):
     """Resolve the unchanged catalog selection and prepare its private runtime."""
     from config.media_models import media_download_metadata
@@ -571,8 +636,8 @@ def prepare_stable_audio_model(model_info, *, lora_files=(), cancel_event=None, 
         raise RuntimeError("A selected learned audio adapter is missing or empty.")
     if mlx_audio and loras:
         raise ValueError("Saved Stable Audio training adapters require the publisher's native checkpoint.")
-    python = ensure_stable_audio_runtime(cancel_event=cancel_event, progress_callback=progress_callback,
-                                         mlx_audio=mlx_audio)
+    python, torch_index = _prepare_generation_runtime(cancel_event=cancel_event, progress_callback=progress_callback,
+                                                        mlx_audio=mlx_audio)
     root = None
     try:
         cached = Path(snapshot_download(repo_id=repo, revision=manifest["repo_revision"],
@@ -594,7 +659,7 @@ def prepare_stable_audio_model(model_info, *, lora_files=(), cancel_event=None, 
     _check_cancelled(cancel_event)
     return {"python": str(python), "model_path": str(root.resolve()), "required_files": required,
             "repo_id": repo, "revision": manifest["repo_revision"], "lora_files": loras,
-            "seed": int(model_info.get("seed", -1)), "torch_index": None if mlx_audio else _torch_index()}
+            "seed": int(model_info.get("seed", -1)), "torch_index": torch_index}
 
 
 def inspect_waveform(path):

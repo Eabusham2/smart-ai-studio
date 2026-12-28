@@ -219,6 +219,9 @@ def continue_selected_best_work(
         elif not media_card:
             yield f"\n⚙️ {name} ({'complete' if ok else 'failed'}): {result_text[:1400]}\n"
         turns.extend(tool_exchange_rows(before, raw_call, name, result_text, ok))
+        append_media = getattr(controller, "append_direct_generated_images", None)
+        if kind == "media_call" and callable(append_media):
+            append_media(turns, result_text)
         if cancel_event is not None and cancel_event.is_set():
             return
         if not getattr(controller.app.engine, "is_model_loaded", False):
@@ -475,6 +478,9 @@ def stream_best_work_legacy(controller, prompt, history=None, cancel_event=None,
             # Current request and reopened chat use the same exact selected
             # invocation and real outcome; no reconstructed or speculative call.
             turns.extend([call_row, result_row])
+            append_media = getattr(controller, "append_direct_generated_images", None)
+            if action[0] == "media_call" and callable(append_media):
+                append_media(turns, result)
             if repeated or (cancel_event is not None and cancel_event.is_set()):
                 return
             if getattr(engine, "is_model_loaded", True) is False:

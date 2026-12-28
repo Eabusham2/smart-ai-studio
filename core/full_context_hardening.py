@@ -16,12 +16,28 @@ from core.tool_transcript import project_model_turn
 
 def structured_server_prompt(controller, prompt, history):
     # The server owns its chat template. Never guess or wrap this a second time.
-    messages = [project_model_turn(turn)
-                for turn in (history or []) if not is_studio_status(turn)]
+    messages = []
+    archive_prepare = getattr(controller, 'prepare_archive_prompt', None)
+    has_image_support = (callable(archive_prepare) and
+                         callable(getattr(controller, 'supports_media_input', None)) and
+                         controller.supports_media_input('image'))
+    for turn in (history or []):
+        if is_studio_status(turn):
+            continue
+        row = project_model_turn(turn)
+        # Preserve only actual archive records, not arbitrary model-generated paths.
+        if has_image_support and isinstance(turn.get('media'), dict):
+            media = turn['media']
+            if media.get('kind') != 'image':
+                raise ValueError('The selected OpenVINO VLM cannot ingest the archived audio/video attachment.')
+            if not isinstance(media.get('path'), str) or not media['path']:
+                raise ValueError('Archived image path is missing.')
+            row['image_path'] = media['path']
+        messages.append(row)
     if (not messages or messages[-1].get("role") != "user"
             or messages[-1].get("content") != prompt):
         messages.append({"role": "user", "content": prompt})
-    return controller.prepare_chat_prompt(messages)
+    return archive_prepare(messages) if has_image_support else controller.prepare_chat_prompt(messages)
 
 
 def install(cls) -> None:
