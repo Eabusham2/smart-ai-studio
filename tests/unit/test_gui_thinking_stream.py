@@ -473,3 +473,33 @@ def test_worker_thought_duration_survives_archive_and_unknown_never_says_zero(tm
     assert thought_title(None) == "Thought (time unavailable)"
     assert thought_title(.02) == "Thought for <0.1s"
     assert thought_title(4.25).startswith("Thought for 4.")
+
+
+def test_collapsed_thought_adds_no_blank_line_before_answer(ui):
+    app, stream, _scroll = ui
+    renderer = ThinkingStream(app)
+    renderer.feed("<think>hidden</think>Exact answer.", .1)
+    live = visible(stream)
+    assert live.endswith("\nExact answer.")
+    assert not live.endswith("\n\nExact answer.")
+    stream.delete("1.0", "end")
+    render_segments(app, [(True, "hidden"), (False, "Exact answer.")], existing_ids=renderer.ids)
+    assert visible(stream).endswith("\nExact answer.")
+    assert not visible(stream).endswith("\n\nExact answer.")
+
+
+def test_live_round_corrections_preserve_visible_plain_and_implicit_thought(ui):
+    from core.gui_thinking import reasoning_round_start, REASONING_ROUND_END
+    app, stream, _scroll = ui
+    renderer = ThinkingStream(app, starts_in_thought=True)
+    renderer.feed("")
+    renderer.feed(reasoning_round_start(True) + "Unmarked plain." + REASONING_ROUND_END, .1)
+    assert visible(stream) == "Unmarked plain."
+    assert not renderer.ids
+    renderer.feed("\nTool result.\n")
+    renderer.feed(reasoning_round_start(False) + "Implicit secret", .2)
+    renderer.feed("</think>Exact answer." + REASONING_ROUND_END, .3)
+    assert "Implicit secret" not in visible(stream)
+    assert "Unmarked plain.\nTool result.\n" in visible(stream)
+    assert visible(stream).endswith("Exact answer.")
+    assert len(renderer.ids) == 1

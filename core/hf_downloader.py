@@ -365,21 +365,31 @@ def is_model_cached_locally(repo_id: str) -> bool:
 
 
 def purge_local_model_cache(repo_id: str) -> bool:
-    """Purges all known local Hugging Face cache copies for a model repo."""
-    if not repo_id:
+    """Purges local Hugging Face cache copies, reporting true only if gone."""
+    import re
+    if not isinstance(repo_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?", repo_id):
         return False
-
-    unregister_loaded_model(repo_id)
-    removed = False
+    if any(part in {".", ".."} for part in repo_id.split("/")):
+        return False
     repo_folder = f"models--{repo_id.replace('/', '--')}"
+    removed = False
     for cache_root in _candidate_hf_cache_roots():
-        full_path = os.path.join(cache_root, repo_folder)
+        root = os.path.realpath(cache_root)
+        full_path = os.path.join(root, repo_folder)
         try:
-            if os.path.exists(full_path):
-                shutil.rmtree(full_path, ignore_errors=True)
+            if os.path.lexists(full_path):
+                # Never recursively follow a symlink or escape the explicit
+                # Hugging Face cache root.
+                if os.path.islink(full_path) or os.path.realpath(full_path) != full_path:
+                    return False
+                shutil.rmtree(full_path)
+                if os.path.lexists(full_path):
+                    return False
                 removed = True
-        except Exception:
-            pass
+        except (OSError, ValueError):
+            return False
+    if removed:
+        unregister_loaded_model(repo_id)
     return removed
 
 

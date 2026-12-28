@@ -176,7 +176,7 @@ def gui(tmp_path):
     for name in ("btn_model_menu", "btn_load_unload", "btn_reset_reinstall", "lbl_model_status"):
         setattr(app, name, widgets.create(name))
     for name in ("_save_custom_models", "_refresh_model_menu", "_on_switch_model_tab", "_append_ai_message",
-                 "_sync_memory_watchdog", "_show_strata_model_info", "_on_toggle_load_unload"):
+                 "_sync_memory_watchdog", "_show_strata_model_info", "_on_toggle_load_unload", "_on_clear_chat"):
         setattr(app, name, Mock())
     app._unload_strata_async = Mock(return_value=False)
     app._on_download_hf_completed = Mock(wraps=app._on_download_hf_completed)
@@ -722,3 +722,25 @@ def test_empty_blob_repair_rejects_snapshot_from_a_different_explicit_commit(tmp
     )
     assert result["status"] == "error" and "does not match" in result["error"]
     assert (wrong / "selected.gguf").stat().st_size == 0
+
+
+def test_reset_deletes_model_before_clearing_chat_and_reinstalling(gui, tmp_path):
+    setup_transfer(gui, tmp_path, inspected=True)
+    events = []
+    gui.is_model_loaded = True
+    gui.engine.unload_model.side_effect = lambda: events.append("unload") or {"status": "unloaded"}
+    gui.env["purge_local_model_cache"].side_effect = lambda _: events.append("purge") or True
+    gui._on_clear_chat = lambda **kwargs: events.append(("clear", kwargs))
+    gui._on_download_hf_model = lambda: events.append("download")
+    gui._on_reset_and_reinstall_single_confirm()
+    assert events == ["unload", "purge", ("clear", {"preserve_system": True}), "download"]
+
+
+def test_reset_never_clears_chat_when_cache_deletion_fails(gui, tmp_path):
+    setup_transfer(gui, tmp_path, inspected=True)
+    gui.env["purge_local_model_cache"].return_value = False
+    gui._on_clear_chat = Mock()
+    gui._on_download_hf_model = Mock()
+    gui._on_reset_and_reinstall_single_confirm()
+    gui._on_clear_chat.assert_not_called()
+    gui._on_download_hf_model.assert_not_called()

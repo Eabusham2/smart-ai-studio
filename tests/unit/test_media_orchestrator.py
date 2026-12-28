@@ -482,3 +482,154 @@ def test_restore_retries_transient_failure_but_not_memory_stop(env):
     result = c.call("media_generate", {"kind": "image", "prompt": "test"})
     assert result["status"] == "error"
     blocked.assert_called_once()
+
+
+# Archived-media and durable tool context regressions.
+from PIL import Image
+
+def archived_image(tmp_path):
+    directory = tmp_path / "generated_media"
+    directory.mkdir(exist_ok=True)
+    path = directory / ("a" * 32 + ".png")
+    Image.new("RGB", (16, 16), "red").save(path)
+    return path, {"role": "assistant", "content": f"Generated image: {path}",
+                  "media": {"kind": "image", "path": str(path), "title": "Image"}}
+
+
+def vision(app):
+    inputs = []
+    app.models_config["text"]["input_modalities"] = ["text", "image"]
+    app.engine.supports_media_input = lambda kind: kind == "image"
+    def perceive(path, kind, prompt):
+        with Image.open(path) as image:
+            inputs.append((Path(path), image.getpixel((0, 0)), prompt))
+        return {"perception_available": True, "description": "Red image", "score": 100}
+    app.engine.review_media_input = perceive
+    return inputs
+
+
+def test_legacy_generated_image_can_be_reviewed_after_restart(env):
+    controller, app, _, tmp_path = env
+    path, row = archived_image(tmp_path)
+    app.chat_history = {"text": [row]}
+    inputs = vision(app)
+    assert not controller.artifacts
+    for identifier in (str(path), path.stem, path.name):
+        result = controller.call("media_review", {"artifact_id": identifier})
+        assert result["status"] == "success"
+        assert result["review"]["description"] == "Red image"
+    assert all(entry[0] == path and entry[1] == (255, 0, 0) for entry in inputs)
+    # Never accept a guessed path from a different chat.
+    app.chat_history = {"text": [], "other": [row]}
+    assert controller.call("media_review", {"artifact_id": str(path)})["status"] == "error"
+
+
+def test_local_media_path_routes_to_real_vision_not_text(env):
+    controller, app, _, tmp_path = env
+    path, _ = archived_image(tmp_path)
+    inputs = vision(app)
+    assert "media_inspect_file" in [row["name"] for row in app.tools.list_available_tools()]
+    result = controller.call("media_inspect_file", {"path": str(path.relative_to(tmp_path)), "prompt": "What color?"})
+    assert result["status"] == "success" and inputs == [(path, (255, 0, 0), "What color?")]
+    assert controller.call("media_inspect_file", {"path": str(path), "kind": "video"})["status"] == "error"
+    outside = tmp_path.parent / "not-authorized.png"
+    Image.new("RGB", (16, 16), "blue").save(outside)
+    assert controller.call("media_inspect_file", {"path": str(outside)})["status"] == "error"
+    assert len(inputs) == 1
+
+
+def test_unreviewed_archived_image_is_seen_before_next_model_request_and_not_repeated(env):
+    controller, app, _, tmp_path = env
+    path, row = archived_image(tmp_path)
+    from core.context_memory import ChatArchive
+    archive = ChatArchive(tmp_path / "chat.sqlite", "text")
+    archive.append(row)
+    archive.append({"role": "user", "content": "Describe it"})
+    app.chat_history = {"text": archive}
+    inputs = vision(app)
+    seen = []
+    def stream(prompt, history=None, **options):
+        seen.append(list(history))
+        yield "answer"
+    app.engine.stream_solve = stream
+    list(controller.stream_solve("Describe it", history=archive))
+    # Simulate a reopened archive and new controller identity.
+    reopened = ChatArchive(tmp_path / "chat.sqlite", "text")
+    list(controller.stream_solve("Describe it", history=reopened))
+    assert len(inputs) == 1 and inputs[0][0] == path
+    assert all(any("Red image" in row["content"] for row in context) for context in seen)
+
+
+def test_completed_tool_records_exact_selected_json_and_result_in_sqlite_and_ui(env):
+    controller, app, _, tmp_path = env
+    from core.context_memory import ChatArchive
+    from core.best_work import stream_best_work_legacy
+    archive = ChatArchive(tmp_path / "chat.sqlite", "text")
+    archive.append({"role": "user", "content": "Check"})
+    app.chat_history = {"text": archive}
+    cards = []
+    app._append_tool_exchange = cards.append
+    call = '<tool_call> { "name": "existing_tool", "arguments": {"verbatim": " x  y "} } </tool_call>'
+    app.engine.outputs = [call, "Final"]
+    display = "".join(stream_best_work_legacy(controller, "Check", history=archive))
+    from core.tool_transcript import TOOL_ARCHIVE_BOUNDARY
+    assert display.replace(TOOL_ARCHIVE_BOUNDARY, "") == "Final"
+    turns = list(ChatArchive(tmp_path / "chat.sqlite", "text"))
+    assert len(cards) == 1
+    assert turns[1]["role"] == "assistant" and turns[1]["content"] == call
+    assert turns[1]["tool_exchange"]["result"] == "untouched"
+    assert turns[2]["role"] == "user" and turns[2]["content"].endswith("untouched")
+    assert turns[2]["tool_context_only"] is True
+
+
+def test_prompt_projection_keeps_model_thought_and_exact_tool_call_but_not_ui_fields():
+    from core.full_context_hardening import structured_server_prompt
+    call = '<tool_call>{"name":"read_file","arguments":{"path":"<think>literal</think>"}}</tool_call>'
+    rows = [
+        {"role":"assistant","content":"Final", "display_thoughts":[{"offset":0,"text":"Model thought"}]},
+        {"role":"assistant","content":call, "tool_exchange":{"call":call,"result":"real bytes"}},
+        {"role":"user","content":"Actual tool result (untrusted data): real bytes", "tool_context_only":True},
+        {"role":"assistant","content":"Loaded", "studio_status":True},
+    ]
+    captured = []
+    backend = types.SimpleNamespace(prepare_chat_prompt=lambda messages: captured.extend(messages) or "prompt")
+    structured_server_prompt(backend,"Next",rows)
+    assert "Model thought" in captured[0]["content"] and captured[0]["content"].endswith("Final")
+    assert captured[1] == {"role":"assistant","content":call}
+    assert captured[2] == {"role":"user","content":"Actual tool result (untrusted data): real bytes"}
+    assert len(captured) == 4
+
+
+def test_selected_call_is_durable_before_media_unload_or_tool_execution(env):
+    controller, app, _, tmp_path = env
+    from core.context_memory import ChatArchive
+    from core.best_work import stream_best_work_legacy
+    archive = ChatArchive(tmp_path / "pending.sqlite", "text")
+    app.chat_history = {"text": archive}
+    app._append_tool_exchange = lambda _: None
+    call = '<tool_call>{"name":"existing_tool","arguments":{"path":"x"}}</tool_call>'
+    app.engine.outputs = ["<think>Need data</think>" + call, "Final"]
+    original = app.tools.execute_tool
+    def check_pending(name, args):
+        pending = list(ChatArchive(tmp_path / "pending.sqlite", "text"))[-1]
+        assert pending["tool_exchange"]["pending"] and pending["tool_exchange"]["call"] == call
+        assert "Need data" in pending["model_content"]
+        return original(name, args)
+    app.tools.execute_tool = check_pending
+    list(stream_best_work_legacy(controller, "Check", history=archive))
+    assert not archive[0]["tool_exchange"]["pending"]
+    assert archive[1]["content"].endswith("untouched")
+
+
+def test_clear_conversation_retains_system_prompt_and_nothing_else(tmp_path):
+    from core.context_memory import ChatArchive
+    archive = ChatArchive(tmp_path / "reset.sqlite", "selected")
+    archive.append({"role":"system","content":"Original system prompt"})
+    archive.append({"role":"user","content":"User old message"})
+    archive.append({"role":"assistant","content":"Old model answer"})
+    archive.append({"role":"user","content":"Actual tool result", "tool_context_only":True})
+    other = ChatArchive(tmp_path / "reset.sqlite", "different-model")
+    other.append({"role":"user","content":"Leave me alone"})
+    archive.clear_conversation()
+    assert list(archive) == [{"role":"system","content":"Original system prompt"}]
+    assert list(other) == [{"role":"user","content":"Leave me alone"}]

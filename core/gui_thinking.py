@@ -17,7 +17,27 @@ _PAIRS = (
 )
 _OPEN = {a.casefold() for a, _ in _PAIRS}
 _CLOSE = {b.casefold() for _, b in _PAIRS}
-_TOKENS = tuple(sorted(_OPEN | _CLOSE | {"```", "~~~", "`"}, key=len, reverse=True))
+# These are GUI transport controls, not model reasoning markup. They bracket a
+# single native invocation; never put them in a model-facing prompt/history.
+_ROUND_THINK = "\x1eSMARTAI_ROUND_THINK\x1f"
+_ROUND_ANSWER = "\x1eSMARTAI_ROUND_ANSWER\x1f"
+REASONING_ROUND_END = "\x1eSMARTAI_ROUND_END\x1f"
+_ROUND_CONTROLS = {_ROUND_THINK.casefold(), _ROUND_ANSWER.casefold(),
+                   REASONING_ROUND_END.casefold()}
+_ROUND_DELIMITER = re.compile("(" + "|".join(map(re.escape, _ROUND_CONTROLS)) + ")", re.IGNORECASE)
+
+
+def reasoning_round_start(starts_in_thought=False):
+    """Begin a display-only native generation round with its template hint."""
+    return _ROUND_THINK if starts_in_thought else _ROUND_ANSWER
+
+
+def strip_reasoning_round_boundaries(text):
+    """Remove GUI transport controls before handing content to a model."""
+    return _ROUND_DELIMITER.sub("", text)
+
+
+_TOKENS = tuple(sorted(_OPEN | _CLOSE | _ROUND_CONTROLS | {"```", "~~~", "`"}, key=len, reverse=True))
 _DELIMITER = re.compile("|".join(map(re.escape, _TOKENS)), re.IGNORECASE)
 
 
@@ -31,6 +51,8 @@ class ReasoningParser:
         self._buffer = ""
         self._fence = None
         self._inline = False
+        self._round_provisional = self.thinking
+        self._round_has_reasoning = False
 
     def feed(self, text, *, final=False):
         events = []
@@ -72,7 +94,27 @@ class ReasoningParser:
             emit(self._buffer[:position])
             raw = match.group()
             self._buffer = self._buffer[match.end():]
-            if token in {"```", "~~~"}:
+            if token in _ROUND_CONTROLS:
+                # Native rounds are independent; stale inline/fenced markup and
+                # prompt-owned reasoning state must not bleed into the next.
+                if self.thinking:
+                    self.thinking = False
+                    events.append(("close", ""))
+                    if self._round_provisional and not self._round_has_reasoning:
+                        events.append(("round_unmarked", ""))
+                self._round_provisional = False
+                self._round_has_reasoning = False
+                self._fence = None
+                self._inline = False
+                if token != REASONING_ROUND_END.casefold():
+                    events.append(("round_start", ""))
+                    self.thinking = token == _ROUND_THINK.casefold()
+                    self._round_provisional = self.thinking
+                    if self.thinking:
+                        events.append(("open", ""))
+                else:
+                    events.append(("round_end", ""))
+            elif token in {"```", "~~~"}:
                 if self._fence == token:
                     self._fence = None
                 elif self._fence is None and not self._inline:
@@ -86,11 +128,13 @@ class ReasoningParser:
                 emit(raw)
             elif token in _OPEN:
                 self.saw_reasoning_marker = True
+                self._round_has_reasoning = True
                 if not self.thinking:
                     self.thinking = True
                     events.append(("open", ""))
             elif token in _CLOSE:
                 self.saw_reasoning_marker = True
+                self._round_has_reasoning = True
                 if self.thinking:
                     self.thinking = False
                     events.append(("close", ""))
@@ -104,6 +148,19 @@ class ReasoningParser:
 
 def reasoning_segments(text, *, starts_in_thought=False, unmarked_as_answer=False):
     """Return interleaved (is_thought, text) segments for replay and storage."""
+    if _ROUND_DELIMITER.search(text):
+        # Reparse each native round independently. In particular, a close
+        # delimiter without an open belongs to the beginning of *that* round,
+        # not to preceding assistant answers or tool results.
+        segments, hint = [], starts_in_thought
+        for part in _ROUND_DELIMITER.split(text):
+            token = part.casefold()
+            if token in _ROUND_CONTROLS:
+                hint = token == _ROUND_THINK.casefold()
+            elif part:
+                segments.extend(reasoning_segments(
+                    part, starts_in_thought=hint, unmarked_as_answer=unmarked_as_answer))
+        return segments
     parser = ReasoningParser(starts_in_thought)
     events = parser.feed(text, final=True)
     if unmarked_as_answer and starts_in_thought and not parser.saw_reasoning_marker:
@@ -202,11 +259,21 @@ class ThinkingTiming:
         self.seen_control = False
         self.completed = []
         self.previous = 0.0
+        self.round_started = 0.0
 
     def feed(self, text, elapsed_s, *, final=False):
         elapsed = max(self.previous, float(elapsed_s))
         for kind, value in self.parser.feed(text, final=final):
-            if kind == "open":
+            if kind == "round_start":
+                self.round_started = self.previous
+                self.started = None
+                self.prefix = ""
+                self.text = ""
+                self.seen_control = False
+            elif kind == "round_end":
+                self.prefix = ""
+                self.seen_control = True
+            elif kind == "open":
                 if self.started is None:
                     self.started = self.previous
                 self.text = ""
@@ -219,7 +286,7 @@ class ThinkingTiming:
             elif kind == "text" and not self.seen_control:
                 self.prefix += value
             elif kind == "close_unopened" and not self.seen_control:
-                self.completed.append((self.prefix, elapsed))
+                self.completed.append((self.prefix, max(0.0, elapsed-self.round_started)))
                 self.seen_control = True
         self.previous = elapsed
 
@@ -274,7 +341,8 @@ def add_thought(app, content="", *, duration_s=None, live=False, thought_id=None
         mark = f"thought_end_{thought_id}"
         stream.mark_set(mark, "end-2c")
         stream.mark_gravity(mark, "right")
-    stream.insert("end", "\n")
+    # The body already includes its own newline (hidden with the body when
+    # collapsed). Another untagged newline creates an unnecessary blank gap.
     stream.tag_configure(body, elide=not app.thinking_expanded[thought_id])
     stream.tag_bind(tag, "<Button-1>", lambda event, tid=thought_id: app._on_toggle_thinking_dropdown(tid))
     return thought_id
@@ -289,11 +357,50 @@ class ThinkingStream:
         self.ids = []
         self.active_id = None
         self.started = None
+        self._round_mark = f"stream_ai_reasoning_round_{id(self)}"
+        self._round_active = True
+        self._round_control = False
+        self._bracketed_round = False
 
     def feed(self, text, elapsed_s=0.0, *, final=False):
         app, stream = self.app, self.app.chat_stream
+        if self._round_active and self._round_mark not in stream.mark_names():
+            stream.mark_set(self._round_mark, "end-1c")
+            stream.mark_gravity(self._round_mark, "left")
         for kind, value in self.parser.feed(text, final=final):
-            if kind == "open":
+            if kind == "round_start":
+                self._round_active = True
+                self._bracketed_round = True
+                self._round_control = False
+                stream.mark_set(self._round_mark, "end-1c")
+                stream.mark_gravity(self._round_mark, "left")
+            elif kind == "round_end":
+                self._round_active = False
+                self._bracketed_round = False
+                stream.mark_unset(self._round_mark)
+            elif kind == "round_unmarked" and self.ids and self._round_active:
+                # A template hint is provisional until a real delimiter occurs.
+                # This correction must happen live when an embedded media card
+                # prevents the final full-transcript redraw.
+                tid = self.ids.pop()
+                value = app.thinking_cache.pop(tid, "")
+                app.thinking_expanded.pop(tid, None)
+                app.thinking_meta.pop(tid, None)
+                stream.delete(self._round_mark, "end-1c")
+                stream.tag_delete(f"tag_btn_{tid}", f"tag_body_{tid}")
+                stream.mark_unset(f"thought_end_{tid}")
+                stream.insert("end", value, "ai_msg")
+            elif kind == "close_unopened" and self._bracketed_round and not self._round_control:
+                # Without a template hint we first streamed this as ordinary
+                # prose. The actual closing marker proves it is reasoning.
+                prefix = stream.get(self._round_mark, "end-1c")
+                stream.delete(self._round_mark, "end-1c")
+                if prefix.strip():
+                    tid = add_thought(app, prefix, duration_s=None, expanded=False)
+                    self.ids.append(tid)
+                self._round_control = True
+            elif kind == "open":
+                self._round_control = True
                 self.started = float(elapsed_s)
                 self.active_id = add_thought(app, live=True)
                 self.ids.append(self.active_id)
@@ -310,6 +417,8 @@ class ThinkingStream:
                 self.active_id = None
             elif kind == "text":
                 stream.insert("end", value, "ai_msg")
+        if final:
+            stream.mark_unset(self._round_mark)
 
 
 def transcript_payload(segments, *, thought_durations=None):

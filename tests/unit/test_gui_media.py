@@ -172,3 +172,65 @@ def test_final_stream_reformat_does_not_delete_completed_media_card(tk_root):
     stream.insert("end", "\nImage complete.")
     assert stream_has_media_card(stream, "response", {"new": {"frame": card}})
     assert str(card) in stream.window_names()
+
+
+def test_used_tool_card_reveals_exact_call_and_unabridged_result(tk_root):
+    from core.gui_tool_calls import append_tool_card
+    stream = tk.Text(tk_root)
+    stream.pack()
+    exchange = {"name": "read_file", "call": '<tool_call>{"name":"read_file","arguments":{"path":"x"}}</tool_call>',
+                "result": "actual\n" + "z" * 1600 + "\nlast line", "ok": True}
+    button = append_tool_card(stream, exchange)
+    assert "Used tool" in button.cget("text")
+    assert "<tool_call>" not in stream.get("1.0","end")
+    button.invoke()
+    tk_root.update()
+    dialogs = [child for child in stream.winfo_children() if isinstance(child, tk.Toplevel)]
+    assert len(dialogs) == 1
+    detail = next(w for frame in dialogs[0].winfo_children() for w in frame.winfo_children() if isinstance(w, tk.Text))
+    assert exchange["call"] in detail.get("1.0","end")
+    assert exchange["result"] in detail.get("1.0","end")
+
+
+# Multi-round chat reasoning display regressions.
+from core.gui_thinking import (
+    ReasoningParser, ThinkingTiming, completed_display_segments,
+    reasoning_round_start, REASONING_ROUND_END, strip_reasoning_round_boundaries,
+)
+
+
+def test_tool_rounds_keep_per_stage_implicit_reasoning_and_answer():
+    first = "planning</think>first answer"
+    second = "more deliberation</think>final answer"
+    combined = (reasoning_round_start(True) + first + REASONING_ROUND_END
+                + "\nTool result\n" + reasoning_round_start(True) + second + REASONING_ROUND_END)
+    expected = [(True, "planning"), (False, "first answer"),
+                (False, "\nTool result\n"), (True, "more deliberation"), (False, "final answer")]
+    assert completed_display_segments(combined, starts_in_thought=True) == expected
+    parser = ReasoningParser(True)
+    events = [event for char in combined for event in parser.feed(char)] + parser.feed("", final=True)
+    assert "".join(v for k, v in events if k == "text") == "first answer\nTool result\nfinal answer"
+    assert "".join(v for k, v in events if k == "thought") == "planningmore deliberation"
+    assert strip_reasoning_round_boundaries(combined) == first + "\nTool result\n" + second
+
+
+def test_unknown_hint_and_plain_reply_keep_correct_final_classification():
+    raw = (reasoning_round_start(False) + "first</think>answer" + REASONING_ROUND_END
+           + reasoning_round_start(False) + "second</think>answer2" + REASONING_ROUND_END
+           + reasoning_round_start(True) + "plain `</think>` example" + REASONING_ROUND_END)
+    assert completed_display_segments(raw) == [(True, "first"), (False, "answer"),
+                                              (True, "second"), (False, "answer2"),
+                                              (False, "plain `</think>` example")]
+
+
+def test_round_boundary_resets_unterminated_code_and_timing():
+    raw = reasoning_round_start(False) + "unfinished ```" + REASONING_ROUND_END
+    second = reasoning_round_start(True) + "thought</think>answer" + REASONING_ROUND_END
+    assert completed_display_segments(raw + second) == [
+        (False, "unfinished ```"), (True, "thought"), (False, "answer")]
+    timing = ThinkingTiming()
+    timing.feed(raw, 1)
+    timing.feed(reasoning_round_start(True), 2)
+    timing.feed("thought</think>answer", 4)
+    timing.feed(REASONING_ROUND_END, 5)
+    assert timing.durations(completed_display_segments(raw + second)) == [3.0]

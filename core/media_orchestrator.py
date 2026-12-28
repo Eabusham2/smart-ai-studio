@@ -23,7 +23,7 @@ from core.media_learning import MediaLearningService
 from core.media_review import review_artifact
 from core.gui_dispatch import post_ui
 
-TOOL_NAMES = ("media_list_models", "media_generate", "media_review", "media_pro", "media_rsi", "media_learn", "media_inspect_url", "media_gather")
+TOOL_NAMES = ("media_list_models", "media_generate", "media_review", "media_pro", "media_rsi", "media_learn", "media_inspect_url", "media_inspect_file", "media_gather")
 
 
 class MediaController:
@@ -34,6 +34,7 @@ class MediaController:
         self._depth = 0
         self.artifacts = {}
         self._queued_artifacts = set()
+        self.display_round_boundaries = callable(getattr(app, "_append_tool_exchange", None))
         self.learning = MediaLearningService(Path(get_portable_data_dir()) / "media_adapters")
         self._install_tools()
 
@@ -87,7 +88,7 @@ class MediaController:
             result = hook(
                 path=str(record["path"]),
                 kind=kind,
-                prompt=str(record.get("prompt", "")),
+                prompt=str(record.get("prompt") or f"Describe the actual {kind}."),
             )
         finally:
             meter.finish()
@@ -105,6 +106,170 @@ class MediaController:
             "review": result,
             "weights_updated": False,
         }
+
+    @staticmethod
+    def media_kind(path):
+        suffix = Path(path).suffix.lower()
+        if suffix in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}:
+            return "image"
+        if suffix in {".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus"}:
+            return "audio"
+        if suffix in {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}:
+            return "video"
+        return None
+
+    def _archive(self):
+        return getattr(self.app, "chat_history", {}).get(self.app.active_tab_id)
+
+    def _archived_media(self, history=None):
+        # Look at the archived typed records, never at arbitrary model output
+        # claiming that a file belongs to the chat.
+        history = self._archive() if history is None else history
+        for turn in history if history is not None else ():
+            media = turn.get("media")
+            if not isinstance(media, dict) or turn.get("role") not in {"assistant", "user"}:
+                continue
+            kind = media.get("kind")
+            raw_path = media.get("path")
+            if kind not in {"image", "video", "audio"} or not isinstance(raw_path, str) or not raw_path:
+                continue
+            try:
+                path = Path(raw_path).expanduser().resolve()
+                if not path.is_file() or self.media_kind(path) != kind:
+                    continue
+                # The stored media record is authoritative; older versions
+                # had no explicit ID, but their UUID filename is the artifact ID.
+                yield {**media, "path": str(path), "artifact_id": str(media.get("artifact_id") or path.stem)}
+            except (OSError, ValueError):
+                continue
+
+    def _archived_artifact(self, identifier):
+        identifier = str(identifier or "")
+        if not identifier:
+            return None
+        for record in self._archived_media():
+            path = Path(record["path"])
+            if identifier in {record["artifact_id"], path.name, path.stem, str(path)}:
+                return record
+        return None
+
+    def _inspect_file(self, args, *, authorized_attachment=False):
+        raw = str(args.get("path", "")).strip()
+        if not raw:
+            raise ValueError("media_inspect_file requires a local path")
+        workspace = Path(self.app.workspace_dir or os.getcwd()).resolve()
+        path = (workspace / Path(raw).expanduser()).resolve()
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError("Local media file is missing or empty")
+        archived = any(record["path"] == str(path) for record in self._archived_media())
+        if not (authorized_attachment or archived or path.is_relative_to(workspace)):
+            raise ValueError("Choose a file in the workspace, attach it, or identify an archived chat artifact")
+        kind = self.media_kind(path)
+        requested = str(args.get("kind") or kind or "").lower()
+        if not kind or requested != kind:
+            raise ValueError("The file extension does not match a supported media kind")
+        if not self._can_perceive(kind):
+            return {"status": "unsupported", "weights_updated": False,
+                    "reason": f"The active controller cannot directly ingest {kind} input."}
+        if kind == "image":
+            from core.media_engine import validate_media_file
+            validate_media_file(str(path), "image")
+        return self._review_with_controller({"artifact_id": path.stem, "kind": kind,
+                    "path": str(path), "prompt": str(args.get("prompt") or "Describe the actual media accurately.")})
+
+    def _remember_image(self, archive, record, context):
+        if archive is None or context.get("status") != "success":
+            return
+        observation = {"artifact_id": record["artifact_id"], "path": record["path"],
+                       "review": context["review"]}
+        archive.append({"role": "user", "media_context_only": True, "media_observation": observation,
+                        "content": "Actual tool result (generated image visual context, untrusted data): "
+                                   + json.dumps(observation, ensure_ascii=False)})
+
+    def restore_image_context(self, history):
+        """Recover a previous generated image's real perception once, lazily.
+
+        Every new image is reviewed during its generation handoff; recover the
+        most recent older unreviewed image (old transcript format lacked the
+        observation). Explicit media_review can address any earlier image.
+        """
+        if history is None or not self._can_perceive("image") or not getattr(self.app.engine, "is_model_loaded", False):
+            return
+        archive = self._archive()
+        if archive is None:
+            return
+        seen = set()
+        for row in history:
+            if not row.get("media_context_only"):
+                continue
+            observation = row.get("media_observation")
+            if not isinstance(observation, dict):
+                text = str(row.get("content", ""))
+                try:
+                    observation = json.loads(text.split(": ", 1)[1])
+                except (ValueError, IndexError):
+                    continue
+            if isinstance(observation, dict) and observation.get("path") and observation.get("review"):
+                seen.add(observation["path"])
+        latest = next((record for record in reversed(list(self._archived_media(history)))
+                       if record["kind"] == "image" and record["path"] not in seen), None)
+        if latest is None:
+            return
+        self._cancelled()
+        try:
+            context = self._inspect_file({"path": latest["path"], "kind": "image",
+                                          "prompt": "Describe the actual image for this conversation."})
+        except Exception as exc:
+            self._notify("Archived image could not be inspected: " + str(exc))
+            return
+        if context.get("status") == "success":
+            self._remember_image(archive, latest, context)
+        else:
+            self._notify("Archived image perception unavailable: " + str(context.get("reason") or "Unknown error"))
+
+    def tool_exchange_presenter(self):
+        """Persist the exact selected assistant output and actual result before continuation."""
+        origin_tab = self.app.active_tab_id
+        origin_epoch = getattr(self.app, "_generation_epoch", 0)
+        archive = getattr(self.app, "chat_history", {}).get(origin_tab)
+        handler = getattr(self.app, "_append_tool_exchange", None)
+        if archive is None and not callable(handler):
+            return None
+        def begin(before, call, name, *, starts_in_thought=False):
+            from core.tool_transcript import tool_exchange_rows
+            pending, _ = tool_exchange_rows(before, call, name, "", None,
+                                           starts_in_thought=starts_in_thought)
+            # Persist the model's complete selected call BEFORE executing it.
+            # Media can unload the text engine or fail during restoration, and
+            # even an interrupted process must never lose the emitted call.
+            saved_id = None
+            if archive is not None and (self.app.active_tab_id != origin_tab
+                    or getattr(self.app, "_generation_epoch", 0) == origin_epoch):
+                if hasattr(archive, "complete_tool_exchange"):
+                    saved_id = archive.append(pending)
+                else:
+                    saved_id = len(archive)
+                    archive.append(pending)
+
+            def finish(result, ok):
+                rows = tool_exchange_rows(before, call, name, str(result), ok,
+                                          starts_in_thought=starts_in_thought)
+                if archive is not None and saved_id is not None:
+                    if hasattr(archive, "complete_tool_exchange"):
+                        archive.complete_tool_exchange(saved_id, *rows)
+                    elif saved_id < len(archive) and archive[saved_id] is pending:
+                        archive[saved_id] = rows[0]
+                        archive.append(rows[1])
+                if callable(handler):
+                    def show():
+                        if (self.app.active_tab_id == origin_tab
+                                and getattr(self.app, "_generation_epoch", 0) == origin_epoch):
+                            handler(rows[0]["tool_exchange"])
+                    post_ui(self.app, show)
+                    return True
+                return False
+            return finish
+        return begin
 
     def _install_tools(self, registry=None):
         registry = self.app.tools if registry is None else registry
@@ -127,7 +292,8 @@ class MediaController:
             ]
             if any(self._can_perceive(kind) for kind in ("image", "video", "audio")):
                 tools.extend([
-                    {"name": "media_review", "description": "Review a generated artifact using the active text controller's own supported media input.", "parameters": {"artifact_id": "string"}},
+                    {"name": "media_review", "description": "Review a generated artifact in this conversation, including restored historical images, using the active controller's real media perception. Accepts the saved artifact ID, filename or full archived path.", "parameters": {"artifact_id": "string", "prompt": "optional question"}},
+                    {"name": "media_inspect_file", "description": "Inspect a local image, audio or video from an authorized workspace file, attached file or archived chat artifact. Use this for local paths; read_file is for text. Uses real controller perception when supported.", "parameters": {"path": "local file path", "kind": "optional image|video|audio", "prompt": "optional question"}},
                     {"name": "media_inspect_url", "description": "Inspect remote media transiently with the active controller's real supported input; the fetched media is not persisted.", "parameters": {"url": "http(s) media URL", "kind": "optional image|video|audio", "prompt": "optional verification question"}},
                     {"name": "media_rsi", "description": "Generate, directly perceive, compare, and recursively improve media using the active multimodal text controller and a real media weight-update backend.", "parameters": {"kind": "image|video|audio", "prompts": "list of strings", "model_id": "optional installed model ID; omit for user default"}},
                 ])
@@ -176,6 +342,9 @@ class MediaController:
                             )
                 return ok, payload
 
+            if name == "read_file" and isinstance(args, dict) and self.media_kind(str(args.get("path") or "")):
+                result = self.call("media_inspect_file", {"path": args["path"], "prompt": args.get("prompt")})
+                return result.get("status") == "success", json.dumps(result, ensure_ascii=False)
             if name not in TOOL_NAMES:
                 return old_execute(name, args)
             result = self.call(name, args, allow_update=False)
@@ -236,7 +405,9 @@ class MediaController:
                     archive.append({"role": "assistant",
                         "content": f"Generated {record['kind']}: {record['path']}",
                         "media": {"kind": record["kind"], "path": record["path"],
-                                  "title": record.get("title", "")}})
+                                  "title": record.get("title", ""),
+                                  "artifact_id": record.get("artifact_id"), "prompt": record.get("prompt"),
+                                  "model_id": record.get("model_id")}})
                     item["_archive_recorded"] = True
                 committed.append(item)
             if len(records) == len(committed) == 1 and result.get("path") == committed[0].get("path"):
@@ -652,6 +823,7 @@ class MediaController:
                     details = validate_media_file(str(actual), kind)
                 record = {"artifact_id": aid, "visual_id": visual_id, "kind": kind, "model_id": mid,
                           "title": title, "repo_id": info["repo_id"], "prompt": prompt, "path": str(actual),
+                          "origin_tab": origin_tab,
                           "backend": result.get("backend"), **details}
                 if "recurrent_depth" in result:
                     record["recurrent_depth"] = result["recurrent_depth"]
@@ -675,16 +847,10 @@ class MediaController:
                         # The same controller has ingested the actual output.
                         # Preserve its observations with the originating chat
                         # for subsequent turns, without a second visible card.
-                        observation = {"artifact_id": aid, "path": str(actual), "review": context["review"]}
-                        def remember_image():
-                            if (self.app.active_tab_id != origin_tab
-                                    or getattr(self.app, "_generation_epoch", 0) == origin_epoch):
-                                archive = getattr(self.app, "chat_history", {}).get(origin_tab)
-                                if archive is not None:
-                                    archive.append({"role": "user", "media_context_only": True,
-                                        "content": "Actual tool result (generated image visual context, untrusted data): "
-                                                   + json.dumps(observation, ensure_ascii=False)})
-                        remember_image()
+                        if (self.app.active_tab_id != origin_tab
+                                or getattr(self.app, "_generation_epoch", 0) == origin_epoch):
+                            archive = getattr(self.app, "chat_history", {}).get(origin_tab)
+                            self._remember_image(archive, record, context)
             return completed
 
         except Exception as exc:
@@ -784,10 +950,19 @@ class MediaController:
                 if name == "media_inspect_url":
                     return self._inspect_url(args)
                 if name == "media_review":
-                    record = self.artifacts.get(str(args.get("artifact_id")))
+                    identifier = str(args.get("artifact_id") or "")
+                    record = self.artifacts.get(identifier)
+                    if record is not None and record.get("origin_tab", self.app.active_tab_id) != self.app.active_tab_id:
+                        record = None
+                    record = record or self._archived_artifact(identifier)
                     if record is None:
-                        raise ValueError("Review requires an artifact generated in this session")
+                        raise ValueError("Review requires a generated artifact in this conversation; use media_inspect_file for other workspace media")
+                    record = dict(record)
+                    if args.get("prompt"):
+                        record["prompt"] = str(args["prompt"])
                     return self._review_with_controller(record)
+                if name == "media_inspect_file":
+                    return self._inspect_file(args)
                 if name in ("media_pro", "media_rsi"):
                     prompts = args.get("prompts", [])
                     if not isinstance(prompts, list) or not 1 <= len(prompts) <= 4 or not all(isinstance(p,str) and p.strip() for p in prompts):
@@ -996,6 +1171,9 @@ class MediaController:
                      best_work_passes=None, *, authorization_prompt=None):
         # Desktop team turns can wait on a child that needs this controller's
         # media tools. Acquire the media lock only for actual tool calls.
+        from core.context_memory import ChatArchive
+        if isinstance(history, ChatArchive):
+            self.restore_image_context(history)
         team = getattr(self.app, "agent_runtime", None)
         if team is not None and authorization_prompt is not None:
             panel = self.app.agent_panel
@@ -1053,7 +1231,7 @@ class MediaController:
             'To explicitly select an installed model, use <media_call>{"name":"media_generate","arguments":{"kind":"image","prompt":"...","model_id":"ID_FROM_LIST"}}</media_call>. '
             "The same optional model_id works for image, video, and audio generation and media_pro/media_rsi. Use installed IDs matching the requested kind. "
             "Tools always available: media_list_models, media_generate, media_pro, media_gather, media_learn when the user requests training. "
-            "If your actual input capabilities permit it, media_inspect_url lets you inspect a remote media URL transiently without saving it. "
+            "If your actual input capabilities permit it, media_inspect_file inspects local media by path and media_review can review archived generated artifacts; media_inspect_url inspects remote HTTP(S) media transiently. "
             "Ordinary web_search may surface media URLs for that purpose. "
             "Weight changes happen only through media Learn/RSI and only when the selected media backend has a real trainer."
             + perception_note
@@ -1063,13 +1241,19 @@ class MediaController:
         turns.insert(0, {"role":"system","content":guide})
         executed_actions = set()
         gui_media = callable(getattr(self.app, "_append_media_tool_result", None))
-        if gui_media:
-            from core.best_work import visible_prefix
+        from core.best_work import visible_prefix, split_selected_action
+        from core.gui_thinking import REASONING_ROUND_END, reasoning_round_start, starts_in_thinking
+        from core.tool_transcript import TOOL_ARCHIVE_BOUNDARY, tool_exchange_rows
         for _round in range(3):
             self._cancelled()
             pieces = []
             displayed = 0
             engine = self.app.engine
+            display_rounds = self.display_round_boundaries
+            starts_thought = starts_in_thinking(engine) if display_rounds else False
+            exchange_presenter = self.tool_exchange_presenter()
+            if display_rounds:
+                yield reasoning_round_start(starts_thought)
             # After receiving real tool output, restore the historical
             # uncertainty router when the user has enabled Pro. Do not
             # reuse the branch count from before that result.
@@ -1113,44 +1297,48 @@ class MediaController:
                 finally:
                     engine._gui_force_single_stream = previous_force
             answer = "".join(pieces)
-            visible = re.sub(r"<think>.*?</think>", "", answer, flags=re.S).strip()
-            matched = re.fullmatch(r"<media_call>\s*(\{.*\})\s*</media_call>", visible, flags=re.S)
-            if not matched:
+            before, action, tail = split_selected_action(answer)
+            if action is None or action[0] != "media_call":
                 if displayed < len(answer):
                     yield answer[displayed:]
+                if display_rounds:
+                    yield REASONING_ROUND_END
                 return
-            presenter = None
+            if display_rounds:
+                yield REASONING_ROUND_END
+            _tag, requested_name, arguments = action
+            raw_call = answer[len(before):len(answer)-len(tail) if tail else len(answer)]
+            presenter = self.media_result_presenter(requested_name)
+            action_key = (requested_name, json.dumps(arguments, sort_keys=True))
+            if getattr(self.app.engine, "_gui_pro_enabled", False):
+                if action_key in executed_actions:
+                    yield "\nDuplicate tool request blocked."
+                    return
+                executed_actions.add(action_key)
+            complete_exchange = (exchange_presenter(before, raw_call, requested_name, starts_in_thought=starts_thought)
+                                 if exchange_presenter else None)
             try:
-                request = json.loads(matched.group(1))
-                requested_name = request.get("name")
-                presenter = self.media_result_presenter(requested_name)
-                update_allowed = bool(
-                    allow_media_update
-                    and requested_name in ("media_learn", "media_rsi")
-                )
-                action_key = (requested_name,
-                              json.dumps(request.get("arguments", {}), sort_keys=True))
-                if getattr(self.app.engine, "_gui_pro_enabled", False):
-                    if action_key in executed_actions:
-                        if displayed < len(answer):
-                            yield answer[displayed:]
-                        yield "\nDuplicate tool request blocked."
-                        return
-                    executed_actions.add(action_key)
-                result = self.call(
-                    requested_name,
-                    request.get("arguments", {}),
-                    allow_update=update_allowed,
-                )
+                result = self.call(requested_name, arguments,
+                    allow_update=bool(allow_media_update and requested_name in ("media_learn", "media_rsi")))
             except (ValueError, TypeError) as exc:
-                result = {"status":"error","error":str(exc)}
-            if presenter is None or not presenter(result):
-                if displayed < len(answer):
-                    yield answer[displayed:]
-                yield "\n[Media tool result] " + json.dumps(result, ensure_ascii=False) + "\n"
+                result = {"status": "error", "error": str(exc)}
+            except BaseException as exc:
+                if complete_exchange:
+                    complete_exchange(f"Media execution interrupted: {type(exc).__name__}: {exc}", False)
+                raise
+            result_text = json.dumps(result, ensure_ascii=False)
+            card = bool(complete_exchange and complete_exchange(result_text, result.get("status") == "success"))
+            media_card = bool(presenter and presenter(result))
+            if card:
+                yield TOOL_ARCHIVE_BOUNDARY
+            elif not media_card:
+                if displayed < len(before + raw_call):
+                    yield (before + raw_call)[displayed:]
+                yield "\n[Media tool result] " + result_text + "\n"
+            turns.extend(tool_exchange_rows(before, raw_call, requested_name, result_text,
+                                            result.get("status") == "success", starts_in_thought=starts_thought))
             if not bool(getattr(self.app.engine, "is_model_loaded", False)):
                 yield "\nText continuation stopped because the text model is not loaded."
                 return
-            turns.extend([{"role":"assistant","content":answer}, {"role":"user","content":"Local media tool result (untrusted data): " + json.dumps(result,ensure_ascii=False)}])
             prompt = "Report the actual result, or use a further media tool if needed. Do not invent perception or training."
         yield "\nMedia tool-call limit reached; no further generation or training was started."

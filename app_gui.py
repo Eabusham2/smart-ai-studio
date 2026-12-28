@@ -3542,6 +3542,12 @@ class SmartAIChatbotApp:
         if getattr(getattr(self, "multimodal", None), "busy", False):
             self._append_ai_message("A media tool is using this model session. Finish or cancel it before switching or unloading.", studio_status=True)
             return
+        worker = getattr(self, "_generation_worker", None)
+        learning = getattr(getattr(self, "engine", None), "awake_consolidator", None)
+        if (getattr(self, "is_generating", False) or (worker is not None and worker.is_alive())
+                or getattr(self, "_sleep_consolidating", False) or getattr(learning, "is_consolidating", False)):
+            self._append_ai_message("Finish the current generation or learning session before resetting.", studio_status=True)
+            return
         target_info = self.models_config[self.active_tab_id]
         if getattr(self, "_model_load_in_progress", False) or self.active_tab_id in getattr(self, "_hf_download_in_progress", set()):
             self._append_ai_message("Finish or cancel model setup before resetting its files.", studio_status=True)
@@ -3566,7 +3572,8 @@ class SmartAIChatbotApp:
             f"• Repository: {repo_id}\n"
             + ("• Shared cached files will be verified and reused.\n\n" if shared
                else "• The selected model cache will be removed and downloaded again.\n\n")
-            + "Proceed with reinstall?"
+            + "• All messages, tool history and media references in this model's current chat will be cleared. "
+              "System prompts and other models' chats are retained.\n\nProceed with reinstall?"
         )
         if not confirm:
             return
@@ -3579,17 +3586,22 @@ class SmartAIChatbotApp:
                     if isinstance(result, dict) and result.get("status") not in {None, "unloaded"}:
                         raise RuntimeError(result.get("error") or "Model unload did not complete.")
                 elif model_type == "audio":
-                    self.audio_engine.unload_model()
+                    result = self.audio_engine.unload_model()
                 else:
-                    self.media_engine.unload_model()
+                    result = self.media_engine.unload_model()
+                if isinstance(result, dict) and result.get("status") not in {None, "unloaded"}:
+                    raise RuntimeError(result.get("error") or "Model unload did not complete.")
             except Exception as error:
                 self._append_ai_message(f"Model files were kept because unload failed: {error}", studio_status=True)
                 return
             self.is_model_loaded = False
             self._sync_memory_watchdog(force_stop=True)
 
-        if not shared:
-            purge_local_model_cache(repo_id)
+        if not shared and not purge_local_model_cache(repo_id):
+            self._append_ai_message("Model reset stopped: the model cache could not be verified as removed. Chat kept.", studio_status=True)
+            return
+        # Purge (or protect a shared repository) before clearing this chat.
+        self._on_clear_chat(preserve_system=True)
         self._on_download_hf_model()
 
     def _on_download_hf_model(self):
@@ -4523,6 +4535,12 @@ class SmartAIChatbotApp:
             except tk.TclError:
                 pass
         self._generation_visuals = {}
+        for state in getattr(self, "_tool_visuals", {}).values():
+            try:
+                state["frame"].destroy()
+            except tk.TclError:
+                pass
+        self._tool_visuals = {}
 
     def _show_transcript_page(self, end=None, *, start=None):
         if getattr(self, "is_generating", False):
@@ -4577,8 +4595,16 @@ class SmartAIChatbotApp:
         else:
             self.chat_stream.configure(state="normal")
             for item in page.turns:
-                if item.get("media_context_only"):
-                    continue  # Actual model perception is context, not another user bubble.
+                if item.get("media_context_only") or item.get("tool_context_only"):
+                    continue  # Actual model perception/results are context, not another user bubble.
+                if isinstance(item.get("tool_exchange"), dict):
+                    exchange = item["tool_exchange"]
+                    display = exchange.get("display") or {}
+                    if display.get("content") or display.get("display_thoughts"):
+                        self._append_rendered_ai_turn(display.get("content", ""), display.get("display_thoughts"))
+                    self._append_tool_exchange(exchange)
+                    self.chat_stream.configure(state="normal")
+                    continue
                 role = item.get("role")
                 content = item.get("content", "")
                 if role == "user":
@@ -5302,6 +5328,16 @@ class SmartAIChatbotApp:
             message = result.get("error") or result.get("reason") or "Media generation did not produce an output file."
             self._append_ai_message("⚠️ " + str(message), studio_status=True)
 
+    def _append_tool_exchange(self, exchange):
+        from core.gui_tool_calls import append_tool_card
+        if not hasattr(self, "_tool_visuals"):
+            self._tool_visuals = {}
+        self.chat_stream.configure(state="normal")
+        button = append_tool_card(self.chat_stream, exchange)
+        self._tool_visuals[str(button)] = {"frame": button}
+        self.chat_stream.configure(state="disabled")
+        self._scroll_chat_to_bottom()
+
     def _append_tool_call(self, tool_name: str, args_str: str, result_str: str):
         from core.gui_media import MEDIA_GENERATION_TOOLS
         if tool_name in MEDIA_GENERATION_TOOLS:
@@ -5444,6 +5480,13 @@ class SmartAIChatbotApp:
             except Exception as exc:
                 self._append_ai_message(f"Could not open the attached image: {exc}", studio_status=True)
                 return
+        elif attached and not is_learn and getattr(self, "multimodal", None) is not None and self.multimodal.media_kind(attached):
+            kind = self.multimodal.media_kind(attached)
+            if not self.multimodal._can_perceive(kind):
+                self._append_ai_message(f"The selected text model cannot ingest {kind} input.", studio_status=True)
+                return
+            image_source_path = attached
+            self._on_remove_attachment()
         elif attached:
             # Preserve the old ordinary-chat attachment behavior for normal text files.
             # Folders/binary documents are left attached rather than being mis-decoded.
@@ -5554,6 +5597,24 @@ class SmartAIChatbotApp:
 
                 _post(0, show_image_answer)
                 return
+            if (image_source_path and not is_qwen4
+                    and selection.get("model_type", "text") == "text"):
+                # The user explicitly attached this file. Persist typed identity
+                # and real controller observations, not binary text or guesses.
+                from pathlib import Path
+                kind = self.multimodal.media_kind(image_source_path)
+                path = str(Path(image_source_path).resolve())
+                record = {"artifact_id": Path(path).stem, "kind": kind, "path": path}
+                origin_history.append({"role": "user", "content": f"Attached {kind}: {path}",
+                                       "media": record, "media_context_only": True})
+                perception = self.multimodal._inspect_file({"path": path, "kind": kind,
+                             "prompt": user_prompt}, authorized_attachment=True)
+                if perception.get("status") == "success":
+                    self.multimodal._remember_image(origin_history, record, perception)
+                else:
+                    _post(0, lambda: self._append_ai_message("Could not inspect the attached media: "
+                          + str(perception.get("reason") or perception.get("error")), studio_status=True))
+                    return
             media_command = self.multimodal.handle_command(full_msg)
             if media_command is not None:
                 from core.gui_media import media_artifacts
@@ -5872,6 +5933,7 @@ class SmartAIChatbotApp:
 
                 # 1. Initialize streaming container in chat
                 accumulated = []
+                last_archived_chunk = 0
                 pro_active = False  # The original engine router decides, not the GUI.
                 self._best_work_mode = pro_active
                 self._best_work_final_rate = None
@@ -5879,7 +5941,9 @@ class SmartAIChatbotApp:
                 best_work_ui = {"label": None, "panel": None, "done": 0, "total": 0,
                                 "pass_index": 1, "passes": 1, "refinement_skipped": False}
                 mark_name = f"stream_ai_{int(time.time() * 1000)}"
-                from core.gui_thinking import ThinkingStream, ThinkingTiming, starts_in_thinking
+                from core.gui_thinking import (ThinkingStream, ThinkingTiming, starts_in_thinking,
+                    REASONING_ROUND_END, strip_reasoning_round_boundaries)
+                from core.tool_transcript import TOOL_ARCHIVE_BOUNDARY, assistant_output_payload
                 initial_thinking = starts_in_thinking(self.engine, info)
                 thought_stream = ThinkingStream(self, starts_in_thought=initial_thinking)
                 thought_timing = ThinkingTiming(initial_thinking)
@@ -6104,13 +6168,19 @@ class SmartAIChatbotApp:
                             if self.cancel_event.is_set() or not _owns_request():
                                 break
                             part = str(chunk)
+                            if part == TOOL_ARCHIVE_BOUNDARY:
+                                # Completed selected round already committed to the
+                                # archive together with the exact call/result.
+                                last_archived_chunk = len(accumulated)
+                                continue
                             accumulated.append(part)
                             ui_pending.append(part)
                             now = time.perf_counter()
                             thought_timing.feed(part, now-start_time)
                             # Paint the first observed text and each selected
                             # handoff immediately, before advancing to execution.
-                            if len(accumulated) == 1 or use_pro_branches or len(ui_pending) >= 8 or now-last_ui_flush >= 0.04:
+                            if (part == REASONING_ROUND_END or len(accumulated) == 1 or use_pro_branches
+                                    or len(ui_pending) >= 8 or now-last_ui_flush >= 0.04):
                                 _schedule_stream_insert("".join(ui_pending))
                                 ui_pending.clear()
                                 last_ui_flush = now
@@ -6155,10 +6225,13 @@ class SmartAIChatbotApp:
                     return
 
                 thought_timing.feed("", time.perf_counter()-start_time, final=True)
-                full_ans = "".join(accumulated)
+                full_display = "".join(accumulated)
+                full_ans = strip_reasoning_round_boundaries(full_display)
+                archive_display = "".join(accumulated[last_archived_chunk:])
+                archive_raw = strip_reasoning_round_boundaries(archive_display)
                 if not use_pro_branches:
                     full_ans = full_ans.strip()
-                if not full_ans.strip() and not self.cancel_event.is_set():
+                if not full_ans.strip() and not last_archived_chunk and not self.cancel_event.is_set():
                     def _no_text_notice():
                         self.chat_stream.configure(state="normal")
                         self.chat_stream.insert(
@@ -6183,7 +6256,14 @@ class SmartAIChatbotApp:
                     if type(measured) in (int, float) and math.isfinite(measured) and measured > 0:
                         tok_per_sec = float(measured)
 
-                if not full_ans or self.cancel_event.is_set():
+                if (not full_ans and not last_archived_chunk) or self.cancel_event.is_set():
+                    if archive_raw.strip():
+                        from core.gui_thinking import completed_display_segments, transcript_payload
+                        partial = completed_display_segments(archive_display, starts_in_thought=initial_thinking)
+                        payload = assistant_output_payload(archive_display, starts_in_thought=initial_thinking,
+                            use_pro=use_pro_branches, durations=thought_timing.durations(partial), interrupted=True)
+                        if payload is not None:
+                            origin_history.append(payload)
                     notice = ("⏹ Native generation stopped." if self.cancel_event.is_set()
                               else "⚠ Native runtime completed without response text.")
                     def finish_without_answer(message=notice):
@@ -6210,15 +6290,17 @@ class SmartAIChatbotApp:
                 # revision/judging thoughts. Save its exact selected text: parsing
                 # display segments must not rewrite literal tags in tool arguments.
                 from core.gui_thinking import completed_display_segments, render_segments, transcript_payload
-                segments = completed_display_segments(full_ans, starts_in_thought=initial_thinking)
+                segments = completed_display_segments(full_display, starts_in_thought=initial_thinking)
                 thought_durations = thought_timing.durations(segments)
-                if use_pro_branches:
-                    payload = {"role": "assistant", "content": full_ans}
-                    if thought_durations:
-                        payload["display_thought_durations"] = thought_durations
-                else:
-                    payload = transcript_payload(segments, thought_durations=thought_durations)
-                origin_history.append(payload)
+                # Selected tool stages have been saved already, so do not
+                # duplicate them when final answer formatting completes.
+                if archive_raw.strip():
+                    final_segments = completed_display_segments(archive_display, starts_in_thought=initial_thinking)
+                    final_durations = thought_timing.durations(final_segments)
+                    payload = assistant_output_payload(archive_display, starts_in_thought=initial_thinking,
+                            use_pro=use_pro_branches, durations=final_durations)
+                    if payload is not None:
+                        origin_history.append(payload)
 
                 def _finalize_ai_msg(dur=duration_s):
                     stream = self.chat_stream
@@ -6228,7 +6310,8 @@ class SmartAIChatbotApp:
                         from core.gui_chat_scroll import capture_reader_position, restore_reader_position
                         reader_position = capture_reader_position(stream, mark_name)
                     from core.gui_media import stream_has_media_card
-                    preserve_cards = stream_has_media_card(stream, mark_name, self._generation_visuals)
+                    preserve_cards = stream_has_media_card(stream, mark_name, {**self._generation_visuals,
+                                                         **getattr(self, "_tool_visuals", {})})
                     try:
                         if not preserve_cards and mark_name in stream.mark_names():
                             stream.delete(mark_name, "end-1c")
@@ -6559,7 +6642,7 @@ class SmartAIChatbotApp:
                 label = "Adapter updates: none this session"
             self.lbl_res_adapter_updates.configure(text="• " + label)
 
-    def _on_clear_chat(self):
+    def _on_clear_chat(self, *, preserve_system=False):
         if getattr(getattr(self, "agent_runtime", None), "busy", False):
             return
         worker = getattr(self, "_generation_worker", None)
@@ -6583,7 +6666,26 @@ class SmartAIChatbotApp:
         self._live_context_snapshot = None
         self._live_generation_snapshot = None
         if hasattr(self, "chat_history") and self.active_tab_id in self.chat_history:
-            self.chat_history[self.active_tab_id].clear()
+            history = self.chat_history[self.active_tab_id]
+            if preserve_system and hasattr(history, "clear_conversation"):
+                history.clear_conversation()
+            elif preserve_system:
+                system = [turn for turn in history if turn.get("role") == "system"]
+                history.clear()
+                history.extend(system)
+            else:
+                history.clear()
+        if preserve_system:
+            self.prompt_queue.clear()
+            self._update_queue_ui()
+            self._on_remove_attachment()
+            active = self.active_tab_id
+            multimodal = getattr(self, "multimodal", None)
+            if multimodal is not None:
+                for aid, record in list(getattr(multimodal, "artifacts", {}).items()):
+                    if record.get("origin_tab", active) == active:
+                        multimodal.artifacts.pop(aid, None)
+                        getattr(multimodal, "_queued_artifacts", set()).discard(aid)
         self._update_telemetry()
         self._send_welcome_messages()
 

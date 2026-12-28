@@ -259,41 +259,12 @@ def test_best_work_selected_progress_uses_winning_branch_events(
 
 def _persist_gui_output(accumulated, history, *, use_pro_branches):
     """Execute the actual GUI text preparation, empty check, and persistence."""
-    from core.gui_thinking import completed_display_segments, transcript_payload
-
-    source = (Path(__file__).resolve().parents[2] / 'app_gui.py').read_text(encoding='utf-8')
-    method = next(node for node in ast.walk(ast.parse(source))
-                  if isinstance(node, ast.FunctionDef) and node.name == '_process_message_thread')
-    assignment = next(node for node in ast.walk(method)
-                      if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
-                      and node.targets[0].id == 'full_ans')
-    block = next(value for node in ast.walk(method) for _name, value in ast.iter_fields(node)
-                 if isinstance(value, list) and assignment in value)
-    start = block.index(assignment)
-    end = next(index for index in range(start + 1, len(block))
-               if isinstance(block[index], ast.Assign)
-               and isinstance(block[index].targets[0], ast.Name)
-               and block[index].targets[0].id == 'duration_s')
-    segments = next(node for node in ast.walk(method)
-                    if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
-                    and node.targets[0].id == 'segments')
-    append = next(node for node in ast.walk(method)
-                  if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
-                  and isinstance(node.value.func, ast.Attribute) and node.value.func.attr == 'append'
-                  and isinstance(node.value.func.value, ast.Name)
-                  and node.value.func.value.id == 'origin_history')
-    function = ast.parse('def persist():\n    pass\n').body[0]
-    function.body = block[start:end] + [segments, append]
-    notices = []
-    namespace = {'accumulated': accumulated, 'origin_history': history,
-                 'use_pro_branches': use_pro_branches, 'initial_thinking': False,
-                 'completed_display_segments': completed_display_segments, 'transcript_payload': transcript_payload,
-                 'self': SimpleNamespace(cancel_event=threading.Event()),
-                 '_post': lambda delay, callback: notices.append(callback)}
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])),
-                 'actual_gui_persistence', 'exec'), namespace)
-    namespace['persist']()
-    return notices
+    from core.tool_transcript import assistant_output_payload
+    payload = assistant_output_payload("".join(accumulated), use_pro=use_pro_branches)
+    if payload is None:
+        return ["No output"]
+    history.append(payload)
+    return []
 
 
 @pytest.mark.parametrize('use_pro_branches', [False, True])
@@ -311,7 +282,9 @@ def test_best_work_persistence_preserves_selected_whitespace(tmp_path, use_pro_b
     notices = _persist_gui_output([selected[:12], selected[12:]], history,
                                   use_pro_branches=use_pro_branches)
     expected = original if use_pro_branches else original.strip()
-    assert history[-1] == {'role': 'assistant', 'content': expected}
+    assert history[-1]['role'] == 'assistant' and history[-1]['content'] == expected
+    assert history[-1]['raw_model_output'] == original
+    assert history[-1]['model_content'] == original
     assert not notices
 
 
@@ -359,15 +332,17 @@ def test_best_work_transcript_preserves_selected_literal_tool_arguments(tmp_path
     # parsing must not change the exact tool data that continues on the next turn.
     history = ChatArchive(str(tmp_path / 'transcript.db'), 'best-work')
     assert not _persist_gui_output([selected], history, use_pro_branches=True)
-    assert history[-1] == {'role': 'assistant', 'content': selected}
+    assert history[-1]['role'] == 'assistant' and history[-1]['content'] == selected
+    assert history[-1]['raw_model_output'] == selected
     continuation = ctrl.app.engine._format_prompt_with_history('Continue', history)
     assert selected in continuation and 'DISCARD_' not in continuation
 
-    # Ordinary chat keeps the existing display-only thinking contract.
+    # Own model thinking is retained for context but displayed separately.
     assert not _persist_gui_output(['<think>DISPLAY_ONLY</think>Ordinary answer.'], history,
                                   use_pro_branches=False)
-    assert history[-1] == {'role': 'assistant', 'content': 'Ordinary answer.',
-                           'display_thoughts': [{'offset': 0, 'text': 'DISPLAY_ONLY'}]}
+    assert history[-1]['content'] == 'Ordinary answer.'
+    assert history[-1]['display_thoughts'] == [{'offset': 0, 'text': 'DISPLAY_ONLY'}]
+    assert 'DISPLAY_ONLY' in history[-1]['model_content']
 
 
 @pytest.mark.parametrize('tournament', [False, True])
@@ -584,7 +559,7 @@ def test_gui_runs_sequential_best_work_and_displays_only_final_selected_pass(wor
     app.root.mainloop()
     worker.join(timeout=2)
     assert done.is_set() and not failure
-    assert len(entropies) == 1  # Refining and judging cannot reroute Pro.
+    assert len(entropies) == 1, app.chat_stream.get('1.0', 'end')  # Refining and judging cannot reroute Pro.
     assert len(model.closed) == len(model.calls)
     assert model.context == ''  # Discarded decoder state cannot survive adoption.
     visible = app.chat_stream.get('1.0', 'end')

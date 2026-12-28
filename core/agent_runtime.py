@@ -64,6 +64,8 @@ class _Turn:
         self.result = ""
         if agent.id == "main":
             self.media_result_presenter = getattr(team.controller, "media_result_presenter", None)
+            self.tool_exchange_presenter = getattr(team.controller, "tool_exchange_presenter", None)
+            self.display_round_boundaries = callable(getattr(team.controller.app, "_append_tool_exchange", None))
 
     def call(self, name, args, **options):
         if self.agent.interrupt.is_set():
@@ -468,6 +470,8 @@ class AgentRuntime:
                         if not agent.pending and self._running() == 1:
                             break
                 raw = "".join(parts) if main else answer["content"]
+                from core.tool_transcript import TOOL_ARCHIVE_BOUNDARY
+                raw = raw.replace(TOOL_ARCHIVE_BOUNDARY, "")
                 visible = "".join(text for thought, text in completed_display_segments(raw) if not thought)
                 with self._lock:
                     agent.interrupt = None

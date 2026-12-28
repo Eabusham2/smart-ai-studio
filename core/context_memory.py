@@ -144,13 +144,37 @@ class ChatArchive(Sequence):
         return all(a == b for a, b in zip_longest(self, other, fillvalue=object()))
 
     def append(self, turn):
+        return self.append_many((turn,))[0]
+
+    def append_many(self, turns):
+        """Commit associated messages atomically."""
+        records = [(self.tab, uuid4().hex, json.dumps(turn, ensure_ascii=False)) for turn in turns]
         with self._lock, closing(sqlite3.connect(self.path)) as db, db:
+            db.executemany("INSERT INTO chat_archive(tab,turn_id,message) VALUES (?,?,?)", records)
+        return [row[1] for row in records]
+
+    def complete_tool_exchange(self, turn_id, assistant, result):
+        """Finalize a saved pending call without resurrecting a cleared chat."""
+        with self._lock, closing(sqlite3.connect(self.path)) as db, db:
+            updated = db.execute("UPDATE chat_archive SET message=? WHERE tab=? AND turn_id=?",
+                                 (json.dumps(assistant, ensure_ascii=False), self.tab, turn_id))
+            if updated.rowcount != 1:
+                return False
             db.execute("INSERT INTO chat_archive(tab,turn_id,message) VALUES (?,?,?)",
-                       (self.tab, uuid4().hex, json.dumps(turn, ensure_ascii=False)))
+                       (self.tab, uuid4().hex, json.dumps(result, ensure_ascii=False)))
+            self._projection = None
+            return True
 
     def clear(self):
         with self._lock, closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM chat_archive WHERE tab=?", (self.tab,))
+            db.execute("UPDATE chat_epochs SET epoch=epoch+1 WHERE tab=?", (self.tab,))
+            self._projection = None
+
+    def clear_conversation(self):
+        """Clear all turns in this conversation except its system prompts."""
+        with self._lock, closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM chat_archive WHERE tab=? AND json_extract(message,'$.role') IS NOT 'system'", (self.tab,))
             db.execute("UPDATE chat_epochs SET epoch=epoch+1 WHERE tab=?", (self.tab,))
             self._projection = None
 
@@ -411,6 +435,9 @@ def ordinary_turn(turn):
     text = turn.get("content")
     return (not is_studio_status(turn) and isinstance(turn, TranscriptTurn) and isinstance(text, str) and bool(text.strip())
             and not turn.get("tool_calls") and not turn.get("function_call")
+            and not turn.get("tool_exchange") and not turn.get("tool_context_only")
+            and not turn.get("media") and not turn.get("media_context_only")
+            and not turn.get("interrupted")
             and "<tool_call>" not in text and "<media_call>" not in text
             and not text.startswith(("Actual tool result (", "Local media tool result (")))
 
