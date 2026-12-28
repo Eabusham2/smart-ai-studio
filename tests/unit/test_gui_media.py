@@ -270,3 +270,59 @@ def test_collapsed_thought_delimiter_padding_does_not_create_blank_display_lines
     assert saved["raw_model_output"] == raw
     assert "actual reason" in saved["model_content"]
     assert "\n\n \nHi there!" in saved["model_content"]
+
+
+@pytest.mark.parametrize("message", [
+    "generate an image", "make an image of a forest", "draw me a car",
+    "generate_image landscape", "render_bezier_art", "draw bezier",
+    "crawl web for flowers", "google sunrise", "web_search flowers",
+    "fetch url https://example.test", "read file report.txt", "show file report.txt",
+    "write_file notes.txt hello", "edit_file notes.txt|old|new",
+    "find files", "list files", "ls directory", "bash echo hi",
+    "terminal what is a shell?", "python print(1)", "run_terminal command",
+    "calculate 2+2", "derivative of x^2", "integral of x",
+    "system specs", "hardware info", "system_monitor", "sql_query SELECT 1",
+    "analyze file sample.csv", "search memory for test", "chat history",
+    "remember my name", "grep something", "git status", "git diff", "git log",
+    "lint example.py", "db schema", "top processes", "export chat",
+    "learn about trees", "explain which MCP tool is suitable",
+    "/imageology is not a command", "/learner is not a command",
+])
+def test_plain_chat_has_no_legacy_direct_tool_or_learning_router(message):
+    from core.gui_command_routing import direct_tool_command, is_learning_command
+    assert direct_tool_command(message) is None
+    assert not is_learning_command(message)
+
+
+def test_explicit_slash_commands_preserved_without_invented_prompts():
+    from core.gui_command_routing import direct_tool_command, is_learning_command, split_command
+    assert direct_tool_command("/image Red and BLUE flowers")[1] == {"prompt": "Red and BLUE flowers"}
+    assert direct_tool_command("/DRAW an original scene")[1] == {"prompt": "an original scene"}
+    assert direct_tool_command("/export") == ("export_chat_history", {}, None)
+    for command in ("/image", "/draw", "/export extra"):
+        assert direct_tool_command(command)[2]
+    assert is_learning_command("/learn")
+    assert split_command("/LEARN Learning about trees") == ("/learn", "Learning about trees")
+    assert not is_learning_command("learn about trees")
+
+
+def test_real_desktop_routes_natural_language_to_active_model(tk_root, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from app_gui import SmartAIChatbotApp
+    from config.settings import get_settings
+    app = SmartAIChatbotApp(tk_root, settings=get_settings(backend="mock", database_path=str(tmp_path / "route.db")))
+    seen = []
+    def stream(prompt, **options):
+        seen.append(prompt)
+        yield "Model-selected response."
+    app.multimodal = SimpleNamespace(busy=False, handle_command=lambda msg: None, stream_solve=stream)
+    def reject_direct(*args, **kwargs):
+        pytest.fail("Ordinary chat bypassed the active model")
+    monkeypatch.setattr(app.tools, "execute_tool", reject_direct)
+    for message in ("generate an image", "google weather", "remember my favorite color",
+                    "learn about flowers", "which MCP tool should I use?"):
+        app._set_generating_state(True)
+        app._process_message_thread(message, message)
+        tk_root.update()
+        assert seen[-1] == message
+        assert app.chat_history[app.active_tab_id][-1]["content"] == "Model-selected response."

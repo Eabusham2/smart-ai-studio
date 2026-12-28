@@ -5434,9 +5434,10 @@ class SmartAIChatbotApp:
             if self.attached_file_path and os.path.exists(self.attached_file_path)
             else None
         )
-        low = raw_text.casefold().strip()
-        is_learn = low.startswith("/learn") or low.startswith("learn ")
-        explicit_media_learn = low.startswith("/learn media ") or low.startswith("learn media ")
+        from core.gui_command_routing import is_learning_command, split_command
+        is_learn = is_learning_command(raw_text)
+        _command, _arguments = split_command(raw_text)
+        explicit_media_learn = is_learn and _arguments.casefold().startswith("media ")
 
         if attached and not is_learn and self.models_config.get(self.active_tab_id, {}).get("qwen4_server"):
             from core.gui_qwen4 import QWEN4_IMAGE_EXTENSIONS, qwen4_image_available
@@ -5624,7 +5625,6 @@ class SmartAIChatbotApp:
                     message = json.dumps(media_command, ensure_ascii=False, indent=2)
                     _post(0, lambda text=message: self._append_ai_message(text))
                 return
-            msg_lower = full_msg.lower().strip()
             response_text = None
             thinking_text = None
             matched = False
@@ -5746,12 +5746,16 @@ class SmartAIChatbotApp:
                     _post(0, lambda e=error: self._append_ai_message(f"⚠️ Media generation failed: {e}", studio_status=True))
                 return
 
-            # 1. Autonomous Learning Mode (/learn or learn <topic>)
-            if msg_lower.startswith("/learn") or msg_lower.startswith("learn "):
-                topic = (
-                    user_prompt.replace("/learn", "", 1).replace("learn", "", 1).strip()
-                    or "Autonomous Reasoning & System Architecture"
-                )
+            # Active learning modifies parameters only on an explicit /learn command.
+            from core.gui_command_routing import is_learning_command, split_command, direct_tool_command
+            if is_learning_command(user_prompt):
+                _, topic = split_command(user_prompt)
+                if not topic and not learn_source_path:
+                    _post(0, lambda: self._append_ai_message(
+                        "Usage: /learn <topic> or attach a learning source.", studio_status=True))
+                    return
+                if not topic:
+                    topic = os.path.basename(learn_source_path)
 
                 def _learn_callback(stage: str, message: str, syn_delta: float):
                     if syn_delta > 0:
@@ -5821,95 +5825,19 @@ class SmartAIChatbotApp:
                 _post(0, self._check_and_run_next_queue)
                 return
 
-            # Natural Language Tool Router
-            tool_routes = [
-                (["web_crawler ", "crawl web for", "crawl "], "web_crawler",
-                 lambda m: {"query_or_url": m.replace("web_crawler", "").replace("crawl web for", "").replace("crawl", "").strip()}),
-
-                (["web_search ", "search web for", "search the web for", "google "], "web_search",
-                 lambda m: {"query": m.replace("web_search", "").replace("search web for", "").replace("search the web for", "").replace("google", "").strip()}),
-
-                (["web_fetch ", "fetch url", "fetch webpage"], "web_fetch",
-                 lambda m: {"url": m.replace("web_fetch", "").replace("fetch url", "").replace("fetch webpage", "").strip()}),
-
-                (["read_file ", "read file", "show file"], "read_file",
-                 lambda m: {"path": m.replace("read_file", "").replace("read file", "").replace("show file", "").strip()}),
-
-                (["write_file "], "write_file",
-                 lambda m: (lambda p: {"path": p[0], "content": p[1] if len(p) > 1 else ""})(m.replace("write_file", "").strip().split(" ", 1))),
-
-                (["edit_file "], "edit_file",
-                 lambda m: (lambda p: {"path": p[0] if p else "", "target": p[1] if len(p) > 1 else "", "replacement": p[2] if len(p) > 2 else ""})(m.replace("edit_file", "").strip().split("|"))),
-
-                (["file_search ", "find files", "search for file"], "file_search",
-                 lambda m: {"pattern": m.replace("file_search", "").replace("find files", "").replace("search for file", "").strip() or "*"}),
-
-                (["list_dir", "list files", "ls directory"], "list_dir",
-                 lambda m: {"path": m.replace("list_dir", "").replace("list files in", "").replace("list files", "").strip() or "."}),
-
-                (["run_terminal ", "bash ", "sh ", "terminal "], "run_terminal",
-                 lambda m: {"command": m.replace("run_terminal", "").replace("bash", "").replace("sh", "").replace("terminal", "").strip()}),
-
-                (["python_sandbox ", "python "], "python_sandbox",
-                 lambda m: {"code": m.replace("python_sandbox", "").replace("python", "").strip()}),
-
-                (["math_calculate ", "calculate ", "derivative of ", "integral of "], "math_calculate",
-                 lambda m: {"expression": m.replace("math_calculate", "").replace("calculate", "").strip()}),
-
-                (["system_monitor", "system specs", "hardware info"], "system_monitor",
-                 lambda m: {}),
-
-                (["sql_query "], "sql_query",
-                 lambda m: {"query": m.replace("sql_query", "").strip()}),
-
-                (["json_csv_analyzer ", "analyze data ", "analyze file "], "json_csv_analyzer",
-                 lambda m: {"path": m.replace("json_csv_analyzer", "").replace("analyze data", "").replace("analyze file", "").strip()}),
-
-                (["read_chat_history", "search memory", "chat history"], "read_chat_history",
-                 lambda m: {"query": m.replace("read_chat_history", "").replace("search memory for", "").replace("search memory", "").strip()}),
-
-                (["save_user_memory ", "remember ", "save memory "], "save_user_memory",
-                 lambda m: (lambda p: {"key": p[0], "value": p[1] if len(p) > 1 else ""})(m.replace("save_user_memory", "").replace("remember", "").replace("save memory", "").strip().split(" ", 1))),
-
-                (["grep_search ", "grep ", "search code "], "grep_search",
-                 lambda m: {"query": m.replace("grep_search", "").replace("grep", "").replace("search code", "").strip()}),
-
-                (["git_status_diff", "git status", "git diff", "git log"], "git_status_diff",
-                 lambda m: {}),
-
-                (["ast_lint_checker ", "lint ", "syntax check "], "ast_lint_checker",
-                 lambda m: {"path": m.replace("ast_lint_checker", "").replace("lint", "").replace("syntax check", "").strip()}),
-
-                (["sqlite_schema_inspector", "db schema", "table schema"], "sqlite_schema_inspector",
-                 lambda m: {"table": m.replace("sqlite_schema_inspector", "").replace("db schema", "").replace("table schema", "").strip() or None}),
-
-                (["process_list", "top processes", "ps list"], "process_list",
-                 lambda m: {}),
-
-                (["generate_image", "/image", "/draw", "generate an image", "generate image", "make image", "make an image", "create image", "create an image", "draw an image", "draw image", "draw a ", "draw me", "paint an image", "paint image", "paint me", "create visual", "make visual", "make a picture", "generate a picture"], "generate_image",
-                 lambda m: {"prompt": re.sub(r"(?i)^(generate_image|/image|/draw|make an image of|make image of|make an image|make image|generate an image of|generate image of|generate an image|generate image|draw an image of|draw a picture of|draw a|draw image|create an image of|create image of|create an image|create image|paint an image of|paint image of|paint an image|paint image|render visual of|render art of|draw me a|draw me|make me a|make me)\s*", "", m).strip() or "Vibrant Vector Concept"}),
-
-                (["render_bezier_art", "draw bezier", "bezier art", "bezier spline"], "render_bezier_art",
-                 lambda m: {"filename": "bezier_artwork.svg"}),
-
-                (["export_chat_history", "export chat", "/export"], "export_chat_history",
-                 lambda m: {}),
-            ]
-
-            for triggers, tool_name, arg_builder in tool_routes:
-                if any(msg_lower.startswith(t) for t in triggers):
-                    args = arg_builder(full_msg)
-                    ok, res = origin_tools.execute_tool(tool_name, args)
-                    args_display = ", ".join(f"{k}='{v}'" for k, v in args.items() if v)
-                    _post(0, lambda tn=tool_name, ad=args_display, r=res: self._append_tool_call(tn, ad, r))
-                    response_text = res
-                    matched = True
-                    break
-
-            if not matched and ("mcp" in msg_lower and "tool" in msg_lower):
-                ok, res = origin_tools.execute_tool("mcp_list_tools", {})
-                _post(0, lambda: self._append_tool_call("mcp_list_tools", "", res))
-                response_text = f"### Connected MCP Endpoints:\n```json\n{res}\n```"
+            # Only explicit slash commands bypass the active model. The legacy
+            # natural-language prefix table and MCP substring shortcut have
+            # been removed; ordinary chat goes through model tool selection.
+            route = direct_tool_command(user_prompt)
+            if route is not None:
+                tool_name, args, usage_error = route
+                if usage_error:
+                    _post(0, lambda text=usage_error: self._append_ai_message(text, studio_status=True))
+                    return
+                ok, res = origin_tools.execute_tool(tool_name, args)
+                args_display = ", ".join(f"{k}='{v}'" for k, v in args.items() if v)
+                _post(0, lambda tn=tool_name, ad=args_display, r=res: self._append_tool_call(tn, ad, r))
+                response_text = res
                 matched = True
 
             if not matched:
