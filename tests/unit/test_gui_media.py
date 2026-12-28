@@ -135,6 +135,12 @@ def test_media_transcript_uses_real_preview_without_tool_dialogue(tk_root, tmp_p
     assert state["active"] and state["preview"] is None
     app._update_generation_visual("running", 0.1, "Loading model")
     assert state["preview"] is None
+    from PIL import Image
+    app._update_generation_visual("running", 0.5, "Sampling step 4/8")
+    app._update_generation_preview("running", {"kind":"image","image":Image.new("RGB",(16,16)), "label":"Live latent preview"})
+    assert state["status"].cget("text") == "Sampling step 4/8"
+    assert state["preview_label"].cget("text") == "Live latent preview"
+    assert state["frame"].pack_slaves().index(state["preview"]) < state["frame"].pack_slaves().index(state["status"])
     app._append_tool_call("media_generate", "prompt", json.dumps({
         "status": "success", "kind": "image", "path": str(source), "visual_id": "running",
     }))
@@ -326,3 +332,17 @@ def test_real_desktop_routes_natural_language_to_active_model(tk_root, tmp_path,
         tk_root.update()
         assert seen[-1] == message
         assert app.chat_history[app.active_tab_id][-1]["content"] == "Model-selected response."
+
+
+def test_live_latent_projection_uses_real_input_and_temporal_samples():
+    import numpy as np
+    from core.media_live_preview import latent_image
+    array = np.zeros((1,3,3,4,5), dtype=np.float32)
+    array[:,0,0] = 1
+    array[:,1,1] = 1
+    array[:,2,2] = 1
+    strip = latent_image(array, video_layout="bcthw")
+    assert strip.size == (15,4)
+    assert strip.getpixel((0,0))[0] > strip.getpixel((0,0))[1]
+    assert strip.getpixel((5,0))[1] > strip.getpixel((5,0))[2]
+    assert strip.getpixel((10,0))[2] > strip.getpixel((10,0))[0]

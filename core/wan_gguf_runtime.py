@@ -152,7 +152,7 @@ def _generation_command(executable, files, prompt, info, options, output, previe
     if preview is not None and options["fps"] >= 4:
         # This is an actual latent projection, clearly labelled as a sampling
         # preview. Final output always comes from the full selected Wan VAE.
-        command += ["--preview", "proj", "--preview-path", str(preview), "--preview-interval", "2"]
+        command += ["--preview", "proj", "--preview-path", str(preview), "--preview-interval", "1"]
     return command
 
 
@@ -164,6 +164,25 @@ def _preview_frame(path, callback, label):
         from PIL import Image
         with imageio.get_reader(str(path), format="ffmpeg") as reader:
             frame = Image.fromarray(reader.get_data(0)).convert("RGB")
+            if "sampling" in label.lower():
+                # A strip of real temporal samples, not three copies of frame 0.
+                metadata = reader.get_meta_data()
+                estimate = float(metadata.get("duration") or 0) * float(metadata.get("fps") or 0)
+                count = int(estimate) if math.isfinite(estimate) and estimate > 0 else 0
+                frames = [frame]
+                if count > 2:
+                    for index in sorted({count // 2, count - 1}):
+                        try:
+                            frames.append(Image.fromarray(reader.get_data(index)).convert("RGB"))
+                        except (IndexError, OSError, ValueError):
+                            pass
+                if len(frames) > 1:
+                    for image in frames:
+                        image.thumbnail((256, 256))
+                    frame = Image.new("RGB", (sum(im.width for im in frames), max(im.height for im in frames)))
+                    x = 0
+                    for image in frames:
+                        frame.paste(image, (x, 0)); x += image.width
         frame.thumbnail((768, 768))
         callback({"kind": "video", "image": frame, "label": label})
     except Exception:

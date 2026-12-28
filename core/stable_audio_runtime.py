@@ -197,7 +197,7 @@ def _stop_process(process):
         process.wait(timeout=3)
 
 
-def _run_command(command, *, env, label, cancel_event=None, progress_callback=None, timeout=1800):
+def _run_command(command, *, env, label, cancel_event=None, progress_callback=None, preview_callback=None, timeout=1800):
     _check_cancelled(cancel_event)
     options = ({"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) |
                 getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt"
@@ -230,6 +230,9 @@ def _run_command(command, *, env, label, cancel_event=None, progress_callback=No
                 try:
                     event = json.loads(line[len(_EVENT_PREFIX):])
                     _notify(progress_callback, event["value"], event["message"])
+                    if preview_callback is not None and isinstance(event.get("samples"), list):
+                        preview_callback({"kind":"audio", "samples":event["samples"],
+                                          "label":event.get("preview_label", "Audio amplitude")})
                 except (ValueError, TypeError, KeyError):
                     tail.append(line)
             else:
@@ -414,8 +417,19 @@ def _local_audio_config(root):
     return config
 
 
-def _event(value, message):
-    print(_EVENT_PREFIX + json.dumps({"value": value, "message": message}), flush=True)
+def _event(value, message, samples=None, preview_label=None):
+    event = {"value": value, "message": message}
+    if samples is not None:
+        event.update(samples=samples, preview_label=preview_label)
+    print(_EVENT_PREFIX + json.dumps(event), flush=True)
+
+
+def _amplitude_bins(values):
+    import numpy as np
+    values = np.asarray(values, dtype=float).reshape(-1)
+    if not len(values) or not np.isfinite(values).all():
+        return []
+    return [round(float(np.abs(part).max()), 5) for part in np.array_split(values, min(96, len(values)))]
 
 
 def _probe_mlx_audio():
@@ -449,6 +463,9 @@ def _mlx_audio_worker(request, root):
                     or result.sample_rate != model.sample_rate or not np.isfinite(samples).all()):
                 raise RuntimeError("MLX Stable Audio returned an invalid stereo waveform.")
             writer.writeframes((np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
+            if request.get("previews"):
+                _event(0.85, "Generated audio samples", _amplitude_bins(np.abs(samples).max(axis=1)),
+                       "Actual decoded audio waveform")
 
 
 def _native_worker(request):
@@ -473,7 +490,19 @@ def _native_worker(request):
     count = request["steps"]
     def step_progress(state):
         step = min(count, int(state["i"]) + 1)
-        _event(0.35 + 0.5 * step / count, f"Generating audio: denoising step {step}/{count}")
+        value, label = 0.35 + 0.5 * step / count, f"Generating audio: denoising step {step}/{count}"
+        latent = state.get("denoised")
+        if request.get("previews") and latent is not None:
+            try:
+                # Publisher sampler supplies the current predicted clean latent.
+                amplitude = latent.detach().float().abs().mean(dim=1)[0].cpu().numpy()
+                bins = _amplitude_bins(amplitude)
+                if bins:
+                    _event(value, label, bins, "Live denoising latent amplitude (not decoded audio)")
+                    return
+            except Exception:
+                pass  # Optional preview never aborts successful audio sampling.
+        _event(value, label)
     _event(0.35, "Generating the waveform from the selected model")
     conditioning = {}
     if request.get("audio_path"):
@@ -584,7 +613,7 @@ def generate_stable_audio(prepared, prompt, output_path, *, duration=10.0, steps
             temporary = Path(job) / "generated.wav"
             request = {**prepared, "prompt": str(prompt), "duration": duration, "steps": steps,
                        "cfg_scale": cfg_scale, "device": os.getenv("SMARTAI_AUDIO_DEVICE", "auto").lower(),
-                       "output_path": str(temporary),
+                       "output_path": str(temporary), "previews": preview_callback is not None,
                        **({"audio_path": str(Path(audio_path).resolve())} if audio_path else {})}
             if recurrent_passes != 1:
                 from core.recurrent_depth_media import configure_media_worker
@@ -593,7 +622,8 @@ def generate_stable_audio(prepared, prompt, output_path, *, duration=10.0, steps
             request_path.write_text(json.dumps(request), encoding="utf-8")
             command = [prepared["python"], "-I", str(Path(__file__).resolve()), "--worker", str(request_path)]
             _run_command(hf_subprocess_command(command), env=_child_env(offline=True), label="Stable Audio generation",
-                         progress_callback=progress_callback, cancel_event=cancel_event, timeout=6 * 60 * 60)
+                         progress_callback=progress_callback, cancel_event=cancel_event, timeout=6 * 60 * 60,
+                         **({"preview_callback": preview_callback} if preview_callback is not None else {}))
             _check_cancelled(cancel_event)
             if recurrent_passes != 1:
                 from core.recurrent_depth_media import read_media_depth_receipt

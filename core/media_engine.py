@@ -406,7 +406,8 @@ class MediaGenerationEngine:
                 from core.bonsai_image_runtime import generate_bonsai_image
                 result = generate_bonsai_image(model_info, prompt, temporary, steps=steps,
                                               progress_callback=progress_callback, cancel_event=cancel_event,
-                                              **({"image_path": references[0]} if references else {}), **depth_options)
+                                              **({"image_path": references[0]} if references else {}),
+                                              **({"preview_callback": preview_callback} if preview_callback is not None else {}), **depth_options)
                 if result.get("status") != "success":
                     return result
                 depth = validated_media_report(result.get("recurrent_depth"), depth_passes) if depth_options else None
@@ -509,6 +510,15 @@ class MediaGenerationEngine:
                 if progress_callback:
                     frac = min(0.95, 0.12 + 0.80 * ((int(step) + 1) / max(1, steps)))
                     progress_callback(frac, f"Denoising {int(step) + 1}/{max(1, steps)}")
+                if preview_callback is not None and callback_kwargs.get("latents") is not None:
+                    try:
+                        from core.media_live_preview import latent_image
+                        preview = latent_image(callback_kwargs["latents"], width=int(model_info.get("width") or 1024),
+                                               height=int(model_info.get("height") or 1024))
+                        if preview is not None:
+                            preview_callback({"kind":"image", "image":preview, "label":"Live latent projection (not final pixels)"})
+                    except Exception:
+                        self._check_cancelled(cancel_event)
                 return callback_kwargs
 
             call_kwargs = {
@@ -621,6 +631,15 @@ class MediaGenerationEngine:
                 if progress_callback:
                     frac = min(0.92, 0.12 + 0.75 * ((int(step) + 1) / max(1, steps)))
                     progress_callback(frac, f"Generating video {int(step) + 1}/{max(1, steps)}")
+                if preview_callback is not None and callback_kwargs.get("latents") is not None:
+                    try:
+                        from core.media_live_preview import latent_image
+                        layout = "btchw" if "CogVideo" in type(_pipe).__name__ else "bcthw" if "Wan" in type(_pipe).__name__ else None
+                        preview = latent_image(callback_kwargs["latents"], video_layout=layout) if layout else None
+                        if preview is not None:
+                            preview_callback({"kind":"video", "image":preview, "label":"Live temporal latent projection (not decoded video)"})
+                    except Exception:
+                        self._check_cancelled(cancel_event)
                 return callback_kwargs
 
             call_kwargs = {

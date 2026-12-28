@@ -457,7 +457,7 @@ class _LTXProgress:
         if request["previews"]:
             from ltx_pipelines_mlx.utils.stepwise import StepwiseConfig, StepwisePreview
             directory.mkdir(exist_ok=True)
-            decode = StepwisePreview(StepwiseConfig(output_dir=directory, interval=4, frames=1,
+            decode = StepwisePreview(StepwiseConfig(output_dir=directory, interval=1, frames=1,
                                      frame_rate=request["fps"], seed=request["seed"])).bind(**geometry)
 
         def on_step(index, total, prediction, sigma):

@@ -366,3 +366,18 @@ def test_mlx_preset_worker_uses_selected_snapshot_and_writes_stereo(repo, tmp_pa
     assert calls == [dict(text="rain", duration=1.0, steps=8, cfg_scale=1.0, seed=42)]
     with wave.open(str(output), "rb") as audio:
         assert (audio.getnchannels(), audio.getnframes(), audio.getframerate()) == (2, 8000, 8000)
+
+
+def test_real_audio_event_delivers_samples_without_replacing_step_label(tmp_path):
+    script = tmp_path / "fixture.py"
+    script.write_text("print('SMARTAI_AUDIO_EVENT ' + " +
+        repr(json.dumps({"value":0.5,"message":"Generating audio: denoising step 2/4",
+                         "samples":[0.125,0.7,0.25],"preview_label":"Live measured latent amplitude"})) +
+        ", flush=True)")
+    # Use the actual worker event prefix (not a synthetic UI callback).
+    script.write_text(script.read_text().replace("SMARTAI_AUDIO_EVENT ", runtime._EVENT_PREFIX))
+    previews, progress = [], []
+    runtime._run_command([sys.executable, str(script)], env=runtime._child_env(offline=True),
+        label="fixture", progress_callback=lambda *args:progress.append(args), preview_callback=previews.append)
+    assert progress[-1] == (0.5,"Generating audio: denoising step 2/4")
+    assert previews == [{"kind":"audio","samples":[0.125,0.7,0.25],"label":"Live measured latent amplitude"}]

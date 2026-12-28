@@ -98,7 +98,7 @@ def _stop_process(process):
         process.wait(timeout=3)
 
 
-def run_gguf_media_command(command, *, cancel_event=None, progress_callback=None,
+def run_gguf_media_command(command, *, cancel_event=None, progress_callback=None, preview_poll=None,
                            cwd=None, label="Native media generation", timeout=None):
     """Run an owned native process, including cancellable video encoding.
 
@@ -141,6 +141,8 @@ def run_gguf_media_command(command, *, cancel_event=None, progress_callback=None
     try:
         while process.poll() is None or reader.is_alive() or not messages.empty():
             _check_cancelled(cancel_event)
+            if preview_poll is not None:
+                preview_poll()
             if deadline is not None and time.monotonic() > deadline:
                 raise RuntimeError(f"{label} exceeded its time limit.")
             try:
@@ -160,6 +162,8 @@ def run_gguf_media_command(command, *, cancel_event=None, progress_callback=None
             elif line and any(word in line.lower() for word in ("loading", "encoding", "decoding", "backend", "offload")):
                 _notify(progress_callback, progress, line)
         code = process.wait()
+        if preview_poll is not None:
+            preview_poll()
         _check_cancelled(cancel_event)
         output = "\n".join(tail)
         if code:
@@ -435,8 +439,17 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
             command.extend(["-r", converted])
         if recurrent_passes != 1:
             command, receipt = recurrent_depth_native_media.configure(command, recurrent_passes, work)
+        preview_poll = None
+        if preview_callback is not None:
+            from core.media_live_preview import ImageSnapshot
+            snapshot = work / "sampling-preview.png"
+            # The pinned native CLI computes real latent projections, including
+            # Qwen 2.1 RGB/alpha; no second diffusion or full VAE pass.
+            command.extend(["--preview", "proj", "--preview-path", snapshot, "--preview-interval", "1"])
+            preview_poll = ImageSnapshot(snapshot, preview_callback).poll
         _notify(progress_callback, 0.03, "Loading the selected GGUF image components")
         run_gguf_media_command(command, cancel_event=cancel_event,
+                               **({"preview_poll": preview_poll} if preview_poll else {}),
                                progress_callback=lambda value, text: _notify(progress_callback, 0.04 + value * 0.91, text),
                                label="GGUF image generation", timeout=None)
         _check_cancelled(cancel_event)

@@ -62,6 +62,7 @@ p.add_argument('-p'); p.add_argument('-n'); p.add_argument('--steps'); p.add_arg
 p.add_argument('--cfg-scale'); p.add_argument('--sampling-method'); p.add_argument('--scheduler')
 p.add_argument('--flow-shift'); p.add_argument('--auto-fit')
 p.add_argument('--sigmas'); p.add_argument('--lora-model-dir'); p.add_argument('--lora-apply-mode')
+p.add_argument('--preview'); p.add_argument('--preview-path'); p.add_argument('--preview-interval')
 a = p.parse_args()
 assert os.environ['HF_HUB_OFFLINE'] == os.environ['TRANSFORMERS_OFFLINE'] == '1'
 for file in (a.diffusion_model, a.llm, a.vae):
@@ -74,7 +75,15 @@ if a.sigmas:
     assert (Path(a.lora_model_dir) / 'turbo.safetensors').read_bytes()
     assert '<lora:turbo.safetensors:1>' in a.p
 print('  |################| 9/9 - 55.00MB/s', flush=True)
-print('  |====>           | 1/4 - 1.00it/s', flush=True)
+if a.preview:
+    assert a.preview == 'proj' and a.preview_interval == '1'
+    import time
+    Image.new('RGB', (16,16), (90,20,10)).save(a.preview_path)
+    print('  |====>           | 1/4 - 1.00it/s', flush=True)
+    time.sleep(0.2)
+    Image.new('RGB', (16,16), (10,90,20)).save(a.preview_path)
+else:
+    print('  |====>           | 1/4 - 1.00it/s', flush=True)
 print('  |================| 4/4 - 1.00it/s', flush=True)
 behavior = os.environ.get('SMARTAI_TEST_NATIVE_OUTPUT', 'valid')
 if behavior == 'missing':
@@ -350,3 +359,15 @@ def test_cuda_receipt_requires_pinned_cutlass_source(tmp_path):
     receipt["source_archives"] = [list(item) for item in runtime.media_source_archives("cuda")]
     path.write_text(json.dumps(receipt))
     assert runtime.validate_runtime_bundle(tmp_path)[0] == tmp_path / executable
+
+
+def test_native_live_preview_delivers_two_distinct_sampling_snapshots(selected, native_fixture, tmp_path):
+    selected["gguf_architecture"]="qwen_image"
+    preview = []
+    dest = tmp_path / "live.png"
+    result = runtime.generate_gguf_image(selected, "test", dest, width=128, height=64,
+        steps=4, preview_callback=preview.append)
+    assert result["status"] == "success" and dest.is_file()
+    assert [item["image"].getpixel((0,0)) for item in preview] == [(90,20,10),(10,90,20)]
+    assert all("latent projection" in item["label"] for item in preview)
+    assert native_fixture[0][native_fixture[0].index("--preview-interval")+1] == "1"

@@ -5065,7 +5065,7 @@ class SmartAIChatbotApp:
         self.chat_stream.configure(state="disabled")
         self._generation_visuals[visual_id] = {
             "kind": kind, "frame": frame, "status": status, "progress": progress,
-            "active": True, "title": title, "preview": None,
+            "active": True, "title": title, "preview": None, "preview_label": None,
         }
         self._scroll_chat_to_bottom()
 
@@ -5114,7 +5114,13 @@ class SmartAIChatbotApp:
             for points in waveform_points(payload["samples"], 700, 150):
                 preview.create_line(*points, fill=self.C["accent_cyan"], width=2)
         if payload.get("label"):
-            state["status"].configure(text=payload["label"])
+            preview_label = state.get("preview_label")
+            if preview_label is None:
+                preview_label = tk.Label(state["frame"], bg=self.C["bg_card"], fg=self.C["text_muted"],
+                                         font=_FONT_TINY_BOLD, anchor="w")
+                preview_label.pack(fill="x", before=state["status"], pady=(0, 6))
+                state["preview_label"] = preview_label
+            preview_label.configure(text=payload["label"])
         self._scroll_chat_to_bottom()
 
     def _finish_generation_visual(self, visual_id: str, success: bool, status_text: str):
@@ -5124,6 +5130,9 @@ class SmartAIChatbotApp:
         state["active"] = False
         state["progress"].stop()
         state["progress"].pack_forget()
+        if success and state.get("preview_label") is not None:
+            state["preview_label"].destroy()
+            state["preview_label"] = None
         state["status"].configure(text=status_text,
                                   fg=self.C["accent_green"] if success else self.C["accent_red"])
         self._scroll_chat_to_bottom()
