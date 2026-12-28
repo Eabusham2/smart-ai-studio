@@ -54,10 +54,12 @@ def media_fingerprint(source: str) -> str:
 # unchanged; their probes run without the new opt-in. A different source digest
 # fails closed rather than inheriting this exception.
 _XE_ORDINARY_BUILD_EQUIVALENT = {
+    "f6537c577d4d77db7134a93f08a407890fef6a3cac2dbd93d3a1565804f39212",
     "28957bd4e20549c0178303721a236d6f6b81ac2c8121108b58d7cebb2e6e7110",
     "b7512758fd92caadbc7d5a85ad78046522c4387304fec1334d87d5c878f6942e",
 }
 _XE_ORDINARY_MEDIA_EQUIVALENT = {
+    "51a8f040e918ae17d1b27f2b08004fb7ee55fe12b3aa4202412dc2aa37cd3516",
     "30aa06c633c5537140423cb34bd6a6fd9682853b8a7fd5faae65d5d2ca5a1623",
     "dfc1464ca24e35012e5af2decc3ccab5e124f9a51791eb6e0a8f9ed4594c42a1",
 }

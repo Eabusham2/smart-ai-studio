@@ -94,7 +94,7 @@ def _materialize_media_sources(work, source, backend):
 
 _XE_MASK_ID = "xe-neutral-mask-v1"
 _XE_MASK_ORIGINAL_SHA = "1976457880b59162b9e48a1095585143691dcd8a24ca56fba75b574c7114e8a9"
-_XE_MASK_PATCHED_SHA = "a8424b374141e88344010abcbbce7547f835e53db1641453c106ca5598a8d6be"
+_XE_MASK_PATCHED_SHA = "dc9c22361d5bb81d327e259e3b612ee78f9a7c9ee88b6430f84637b2230adfef"
 _XE_MASK_ANCHOR = b"    return ggml_flash_attn_ext_impl(ctx, q, k, v, mask, NULL, scale, max_bias, logit_softcap);"
 _XE_MASK_INSERT = br'''    // Enable only the mathematically neutral attention pattern measured on Xe2.
     const char * xe_mask = getenv("SMARTAI_XE_UNMASKED_ATTENTION");
@@ -111,6 +111,23 @@ _XE_MASK_INSERT = br'''    // Enable only the mathematically neutral attention p
     }
 '''
 
+_IDENTITY_SCALE_ID = "identity-scale-v1"
+_IDENTITY_SCALE_ANCHOR = b"    return ggml_scale_impl(ctx, a, s, 0.0, true);"
+_IDENTITY_SCALE_INSERT = br'''    const char * identity_scale = getenv("SMARTAI_MEDIA_IDENTITY_SCALE");
+    if (identity_scale && strcmp(identity_scale, "1") == 0 && s == 1.0f &&
+        a->op == GGML_OP_MUL_MAT && a->type == GGML_TYPE_F32 &&
+        a->src[0] && a->src[0]->type == GGML_TYPE_F32 &&
+        a->src[0]->ne[0] <= 256 && a->src[0]->ne[0] > 0 &&
+        a->ne[1] >= 32 && ggml_is_contiguous_rows(a)) {
+        // A no-op in-place scale can retain the dependency through a view.
+        // Never change other scale factors or an out-of-place allocation.
+        struct ggml_tensor * result = ggml_view_tensor(ctx, a);
+        result->op = GGML_OP_VIEW;
+        result->src[0] = a;
+        return result;
+    }
+'''
+
 
 def _apply_xe_mask_patch(source):
     """Patch only the exact pinned input; never treat an unverified cache as source."""
@@ -118,7 +135,10 @@ def _apply_xe_mask_patch(source):
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != _XE_MASK_ORIGINAL_SHA or data.count(_XE_MASK_ANCHOR) != 1:
         raise RuntimeError("Unexpected pinned GGML input for Intel Xe attention patch")
+    if data.count(_IDENTITY_SCALE_ANCHOR) != 1:
+        raise RuntimeError("Unexpected pinned identity-scale input")
     patched = data.replace(_XE_MASK_ANCHOR, _XE_MASK_INSERT + _XE_MASK_ANCHOR)
+    patched = patched.replace(_IDENTITY_SCALE_ANCHOR, _IDENTITY_SCALE_INSERT + _IDENTITY_SCALE_ANCHOR)
     if hashlib.sha256(patched).hexdigest() != _XE_MASK_PATCHED_SHA:
         raise RuntimeError("Unexpected patched GGML source digest")
     path.write_bytes(patched)
@@ -242,6 +262,7 @@ def _bundle_build_outputs(source, build, destination, backend):
         }
         if backend == "vulkan" and _sha256(source / "ggml/src/ggml.c") == _XE_MASK_PATCHED_SHA:
             receipt["xe_unmasked_attention"] = _XE_MASK_ID
+            receipt["identity_scale"] = _IDENTITY_SCALE_ID
         (stage / RECEIPT_NAME).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         validate_runtime_bundle(stage)
         if destination.exists():
@@ -258,7 +279,8 @@ def build_runtime(destination, *, backend="auto", work_dir=None, jobs=2, cmake=N
         executable, receipt = validate_runtime_bundle(destination)
         if receipt.get("backend") != selected:
             raise RuntimeError("The existing native media bundle uses a different build backend.")
-        if selected == "vulkan" and receipt.get("xe_unmasked_attention") != _XE_MASK_ID:
+        if selected == "vulkan" and (receipt.get("xe_unmasked_attention") != _XE_MASK_ID
+                                      or receipt.get("identity_scale") != _IDENTITY_SCALE_ID):
             raise RuntimeError("Existing Vulkan bundle predates the Xe attention patch.")
         if selected != "cuda":
             probe_sd_cpp_runtime(executable)
@@ -272,11 +294,12 @@ def build_runtime(destination, *, backend="auto", work_dir=None, jobs=2, cmake=N
     def compile_in(work):
         work.mkdir(parents=True, exist_ok=True)
         source = work / ("source-cuda" if selected == "cuda" else
-                         "source-vulkan-xe-v1" if selected == "vulkan" else "source")
+                         "source-vulkan-xe-v2" if selected == "vulkan" else "source")
         source_marker = source / ".smartai-source.json"
         contract = [list(item) for item in media_source_archives(selected)]
         if selected == "vulkan":
             contract.append(["patch", _XE_MASK_ID, hashlib.sha256(_XE_MASK_INSERT).hexdigest()])
+            contract.append(["patch", _IDENTITY_SCALE_ID, hashlib.sha256(_IDENTITY_SCALE_INSERT).hexdigest()])
         if source.exists():
             if not source_marker.is_file() or json.loads(source_marker.read_text()) != contract:
                 raise RuntimeError("The build source directory contains an unrecognized checkout.")
@@ -287,7 +310,7 @@ def build_runtime(destination, *, backend="auto", work_dir=None, jobs=2, cmake=N
             source_marker.write_text(json.dumps(contract), encoding="utf-8")
         if selected == "vulkan" and _sha256(source / "ggml/src/ggml.c") != _XE_MASK_PATCHED_SHA:
             raise RuntimeError("Cached patched Vulkan source failed SHA-256 verification.")
-        build = work / ("build-vulkan-xe-v1" if selected == "vulkan" else "build-" + selected)
+        build = work / ("build-vulkan-xe-v2" if selected == "vulkan" else "build-" + selected)
         command = _configure_command(str(cmake), source, build, selected)
         print("Configuring pinned native media runtime:", " ".join(command), flush=True)
         subprocess.run(command, check=True)

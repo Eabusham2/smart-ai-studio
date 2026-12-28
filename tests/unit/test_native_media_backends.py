@@ -166,3 +166,21 @@ def test_xe_unmasked_attention_gates_actual_device(monkeypatch, tmp_path, system
         f" cooperativeMatrix = true\n workgroupMemoryExplicitLayout = true\n"
         f" workgroupMemoryExplicitLayout16BitAccess = {str(layout).lower()}\n")
     assert backends.xe_unmasked_attention_capable(executable) == expected
+
+@pytest.mark.parametrize("backend,marker,expected",[
+    ("vulkan0", "identity-scale-v1", True),
+    ("vulkan1", "identity-scale-v1", True),
+    ("cuda0", "identity-scale-v1", False),
+    ("vulkan0", "", False),
+])
+def test_identity_scale_all_compatible_vulkan_devices(monkeypatch, tmp_path, backend, marker, expected):
+    executable = tmp_path/"sd-cli"
+    (tmp_path/native.RECEIPT_NAME).write_text(json.dumps(
+        {"backend": "vulkan", "identity_scale": marker}))
+    monkeypatch.setattr(backends.platform, "system", lambda: "Windows")
+    monkeypatch.delenv("SMARTAI_MEDIA_NATIVE_CONSERVATIVE", raising=False)
+    monkeypatch.delenv("SMARTAI_GGUF_MEDIA_DIR", raising=False)
+    monkeypatch.setattr(native, "native_backend_arguments", lambda _: ["--backend", backend])
+    assert backends.identity_scale_capable(executable) is expected
+    monkeypatch.setenv("SMARTAI_MEDIA_NATIVE_CONSERVATIVE", "1")
+    assert not backends.identity_scale_capable(executable)

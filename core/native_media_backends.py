@@ -307,6 +307,23 @@ def _full_frame_vae_capable(listing, backend, description):
                 and re.search(r'^\s*shaderBFloat16CooperativeMatrix\s*=\s*true\b', block, re.M))
 
 
+def identity_scale_capable(executable):
+    """The exact multiply-by-one elision is safe for any patched Vulkan route."""
+    native = _native_runtime()
+    if (platform.system() not in {"Windows", "Linux"}
+            or os.getenv("SMARTAI_MEDIA_NATIVE_CONSERVATIVE") == "1"
+            or os.getenv("SMARTAI_GGUF_MEDIA_DIR")):
+        return False
+    try:
+        receipt = json.loads((Path(executable).parent / native.RECEIPT_NAME).read_text(encoding="utf-8"))
+        backend = native.native_backend_arguments(executable)
+        return (receipt.get("backend") == "vulkan"
+                and receipt.get("identity_scale") == "identity-scale-v1"
+                and len(backend) == 2 and bool(re.fullmatch(r"vulkan\d+", backend[1], re.I)))
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+
+
 def xe_unmasked_attention_capable(executable, *, cancel_event=None):
     """Enable only a patched Vulkan bundle on the actual selected compatible Xe2 GPU."""
     native = _native_runtime()

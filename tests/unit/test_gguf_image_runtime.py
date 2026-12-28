@@ -447,3 +447,27 @@ def test_xe_mask_patch_refuses_unknown_source(tmp_path):
     with pytest.raises(RuntimeError, match="Unexpected pinned GGML"):
         builder._apply_xe_mask_patch(tmp_path)
     assert file.read_bytes() == builder._XE_MASK_ANCHOR
+
+
+def test_identity_scale_env_is_per_process(monkeypatch):
+    monkeypatch.setenv("SMARTAI_MEDIA_IDENTITY_SCALE","1")
+    command = [sys.executable, "-c", "import os; print(os.environ.get('SMARTAI_MEDIA_IDENTITY_SCALE', 'off'))"]
+    assert "off" in runtime.run_gguf_media_command(command, timeout=10)
+    assert "1" in runtime.run_gguf_media_command(command, timeout=10, identity_scale=True)
+
+
+def test_identity_scale_opt_in_and_exact_fallback(selected,native_fixture,tmp_path,monkeypatch):
+    from core import native_media_backends
+    monkeypatch.setattr(native_media_backends,"identity_scale_capable",lambda *_a, **_k:True)
+    attempts=[]
+    original=runtime.run_gguf_media_command
+    def execute(argv,**kwargs):
+        attempts.append(([str(a) for a in argv],kwargs.get("identity_scale",False)))
+        if kwargs.get("identity_scale"):
+            raise RuntimeError("simulated optimized graph failure")
+        return original(argv,**kwargs)
+    monkeypatch.setattr(runtime,"run_gguf_media_command",execute)
+    result=runtime.generate_gguf_image(selected,"same prompt",tmp_path/"identity-fallback.png",width=64,height=64,steps=4,seed=23)
+    assert result["status"]=="success"
+    assert len(attempts)==2 and attempts[0][0]==attempts[1][0]
+    assert attempts[0][1] and not attempts[1][1]

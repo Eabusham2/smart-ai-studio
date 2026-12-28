@@ -99,7 +99,7 @@ def _stop_process(process):
 
 
 def run_gguf_media_command(command, *, cancel_event=None, progress_callback=None, preview_poll=None,
-                           cwd=None, label="Native media generation", timeout=None, xe_unmasked_attention=False):
+                           cwd=None, label="Native media generation", timeout=None, xe_unmasked_attention=False, identity_scale=False):
     """Run an owned native process, including cancellable video encoding.
 
     Progress is read from the actual CLI step counter. Stage resets cannot move
@@ -112,6 +112,9 @@ def run_gguf_media_command(command, *, cancel_event=None, progress_callback=None
     env.pop("SMARTAI_XE_UNMASKED_ATTENTION", None)
     if xe_unmasked_attention:
         env["SMARTAI_XE_UNMASKED_ATTENTION"] = "1"
+    env.pop("SMARTAI_MEDIA_IDENTITY_SCALE", None)
+    if identity_scale:
+        env["SMARTAI_MEDIA_IDENTITY_SCALE"] = "1"
     if Path(command[0]).parent.name in {"gguf-media-cuda", "recurrent-media-cuda"}:
         from accelerator_runtime import cuda_runtime_env
         env = cuda_runtime_env(Path(__file__).resolve().parents[1], env)
@@ -454,9 +457,10 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
             command.extend(["--preview", "proj", "--preview-path", snapshot, "--preview-interval", "1"])
             preview_poll = ImageSnapshot(snapshot, preview_callback).poll
         _notify(progress_callback, 0.03, "Loading the selected GGUF image components")
-        def execute(argv, *, xe_attention=False):
+        def execute(argv, *, xe_attention=False, skip_identity_scale=False):
             run_gguf_media_command(argv, cancel_event=cancel_event,
                                    **({"xe_unmasked_attention": True} if xe_attention else {}),
+                                   **({"identity_scale": True} if skip_identity_scale else {}),
                                    **({"preview_poll": preview_poll} if preview_poll else {}),
                                    progress_callback=lambda value, text: _notify(progress_callback, 0.04 + value * 0.91, text),
                                    label="GGUF image generation", timeout=None)
@@ -468,22 +472,24 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
                 if check.size != (width, height):
                     raise RuntimeError("The native image runtime returned an unexpected image size.")
         from core.native_media_backends import (image_tuning_arguments, image_tuning_fallback_arguments,
-                                                xe_unmasked_attention_capable)
+                                                xe_unmasked_attention_capable, identity_scale_capable)
         tuning = image_tuning_arguments(executable, architecture, width, height, cancel_event=cancel_event)
         xe_attention = recurrent_passes == 1 and xe_unmasked_attention_capable(executable, cancel_event=cancel_event)
+        skip_identity_scale = recurrent_passes == 1 and identity_scale_capable(executable)
         if xe_attention and qwen_21 and "--flash-attn" not in tuning:
             tuning = [*tuning, "--flash-attn", "on"]
         try:
             try:
-                execute([*command, *tuning], xe_attention=xe_attention)
+                execute([*command, *tuning], xe_attention=xe_attention,
+                        skip_identity_scale=skip_identity_scale)
             except GGUFMediaCancelled:
                 raise
             except (RuntimeError, OSError):
-                if not xe_attention:
+                if not (xe_attention or skip_identity_scale):
                     raise
                 _check_cancelled(cancel_event)
                 generated.unlink(missing_ok=True)
-                _notify(progress_callback, 0.04, "Xe attention failed; retrying the original attention kernel")
+                _notify(progress_callback, 0.04, "Optimized Vulkan graph failed; retrying the original graph")
                 execute([*command, *tuning])
         except GGUFMediaCancelled:
             raise
