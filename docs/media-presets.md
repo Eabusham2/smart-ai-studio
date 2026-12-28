@@ -133,12 +133,19 @@ GPU computations may differ slightly in floating-point rounding.
   automatic kernel selection. On the matching native Vulkan path on Windows and
   Linux, large Qwen Image 2.1 images (at least 1024×1024-equivalent area, both
   sides at least 640 pixels) also use direct VAE convolution with overlapping
-  640-pixel spatial tiles. The final image dimensions, model, precision and
-  sampling settings are unchanged; tiled decoding may have slight numerical
-  differences. The original route remains the retry fallback. In a matched
-  1024×1024 Arc 140V Windows test of the pinned 400a530 runtime, total time
-  fell from 296.93 to 268.56 s, VAE time from 50.61 to 21.54 s, and its
-  reported CPU workspace from 8641 MiB to 0 MiB (57.57 dB image PSNR).
+  640-pixel spatial tiles when the selected GPU's capabilities are unknown
+  or limited. For the tested 1024×1024 shape, a runtime reporting real BF16
+  plus an unambiguous Vulkan capability report (BF16 cooperative matrix,
+  at least 4 GiB minus four bytes of storage-buffer binding range) selects
+  full-frame VAE first, then tiled decode, then the original route on failure.
+  Larger or differently shaped outputs keep the tiled profile. The final
+  image dimensions, model, precision and sampling settings are unchanged;
+  tiled decoding may have slight numerical differences. Across matched
+  Arc 140V Windows tests of pinned 400a530, old-driver full/tiled took
+  296.93/268.56 s and 50.61/21.54 s to decode; on driver 101.9261 the
+  warm full/tiled runs took 254.69/262.35 s and 15.53/21.27 s to decode,
+  with 1/0 MiB reported CPU VAE workspace (57.51 dB full/tiled PSNR).
+  Native Vulkan BF16 remains automatic for every supported model and GPU.
   These measurements are specific to the tested hardware/model; Wan GGUF
   video keeps its existing VAE tiling, and other media paths remain unchanged.
   A separately built exact-revision SYCL media bundle can be tested by setting

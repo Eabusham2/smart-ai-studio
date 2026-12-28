@@ -109,3 +109,32 @@ def test_replaced_runtime_is_not_retained_after_original_fallback(monkeypatch):
     event.set()
     with pytest.raises(native.GGUFMediaCancelled):
         backends.select_runtime(original=original, cancel_event=event)
+
+@pytest.mark.parametrize("system", ["Windows", "Linux"])
+@pytest.mark.parametrize("bf16,cap,coop,other_device,expected_full", [
+    (1, 4294967292, True, False, True),
+    (0, 4294967292, True, False, False),
+    (1, 1073741820, True, False, False),
+    (1, 4294967292, False, False, False),
+    (1, 4294967292, True, True, False),
+])
+def test_arc_decode_profile_uses_verified_selected_gpu_capabilities(
+        monkeypatch, system, bf16, cap, coop, other_device, expected_full):
+    monkeypatch.setattr(backends.platform, "system", lambda: system)
+    monkeypatch.delenv("SMARTAI_MEDIA_NATIVE_CONSERVATIVE", raising=False)
+    monkeypatch.delenv("SMARTAI_GGUF_MEDIA_DIR", raising=False)
+    monkeypatch.setattr(backends, "_DEVICE_LISTINGS", {})
+    description = "Intel(R) Arc(TM) 140V GPU (16GB)"
+    monkeypatch.setattr(native, "native_backend_arguments", lambda _: ["--backend", "vulkan0"])
+    monkeypatch.setattr(native, "run_gguf_media_command", lambda *a, **k:
+        f"ggml_vulkan: 0 = {description} (Intel Corporation) | bf16: {bf16} | matrix cores: KHR_coopmat\n"
+        f"Vulkan0\t{description}")
+    report = ("GPU0:\n\tdeviceName = " + ("Other GPU" if other_device else description)
+        + f"\n\tmaxStorageBufferRange = {cap}\n\tshaderBFloat16Type = true\n"
+        + f"\tshaderBFloat16CooperativeMatrix = {str(coop).lower()}\n"
+        + "GPU1:\n\tdeviceName = Microsoft Direct3D12\n\tmaxStorageBufferRange = 134217728\n")
+    monkeypatch.setattr(backends, "_vulkaninfo_text", lambda: report, raising=False)
+    args = backends.image_tuning_arguments("sd-cli", "qwen_image_2_1", 1024, 1024)
+    assert ("--vae-tiling" not in args) == expected_full
+    assert args[:2] == ["--flash-attn", "on"]
+    assert "--vae-tiling" in backends.image_tuning_arguments("sd-cli", "qwen_image_2_1", 1536, 1024)

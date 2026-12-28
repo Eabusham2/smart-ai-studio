@@ -389,3 +389,26 @@ def test_tuned_image_failure_retries_exact_original_command(selected,native_fixt
     result=runtime.generate_gguf_image(selected,'same prompt',tmp_path/'retry.png',width=64,height=64,steps=4,seed=23)
     assert result['status']=='success'
     assert len(attempts)==2 and attempts[0][:-len(tuning)]==attempts[1]
+
+
+def test_full_frame_profile_failure_tries_tiled_before_original(selected,native_fixture,tmp_path,monkeypatch):
+    from core import native_media_backends
+    monkeypatch.setattr(native_media_backends,"image_tuning_arguments",lambda *a,**k:["--flash-attn","on"])
+    # Simulate the exact tested Qwen profile without allocating real models.
+    monkeypatch.setattr(native_media_backends,"image_tuning_fallback_arguments",lambda *a, **k:[
+        "--flash-attn","on","--conv-direct","auto,vae=on","--vae-tiling",
+        "--vae-tile-size","640","--vae-tile-overlap","0.4"],raising=False)
+    attempts=[]
+    original=runtime.run_gguf_media_command
+    def run(argv, **kwargs):
+        attempts.append([str(v) for v in argv])
+        if "--flash-attn" in argv and "--vae-tiling" not in argv:
+            raise RuntimeError("full VAE allocation failed")
+        if "--vae-tiling" in argv:
+            return original(argv[:-9],**kwargs)
+        return original(argv,**kwargs)
+    monkeypatch.setattr(runtime,"run_gguf_media_command",run)
+    result=runtime.generate_gguf_image(selected,"same prompt",tmp_path/"retry-tile.png",width=64,height=64,steps=4,seed=23)
+    assert result["status"]=="success"
+    assert len(attempts)==2 and "--vae-tiling" in attempts[1]
+    assert attempts[0][:-2]==attempts[1][:-9]

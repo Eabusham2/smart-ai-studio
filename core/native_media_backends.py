@@ -17,6 +17,7 @@ import platform
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import time
 import threading
@@ -257,6 +258,61 @@ def original_command(command, executable):
 
 
 _DEVICE_LISTINGS = {}
+_ARC_TILED_VAE = ('--conv-direct','auto,vae=on','--vae-tiling',
+                  '--vae-tile-size','640','--vae-tile-overlap','0.4')
+
+
+def _vulkaninfo_text():
+    """Use the platform Vulkan query, if installed; absence is not a failure."""
+    if platform.system() == 'Windows':
+        candidate = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'vulkaninfo.exe'
+        executable = str(candidate) if candidate.is_file() else None
+    else:
+        executable = shutil.which('vulkaninfo')
+    if not executable:
+        return ''
+    try:
+        result = subprocess.run([executable], text=True, encoding='utf-8',
+                                errors='replace', capture_output=True, timeout=8,
+                                **({'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)}
+                                   if os.name == 'nt' else {}))
+        return result.stdout if result.returncode == 0 else ''
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def _full_frame_vae_capable(listing, backend, description):
+    """Require both the selected runtime's BF16 and the exact GPU's binding cap."""
+    index = int(backend.lower().removeprefix('vulkan'))
+    runtime_row = re.search(r'^ggml_vulkan:\s*' + str(index) + r'\s*=\s*'
+                            + re.escape(description.strip()) + r'[^\r\n]*',
+                            listing, re.M | re.I)
+    if not runtime_row or not re.search(r'\bbf16:\s*1\b', runtime_row.group(0)):
+        return False
+    # Vulkan's ordinal can differ from ggml's filtered device ordinal. Match
+    # the exact name and reject ambiguous identical devices rather than guess.
+    report = _vulkaninfo_text()
+    blocks = re.split(r'^GPU\d+:\s*$', report, flags=re.M)[1:]
+    matching = []
+    for block in blocks:
+        name = re.search(r'^\s*deviceName\s*=\s*([^\r\n]+)', block, re.M)
+        if name and name.group(1).strip().casefold() == description.strip().casefold():
+            matching.append(block)
+    if len(matching) != 1:
+        return False
+    block = matching[0]
+    cap = re.search(r'^\s*maxStorageBufferRange\s*=\s*(0x[0-9a-fA-F]+|[0-9]+)\b', block, re.M)
+    return bool(cap and int(cap.group(1), 0) >= 2**32 - 4
+                and re.search(r'^\s*shaderBFloat16Type\s*=\s*true\b', block, re.M)
+                and re.search(r'^\s*shaderBFloat16CooperativeMatrix\s*=\s*true\b', block, re.M))
+
+
+def image_tuning_fallback_arguments(tuning, architecture, width, height):
+    """If the measured full-frame profile fails, first retry the tiled GPU path."""
+    if (tuning == ['--flash-attn','on'] and architecture == 'qwen_image_2_1'
+            and (int(width), int(height)) == (1024, 1024)):
+        return [*tuning, *_ARC_TILED_VAE]
+    return []
 
 
 def image_tuning_arguments(executable, architecture, width, height, *, cancel_event=None):
@@ -271,8 +327,10 @@ def image_tuning_arguments(executable, architecture, width, height, *, cancel_ev
     binding range at large resolutions. Spatially tiled decode avoids
     that CPU spill without constraining model/VRAM size or changing the
     diffusion schedule. The overlap keeps tile seams negligible. Keep
-    full-frame decode for small/very narrow images and the original
-    untuned retry if the selected runtime rejects the profile.
+    full-frame decode for small/very narrow images. For the exact measured
+    1024-square case, native BF16 plus a verified four-GiB binding range
+    allows faster full-frame decode. Unknown capabilities or larger images
+    keep tiling, and failed full decode retries tiles before the original.
     """
     native = _native_runtime()
     if (architecture != 'qwen_image_2_1' or int(width) * int(height) < 1024**2
@@ -295,8 +353,11 @@ def image_tuning_arguments(executable, architecture, width, height, *, cancel_ev
                     r'\b(?:130V|140V|Lunar Lake|LNL)\b',description,re.I):
                 args = ['--flash-attn','on']
                 if min(int(width), int(height)) >= 640:
-                    args += ['--conv-direct','auto,vae=on','--vae-tiling',
-                             '--vae-tile-size','640','--vae-tile-overlap','0.4']
+                    if ((int(width), int(height)) == (1024,1024)
+                            and _full_frame_vae_capable(_DEVICE_LISTINGS[key], backend[1], description)):
+                        native._check_cancelled(cancel_event)
+                        return args
+                    args += _ARC_TILED_VAE
                 return args
     except native.GGUFMediaCancelled:
         raise

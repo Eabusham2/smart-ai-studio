@@ -463,7 +463,7 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
             with Image.open(generated) as check:
                 if check.size != (width, height):
                     raise RuntimeError("The native image runtime returned an unexpected image size.")
-        from core.native_media_backends import image_tuning_arguments
+        from core.native_media_backends import image_tuning_arguments, image_tuning_fallback_arguments
         tuning = image_tuning_arguments(executable, architecture, width, height, cancel_event=cancel_event)
         try:
             execute([*command, *tuning])
@@ -476,12 +476,27 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
             generated.unlink(missing_ok=True)
             if recurrent_passes != 1:
                 receipt.unlink(missing_ok=True)
-            _notify(progress_callback, 0.04, "Optimized media path failed; retrying the verified original runtime")
-            if alternative:
-                from core.native_media_backends import original_command
-                executable = ensure_sd_cpp_runtime(progress_callback=progress_callback, cancel_event=cancel_event)
-                command = original_command(command, executable)
-            execute(command)
+            fallback = image_tuning_fallback_arguments(tuning, architecture, width, height)
+            tiled_success = False
+            if fallback and not alternative:
+                _notify(progress_callback, 0.04, "Full-frame GPU decode failed; retrying tiled GPU decode")
+                try:
+                    execute([*command, *fallback])
+                    tiled_success = True
+                except GGUFMediaCancelled:
+                    raise
+                except (RuntimeError, OSError):
+                    _check_cancelled(cancel_event)
+                    generated.unlink(missing_ok=True)
+                    if recurrent_passes != 1:
+                        receipt.unlink(missing_ok=True)
+            if not tiled_success:
+                _notify(progress_callback, 0.04, "Optimized media path failed; retrying the verified original runtime")
+                if alternative:
+                    from core.native_media_backends import original_command
+                    executable = ensure_sd_cpp_runtime(progress_callback=progress_callback, cancel_event=cancel_event)
+                    command = original_command(command, executable)
+                execute(command)
         _check_cancelled(cancel_event)
         if recurrent_passes != 1:
             depth = recurrent_depth_native_media.read_execution(receipt, architecture, recurrent_passes)
