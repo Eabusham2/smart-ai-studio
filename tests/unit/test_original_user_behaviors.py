@@ -15,10 +15,11 @@ from core.best_work import stream_best_work
 # Body hashes captured from d3cead010685a04c95e97b2469c07fa3de627156.
 # Renaming a function for explicit selection does not alter its algorithm.
 # The legacy handoff hash advances only for the explicitly requested v2.3.11
-# durable selected tool/context exchange and display boundaries. The original
-# awake-learning and export body hashes remain unchanged.
+# durable selected tool/context exchange and display boundaries, and v2.3.14's
+# exact generated-image handoff to a compatible OpenVINO VLM. The original
+# selection, awake-learning, and export algorithms remain unchanged.
 BASELINE_BODIES = [
-    ('core/best_work.py', 'stream_best_work_legacy', '397f50d1bc446f96e2f63b71d33e04ebbe470a069f765e631150d1796d094055'),
+    ('core/best_work.py', 'stream_best_work_legacy', 'ca72d0ea16fefeff90361186330c96c0d16db009a2b5d1329050835c41eafd59'),
     ('core/awake_auto_hook.py', '_apply_legacy_awake_learning', '9cad1b566c13f65ddd8353b4ca38f59df7060abb9001120e773e57a22cef879d'),
     ('app_gui.py', '_on_export_chat_button', '5ff33aaebc47ab67a141c8e310ab8efacf00811dcf69f4cd31780ba4010b248f'),
 ]
@@ -149,3 +150,43 @@ def test_legacy_media_result_presented_once_with_text_fallback(presented):
     assert ("Calling media_generate" in answer) is (not presented)
     assert ("image.png" in answer) is (not presented)
     assert "image.png" in ctrl.app.engine.contexts[1][1][-1]["content"]
+
+
+@pytest.mark.parametrize("routed", [False, True])
+@pytest.mark.parametrize("vlm", [False, True])
+def test_selected_media_handoff_only_attaches_authorized_pixels(tmp_path, routed, vlm):
+    """Preserve legacy routing and exact tool text while giving a VLM its image."""
+    from core.best_work import stream_best_work_legacy, continue_selected_best_work
+    from core.media_orchestrator import MediaController
+    from PIL import Image
+
+    image = tmp_path / "generated.png"
+    Image.new("RGB", (4, 4), "red").save(image)
+    artifact = {"kind": "image", "path": str(image), "artifact_id": "generated"}
+    unauthorized = {"kind": "image", "path": str(tmp_path / "other.png")}
+    result = {"status": "success", "candidates": [artifact, unauthorized]}
+    call = '<media_call>{"name":"media_generate","arguments":{"kind":"image","prompt":"red square"}}</media_call>'
+    engine = SimpleNamespace(is_model_loaded=True, controller_backend=SimpleNamespace(
+        model_info={"npu_format": "openvino_vlm"} if vlm else {}))
+    histories, calls = [], []
+    def stream(prompt, history=None, cancel_event=None):
+        histories.append(list(history))
+        yield call if len(histories) == 1 else "Done."
+    def solve(prompt, history=None, **kwargs):
+        histories.append(list(history))
+        return "Done.", {}
+    engine.stream_solve, engine.solve = stream, solve
+    controller = SimpleNamespace(app=SimpleNamespace(engine=engine),
+        _archived_media=lambda: [artifact], call=lambda name, args, **kwargs: (calls.append(name) or result))
+    controller._uses_direct_image_history = lambda: MediaController._uses_direct_image_history(controller)
+    controller.append_direct_generated_images = lambda history, outcome: MediaController.append_direct_generated_images(controller, history, outcome)
+    if routed:
+        response = continue_selected_best_work(controller, prompt="Make an image", history=[],
+            answer=call, metadata={}, branch_count=1)
+    else:
+        response = stream_best_work_legacy(controller, "Make an image")
+    assert "".join(response).endswith("Done.") and calls == ["media_generate"]
+    continued = histories[-1]
+    assert any(row.get("role") == "assistant" and call in row.get("content", "") for row in continued)
+    assert any(row.get("tool_context_only") and json.dumps(result, ensure_ascii=False) in row["content"] for row in continued)
+    assert [row["media"] for row in continued if "media" in row] == ([artifact] if vlm else [])
