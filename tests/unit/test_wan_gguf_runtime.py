@@ -9,6 +9,7 @@ import types
 import pytest
 
 from core import wan_gguf_runtime as runtime
+from core import gguf_image_runtime as native_runtime
 
 
 @pytest.fixture
@@ -53,6 +54,8 @@ def _stub_native(monkeypatch, run):
         return Path("/fixture runtime/sd-cli")
 
     monkeypatch.setitem(sys.modules, "core.gguf_image_runtime", types.SimpleNamespace(
+        RECEIPT_NAME=native_runtime.RECEIPT_NAME,
+        GGUFMediaCancelled=native_runtime.GGUFMediaCancelled,
         ensure_gguf_media_runtime=prepare,
         native_backend_arguments=lambda executable: [],
         run_gguf_media_command=run,
@@ -202,3 +205,13 @@ def test_cancel_after_native_generation_prevents_encoding_or_replacing_output(se
     assert result["status"] == "error" and "cancelled" in result["error"]
     assert len(calls) == 1 and output.read_bytes() == b"original"
     assert not list(tmp_path.glob(".smartai-wan-*"))
+
+
+def test_wan_mock_runtime_without_vulkan_receipt_is_a_safe_linux_fallback(monkeypatch):
+    from core import native_media_backends as backends
+    _stub_native(monkeypatch, lambda *_args, **_kwargs: pytest.fail('Unexpected native capability probe'))
+    monkeypatch.setattr(backends, 'platform', types.SimpleNamespace(system=lambda: 'Linux'))
+    executable = Path('/fixture runtime/sd-cli')
+    assert not backends.xe_unmasked_attention_capable(executable)
+    assert not backends.identity_scale_capable(executable)
+    assert not backends.xe_quant_tile_capable(executable)
