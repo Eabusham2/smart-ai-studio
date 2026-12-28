@@ -144,6 +144,69 @@ def _apply_xe_mask_patch(source):
     path.write_bytes(patched)
 
 
+_XE_QUANT_TILE_ID = "xe2-quant-wide-v1"
+_XE_QUANT_TILE_ORIGINAL_SHA = "0bf4f073d1cee726e37eec7c8031fa1ea95524634197ef7858a29abccd291e97"
+_XE_QUANT_TILE_PATCHED_SHA = "c289647032a3259c40cf762264745e5e9b093fcdc7f42b34d17d3c2381323c83"
+_XE_QUANT_TILE_ANCHOR = br'''            spec_fn_t qs = [&, type_a=key.type_a](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec_quant(wt, a, (uint32_t)type_a); };
+            auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
+'''
+_XE_QUANT_TILE_INSERT = br'''            if (device->architecture == INTEL_XE2 && device->uma && !key.mul_mat_id &&
+                (key.type_a == GGML_TYPE_Q4_K || key.type_a == GGML_TYPE_Q6_K) &&
+                getenv("SMARTAI_XE_FP16_TILE_EXPERIMENT") &&
+                std::string(getenv("SMARTAI_XE_FP16_TILE_EXPERIMENT")) == "256x128" && !tc.empty() &&
+                tc.back().wg_denoms[0] == 128 && tc.back().wg_denoms[1] == 256) {
+                auto wide = tc.back();
+                wide.warptile[1] = 256;
+                wide.warptile[2] = 128;
+                wide.wg_denoms = {256, 128, 1};
+                if (ggml_vk_matmul_shmem_support(device, wide.warptile, false, key.type_a)) {
+                    tc.push_back(wide);
+                    std::cerr << "XE_FP16_NARROW_TILE_REGISTERED" << std::endl;
+                }
+            }
+'''
+_XE_TILE_SELECT_ANCHOR = br'''        device->matmul_tile_selector = [](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t /*shader_core_count*/,
+                                          const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
+            if (configs.size() <= 1) return 0;
+            for (uint32_t i = 0; i < configs.size(); ++i) {
+                if (configs[i].narrow_n_max != 0 && n <= configs[i].narrow_n_max) return i;
+            }
+            uint32_t last = (uint32_t)configs.size() - 1;
+            while (last > 0 && configs[last].narrow_n_max != 0) --last;
+'''
+_XE_TILE_SELECT_INSERT = br'''        device->matmul_tile_selector = [xe2 = device->architecture == INTEL_XE2 && device->uma](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t /*shader_core_count*/,
+                                          const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
+            if (configs.size() <= 1) return 0;
+            for (uint32_t i = 0; i < configs.size(); ++i) {
+                if (configs[i].narrow_n_max != 0 && n <= configs[i].narrow_n_max) return i;
+            }
+            const auto is_wide = [&](uint32_t i) {
+                return xe2 && configs[i].narrow_n_max == 0 &&
+                    configs[i].unaligned->wg_denoms[0] == 256 && configs[i].unaligned->wg_denoms[1] == 128;
+            };
+            if ((m == 4096 || m == 12288) && (n == 4096 || n == 4119)) {
+                for (uint32_t i = 0; i < configs.size(); ++i) {
+                    if (is_wide(i)) return i;
+                }
+            }
+            uint32_t last = (uint32_t)configs.size() - 1;
+            while (last > 0 && (configs[last].narrow_n_max != 0 || is_wide(last))) --last;
+'''
+
+
+def _apply_xe_quant_tile_patch(source):
+    path = source / "ggml/src/ggml-vulkan/ggml-vulkan.cpp"
+    data = path.read_bytes()
+    if (hashlib.sha256(data).hexdigest() != _XE_QUANT_TILE_ORIGINAL_SHA
+            or data.count(_XE_QUANT_TILE_ANCHOR) != 1 or data.count(_XE_TILE_SELECT_ANCHOR) != 1):
+        raise RuntimeError("Unexpected pinned Vulkan input for Xe2 quantized tiles")
+    patched = data.replace(_XE_QUANT_TILE_ANCHOR, _XE_QUANT_TILE_ANCHOR + _XE_QUANT_TILE_INSERT)
+    patched = patched.replace(_XE_TILE_SELECT_ANCHOR, _XE_TILE_SELECT_INSERT)
+    if hashlib.sha256(patched).hexdigest() != _XE_QUANT_TILE_PATCHED_SHA:
+        raise RuntimeError("Unexpected Xe2 quantized tile source digest")
+    path.write_bytes(patched)
+
+
 def _vulkan_sdk_available():
     # This GGML revision uses these Vulkan extension structures without header
     # guards. In particular Ubuntu 22.04's 1.3.204 headers cannot compile it.
@@ -263,6 +326,8 @@ def _bundle_build_outputs(source, build, destination, backend):
         if backend == "vulkan" and _sha256(source / "ggml/src/ggml.c") == _XE_MASK_PATCHED_SHA:
             receipt["xe_unmasked_attention"] = _XE_MASK_ID
             receipt["identity_scale"] = _IDENTITY_SCALE_ID
+            if _sha256(source / "ggml/src/ggml-vulkan/ggml-vulkan.cpp") == _XE_QUANT_TILE_PATCHED_SHA:
+                receipt["xe_quant_tile"] = _XE_QUANT_TILE_ID
         (stage / RECEIPT_NAME).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         validate_runtime_bundle(stage)
         if destination.exists():
@@ -280,7 +345,8 @@ def build_runtime(destination, *, backend="auto", work_dir=None, jobs=2, cmake=N
         if receipt.get("backend") != selected:
             raise RuntimeError("The existing native media bundle uses a different build backend.")
         if selected == "vulkan" and (receipt.get("xe_unmasked_attention") != _XE_MASK_ID
-                                      or receipt.get("identity_scale") != _IDENTITY_SCALE_ID):
+                                      or receipt.get("identity_scale") != _IDENTITY_SCALE_ID
+                                      or receipt.get("xe_quant_tile") != _XE_QUANT_TILE_ID):
             raise RuntimeError("Existing Vulkan bundle predates the Xe attention patch.")
         if selected != "cuda":
             probe_sd_cpp_runtime(executable)
@@ -294,12 +360,13 @@ def build_runtime(destination, *, backend="auto", work_dir=None, jobs=2, cmake=N
     def compile_in(work):
         work.mkdir(parents=True, exist_ok=True)
         source = work / ("source-cuda" if selected == "cuda" else
-                         "source-vulkan-xe-v2" if selected == "vulkan" else "source")
+                         "source-vulkan-xe-v3" if selected == "vulkan" else "source")
         source_marker = source / ".smartai-source.json"
         contract = [list(item) for item in media_source_archives(selected)]
         if selected == "vulkan":
             contract.append(["patch", _XE_MASK_ID, hashlib.sha256(_XE_MASK_INSERT).hexdigest()])
             contract.append(["patch", _IDENTITY_SCALE_ID, hashlib.sha256(_IDENTITY_SCALE_INSERT).hexdigest()])
+            contract.append(["patch", _XE_QUANT_TILE_ID, _XE_QUANT_TILE_PATCHED_SHA])
         if source.exists():
             if not source_marker.is_file() or json.loads(source_marker.read_text()) != contract:
                 raise RuntimeError("The build source directory contains an unrecognized checkout.")
@@ -307,10 +374,12 @@ def build_runtime(destination, *, backend="auto", work_dir=None, jobs=2, cmake=N
             _materialize_media_sources(work, source, selected)
             if selected == "vulkan":
                 _apply_xe_mask_patch(source)
+                _apply_xe_quant_tile_patch(source)
             source_marker.write_text(json.dumps(contract), encoding="utf-8")
-        if selected == "vulkan" and _sha256(source / "ggml/src/ggml.c") != _XE_MASK_PATCHED_SHA:
+        if selected == "vulkan" and (_sha256(source / "ggml/src/ggml.c") != _XE_MASK_PATCHED_SHA
+                                      or _sha256(source / "ggml/src/ggml-vulkan/ggml-vulkan.cpp") != _XE_QUANT_TILE_PATCHED_SHA):
             raise RuntimeError("Cached patched Vulkan source failed SHA-256 verification.")
-        build = work / ("build-vulkan-xe-v2" if selected == "vulkan" else "build-" + selected)
+        build = work / ("build-vulkan-xe-v3" if selected == "vulkan" else "build-" + selected)
         command = _configure_command(str(cmake), source, build, selected)
         print("Configuring pinned native media runtime:", " ".join(command), flush=True)
         subprocess.run(command, check=True)

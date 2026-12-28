@@ -184,3 +184,15 @@ def test_identity_scale_all_compatible_vulkan_devices(monkeypatch, tmp_path, bac
     assert backends.identity_scale_capable(executable) is expected
     monkeypatch.setenv("SMARTAI_MEDIA_NATIVE_CONSERVATIVE", "1")
     assert not backends.identity_scale_capable(executable)
+
+@pytest.mark.parametrize('marker,uma,capable,expected',[
+    ('xe2-quant-wide-v1',1,True,True),('xe2-quant-wide-v1',0,True,False),
+    ('xe2-quant-wide-v1',1,False,False),('',1,True,False),
+])
+def test_xe_quant_tile_requires_integrated_gpu_and_receipt(monkeypatch,tmp_path,marker,uma,capable,expected):
+    executable=tmp_path/'sd-cli'
+    (tmp_path/native.RECEIPT_NAME).write_text(json.dumps({'backend':'vulkan','xe_quant_tile':marker}))
+    monkeypatch.setattr(backends,'xe_unmasked_attention_capable',lambda *a,**k:capable)
+    monkeypatch.setattr(native,'native_backend_arguments',lambda _:['--backend','vulkan0'])
+    monkeypatch.setattr(backends,'_DEVICE_LISTINGS',{str(executable.absolute()):f'ggml_vulkan: 0 = Intel Arc 140V | uma: {uma} | fp16: 1'})
+    assert backends.xe_quant_tile_capable(executable) is expected

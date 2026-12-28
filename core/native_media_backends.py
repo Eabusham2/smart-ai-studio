@@ -382,6 +382,25 @@ def xe_unmasked_attention_capable(executable, *, cancel_event=None):
         return False
 
 
+def xe_quant_tile_capable(executable, *, cancel_event=None):
+    """Only the checked, integrated Xe2 Vulkan route can opt into wide quant tiles."""
+    native = _native_runtime()
+    try:
+        receipt = json.loads((Path(executable).parent / native.RECEIPT_NAME).read_text(encoding="utf-8"))
+        if receipt.get("xe_quant_tile") != "xe2-quant-wide-v1":
+            return False
+        if not xe_unmasked_attention_capable(executable, cancel_event=cancel_event):
+            return False
+        backend = native.native_backend_arguments(executable)
+        index = int(backend[1].lower().removeprefix("vulkan"))
+        listing = _DEVICE_LISTINGS.get(str(Path(executable).absolute()), "")
+        return bool(re.search(r"^ggml_vulkan:\s*" + str(index) + r"\s*=.*\buma:\s*1\b", listing, re.M | re.I))
+    except native.GGUFMediaCancelled:
+        raise
+    except (RuntimeError, OSError, ValueError, TypeError, IndexError):
+        return False
+
+
 def image_tuning_fallback_arguments(tuning, architecture, width, height):
     """If the measured full-frame profile fails, first retry the tiled GPU path."""
     if (tuning == ['--flash-attn','on'] and architecture == 'qwen_image_2_1'

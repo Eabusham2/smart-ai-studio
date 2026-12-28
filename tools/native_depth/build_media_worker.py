@@ -45,7 +45,7 @@ def _legacy_pro_media_key():
     inputs = {
         HERE / "patch_media_runtime.py": "2fb5d0042a4059400b7801ce8f6a3f36cca028aa708ccb839cbe158b252a3d9e",
         HERE / "media-depth.hpp": "aaf02457be5c862e562c33195cef346d49bc11cae090a561a2d842fa1e51711b",
-        Path(ordinary.__file__): "f6537c577d4d77db7134a93f08a407890fef6a3cac2dbd93d3a1565804f39212",
+        Path(ordinary.__file__): "89cfb0601c27212495e86e3c7b8d455d3ee60bdc158e623fe28b5567ba6c700e",
     }
     if any(hashlib.sha256(path.read_text(encoding="utf-8").encode()).hexdigest() != digest for path, digest in inputs.items()):
         return None

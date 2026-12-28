@@ -455,7 +455,7 @@ jobs:
               // The exact validator-only change accepts the original receipt
               // under the same reviewed source digests, never arbitrary keys.
               const digest=require('crypto').createHash('sha256').update(await readBlob(mediaBuilder.sha)).digest('hex');
-              mediaBuilder.sha=['7ab6a3ee496d0dd4a86982a736f8d480c51eef8ddf6af2901c945dfc6911c26b','54e9f8b64d43e57ef6802f88cc6eb4daa44ca96fb4da0350d9338e963c5c0210'].includes(digest)?'7ab6a3ee496d0dd4a86982a736f8d480c51eef8ddf6af2901c945dfc6911c26b':digest;
+              mediaBuilder.sha=['7ab6a3ee496d0dd4a86982a736f8d480c51eef8ddf6af2901c945dfc6911c26b','54e9f8b64d43e57ef6802f88cc6eb4daa44ca96fb4da0350d9338e963c5c0210','2bae5070949366902f332c9bcb019f06a47c49ba56f51646a3f0206a46b4db85'].includes(digest)?'7ab6a3ee496d0dd4a86982a736f8d480c51eef8ddf6af2901c945dfc6911c26b':digest;
               return {text,media:JSON.stringify([definition(src,groups.media.job),compiled,depthFiles,hash('unaffected-media',await readBlob(media.sha))])};
             }
             try {

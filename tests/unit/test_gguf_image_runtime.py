@@ -471,3 +471,30 @@ def test_identity_scale_opt_in_and_exact_fallback(selected,native_fixture,tmp_pa
     assert result["status"]=="success"
     assert len(attempts)==2 and attempts[0][0]==attempts[1][0]
     assert attempts[0][1] and not attempts[1][1]
+
+
+def test_xe_quant_tile_env_and_unknown_source(monkeypatch,tmp_path):
+    monkeypatch.setenv('SMARTAI_XE_FP16_TILE_EXPERIMENT','256x128')
+    command=[sys.executable,'-c',"import os; print(os.environ.get('SMARTAI_XE_FP16_TILE_EXPERIMENT','off'))"]
+    assert 'off' in runtime.run_gguf_media_command(command,timeout=10)
+    assert '256x128' in runtime.run_gguf_media_command(command,timeout=10,xe_quant_tile=True)
+    source=tmp_path/'ggml/src/ggml-vulkan'; source.mkdir(parents=True)
+    file=source/'ggml-vulkan.cpp'; file.write_bytes(builder._XE_QUANT_TILE_ANCHOR)
+    with pytest.raises(RuntimeError,match='Unexpected pinned Vulkan'):
+        builder._apply_xe_quant_tile_patch(tmp_path)
+    assert file.read_bytes()==builder._XE_QUANT_TILE_ANCHOR
+
+
+def test_xe_quant_tile_failure_restores_exact_generation(selected,native_fixture,tmp_path,monkeypatch):
+    from core import native_media_backends
+    monkeypatch.setattr(native_media_backends,'xe_unmasked_attention_capable',lambda *a,**k:True)
+    monkeypatch.setattr(native_media_backends,'xe_quant_tile_capable',lambda *a,**k:True)
+    attempts=[]; original=runtime.run_gguf_media_command
+    def run(argv,**kwargs):
+        attempts.append(([str(v) for v in argv],kwargs.get('xe_quant_tile',False)))
+        if kwargs.get('xe_quant_tile'): raise RuntimeError('simulated tile failure')
+        return original(argv,**kwargs)
+    monkeypatch.setattr(runtime,'run_gguf_media_command',run)
+    result=runtime.generate_gguf_image(selected,'same prompt',tmp_path/'tile-fallback.png',width=64,height=64,steps=4,seed=23)
+    assert result['status']=='success'
+    assert len(attempts)==2 and attempts[0][0]==attempts[1][0] and attempts[0][1] and not attempts[1][1]
