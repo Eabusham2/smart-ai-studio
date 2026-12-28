@@ -98,7 +98,7 @@ completed model files retain their bytes and timestamps. Interrupted Xet/CAS
 transfers use the shared bounded HTTP recovery path.
 
 The GGUF executable is built from pinned
-[stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp/tree/52491bd9f1fc15281791723bdff13baab7fd6819)
+[stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp/tree/400a53052b71177602590abfb33f8a39829d7d0a)
 sources during native packaging and ships inside both package formats. Users
 do not need a compiler. The LTX and MiniMax private workers use the pinned
 [LTX MLX publisher](https://github.com/dgrauet/ltx-2-mlx/tree/e5db9dd6935d3a2ff00108853d3ccc0f919154f6)

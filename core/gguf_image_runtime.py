@@ -22,13 +22,13 @@ import threading
 import time
 
 
-SD_CPP_COMMIT = "52491bd9f1fc15281791723bdff13baab7fd6819"
-GGML_COMMIT = "eeda9ec48fc84a3df0bb9dcc19ae9053075a2539"
+SD_CPP_COMMIT = "400a53052b71177602590abfb33f8a39829d7d0a"
+GGML_COMMIT = "1b15aef807daf06dd5b1818970f53a1f1855fc73"
 SOURCE_ARCHIVES = (
     ("stable-diffusion", f"https://codeload.github.com/leejet/stable-diffusion.cpp/zip/{SD_CPP_COMMIT}",
-     "843968d07d759acbec66f4a3dccb10c9cc62b8868b7ee866a4edcd1afe51192c"),
+     "ac526edc363de16128058376735242e4513371dae1ddc876bbe585cc44000b51"),
     ("ggml", f"https://codeload.github.com/leejet/ggml/zip/{GGML_COMMIT}",
-     "f2fd29587016cd3525ca25e3f5233ba03c504b723558d89b12913e7956d14f68"),
+     "11b905b7058318d5fab97ec8cb961d3dce73f750e126fc165fb68b8e7e692a35"),
 )
 # Exact gitlink in the pinned stable-diffusion.cpp tree; only CUDA builds need it.
 CUTLASS_COMMIT = "ad7b2f5e84fcfa124cb02b91d5bd26d238c0459e"

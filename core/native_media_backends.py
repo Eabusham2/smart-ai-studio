@@ -27,12 +27,12 @@ def _native_runtime():
     """Resolve the current native runtime without retaining a replaced module."""
     return import_module("core.gguf_image_runtime")
 
-_RELEASE = 'master-1133-52491bd'
+_RELEASE = 'master-1352-400a530'
 _ASSETS = {
-    'Windows': ('sd-master-52491bd-bin-win-rocm-10.1.0-x64.zip', 284965204,
-                '503e7ac062f9fa0233a1670e24c5c7f1eec56dc8dc69119c1492ab8dd56d53db'),
-    'Linux': ('sd-master-52491bd-bin-Linux-Ubuntu-24.04-x86_64-rocm-10.1.0.zip', 323625430,
-              '52d034fdf9778635f5d8ab454efb719d48b9d7f10c5df292c915734894c11cec'),
+    'Windows': ('sd-master-400a530-bin-win-rocm-10.1.0-x64.zip', 124079072,
+                '158885576345388b124c1dc0aed4903c38dae98ca89e02dfbee983d595902447'),
+    'Linux': ('sd-master-400a530-bin-Linux-Ubuntu-24.04-x86_64-rocm-10.1.0.zip', 128843273,
+              'ad89be621224bf44ea556ea6d3601eb7bb8592992cd6c6e19e79f59440e47b2d'),
 }
 _LOCK = threading.RLock()
 _UNAVAILABLE = set()
@@ -41,8 +41,8 @@ _UNAVAILABLE = set()
 def _amd_compatible():
     native = _native_runtime()
     from accelerator_runtime import display_vendors, nvidia_hint
-    if (native.SD_CPP_COMMIT != '52491bd9f1fc15281791723bdff13baab7fd6819'
-            or native.GGML_COMMIT != 'eeda9ec48fc84a3df0bb9dcc19ae9053075a2539'
+    if (native.SD_CPP_COMMIT != '400a53052b71177602590abfb33f8a39829d7d0a'
+            or native.GGML_COMMIT != '1b15aef807daf06dd5b1818970f53a1f1855fc73'
             or native._machine() != 'x86_64' or platform.system() not in _ASSETS):
         return False
     if 'amd' not in display_vendors() or nvidia_hint():

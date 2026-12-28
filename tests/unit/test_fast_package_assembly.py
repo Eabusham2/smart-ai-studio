@@ -58,7 +58,7 @@ const changed=(p.fault==='python_preview'||p.fault==='changed_pin')?'core/gguf_i
 const github={paginate:async(m)=>m===jobsMethod?targets.map((t,i)=>({name:`Portable and Setup (${t}, no models)`,conclusion:p.fault==='failed_package'&&i===0?'failure':'success'})):
 targets.filter((t,i)=>!(p.fault==='missing'&&i===0)).map((t,i)=>({name:'SmartAI-ready-'+t,expired:p.fault==='expired'&&i===0,size_in_bytes:100,expires_at:'2999-01-01T00:00:00Z'})),
 rest:{repos:{compareCommits:async()=>({data:{status:p.fault==='diverged'?'diverged':'ahead',files:[{status:'modified',filename:changed}]}}),
-getContent:async({path,ref})=>({data:{type:'file',encoding:'base64',sha:'c'.repeat(40),content:Buffer.from(path.endsWith('.yml')&&ref===old?p.workflow.replaceAll('python tools/build_release_package.py --target','python tools/different.py --target'):path.endsWith('.yml')?p.workflow:ref===old&&p.fault==='changed_pin'?p.media.replace('52491bd9f1fc15281791723bdff13baab7fd6819','12491bd9f1fc15281791723bdff13baab7fd6819'):p.media).toString('base64')}})},
+getContent:async({path,ref})=>({data:{type:'file',encoding:'base64',sha:'c'.repeat(40),content:Buffer.from(path.endsWith('.yml')&&ref===old?p.workflow.replaceAll('python tools/build_release_package.py --target','python tools/different.py --target'):path.endsWith('.yml')?p.workflow:ref===old&&p.fault==='changed_pin'?p.media.replace('400a53052b71177602590abfb33f8a39829d7d0a','12491bd9f1fc15281791723bdff13baab7fd6819'):p.media).toString('base64')}})},
 actions:{listWorkflowRunsForRepo:async()=>({data:{workflow_runs:[{id:41,name:'CI',path:'.github/workflows/ci-build-release.yml',head_sha:old,head_branch:'main',head_repository:{full_name:p.fault==='other_repo'?'fork/repo':'owner/repo'}}]}}),listJobsForWorkflowRun:jobsMethod,listWorkflowRunArtifacts:artifactsMethod}}};
 (async()=>{await (new Function('github','context','core','require',`return (async()=>{${p.script}})()`))(github,context,core,require);console.log(JSON.stringify(results));})().catch(e=>{console.error(e);process.exit(1)});
 """
@@ -74,7 +74,7 @@ def test_media_fingerprint_covers_native_pins_and_probe_but_not_app_generation()
         'Updated application generation implementation.'))
     # Compiler pins and probe code are not excluded.
     assert media_fingerprint(source) != media_fingerprint(source.replace(
-        '52491bd9f1fc15281791723bdff13baab7fd6819', '12491bd9f1fc15281791723bdff13baab7fd6819'))
+        '400a53052b71177602590abfb33f8a39829d7d0a', '12491bd9f1fc15281791723bdff13baab7fd6819'))
     assert media_fingerprint(source) != media_fingerprint(source.replace(
         'The native media executable reports a different publisher revision.',
         'Different probe message.'))
