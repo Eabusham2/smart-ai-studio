@@ -19,13 +19,17 @@ MAX_RELEASE_ASSETS = 64
 HASH = re.compile(r'^[a-f0-9]{64}$')
 
 
-def file_record(path):
+def file_record(path, *, combined=None):
     path = Path(path)
     h = hashlib.sha256()
+    size = 0
     with path.open('rb') as source:
         for block in iter(lambda: source.read(8 * 1024 * 1024), b''):
             h.update(block)
-    return {'name': path.name, 'size': path.stat().st_size, 'sha256': h.hexdigest()}
+            size += len(block)
+            if combined is not None:
+                combined.update(block)
+    return {'name': path.name, 'size': size, 'sha256': h.hexdigest()}
 
 
 def optional_asset_names(record, target, commit):
@@ -92,11 +96,30 @@ def verify_incremental_assets(root,record,target,commit):
                 if digest.hexdigest()!=item['sha256']:raise RuntimeError('Delta member hash mismatch')
 
 
-def verify(root, commit, *, include_installer=False, require_cuda=False):
+def normalize_targets(targets):
+    targets = tuple(targets)
+    if not targets or len(set(targets)) != len(targets) or any(t not in TARGETS for t in targets):
+        raise ValueError('Invalid or duplicate release targets')
+    return targets
+
+
+def verify(root, commit, *, include_installer=False, require_cuda=False, targets=TARGETS):
+    return _verify(root, commit, include_installer=include_installer,
+                   require_cuda=require_cuda, targets=targets)
+
+
+def _verify(root, commit, *, include_installer=False, require_cuda=False,
+            targets=TARGETS, rewrite_helpers=None):
     root = Path(root)
+    targets = normalize_targets(targets)
+    if include_installer and 'macOS-arm64' not in targets:
+        raise ValueError('Mac installer requires the macOS-arm64 target')
     expected = []
-    for target in TARGETS:
+    rewrites = []
+    for target in targets:
         receipt_path = root / f'SmartAI-{target}.receipt.json'
+        if not receipt_path.is_file() or receipt_path.is_symlink():
+            raise RuntimeError('Package receipt missing or linked: ' + target)
         record = json.loads(receipt_path.read_text(encoding='utf-8'))
         if (record.get('schema') != 1 or record.get('target') != target
                 or record.get('commit') != commit or record.get('gui_smoke') != 'passed'):
@@ -134,6 +157,8 @@ def verify(root, commit, *, include_installer=False, require_cuda=False):
         names = set()
         rows = {}
         for item in files:
+            if not isinstance(item, dict):
+                raise RuntimeError('Invalid package file record')
             name = item.get('name')
             if (not isinstance(name, str) or Path(name).name != name or name in names
                     or '\\' in name or not HASH.fullmatch(str(item.get('sha256', '')))):
@@ -145,26 +170,27 @@ def verify(root, commit, *, include_installer=False, require_cuda=False):
             path = root / name
             if not path.is_file() or path.is_symlink():
                 raise RuntimeError('Package file missing or linked: ' + name)
-            actual = file_record(path)
             if (not isinstance(item.get('size'), int) or isinstance(item['size'], bool)
-                    or not 0 < item['size'] < 2 * 1024 ** 3 or actual['size'] != item['size']):
+                    or not 0 < item['size'] < 2 * 1024 ** 3 or path.stat().st_size != item['size']):
                 raise RuntimeError('Package size mismatch: ' + name)
-            if actual['sha256'] != item['sha256']:
-                raise RuntimeError('Package hash mismatch: ' + name)
             rows[name] = item
-            expected.append(actual)
+            # Split parts are verified in manifest order below. Update both hashes
+            # in a single streaming read rather than reread gigabytes of parts.
+            if not is_part:
+                expected.append(_verify_file(path, item, strict=rewrite_helpers is not None))
         if not optional.issubset(names):
             raise RuntimeError("Optional package asset missing")
         if optional:
             verify_incremental_assets(root,record,target,commit)
         names -= optional
         required=set()
+        split_helpers = []
         for archive,helper in ((portable,downloader),(setup,setup_downloader)):
             if archive in names:
                 required.add(archive)
                 continue
             metadata=archive+'.parts.json'
-            if not helper or metadata not in names or helper not in names:
+            if not helper or metadata not in names or (helper not in names and rewrite_helpers is None):
                 raise RuntimeError('Both portable and setup packages are required; split archive or automatic downloader is missing: '+target)
             manifest=json.loads((root/metadata).read_text(encoding='utf-8'))
             parts=manifest.get('parts')
@@ -177,39 +203,73 @@ def verify(root, commit, *, include_installer=False, require_cuda=False):
                 if not isinstance(part,dict) or part.get('name')!=name or rows.get(name)!=part:
                     raise RuntimeError('Incomplete or inconsistent split archive: '+target)
                 required.add(name)
-                with (root/name).open('rb') as incoming:
-                    for block in iter(lambda:incoming.read(8*1024*1024),b''):digest.update(block)
+                expected.append(_verify_file(root/name, part, combined=digest,
+                                             strict=rewrite_helpers is not None))
             if digest.hexdigest()!=manifest['sha256']:
                 raise RuntimeError('Complete split archive checksum mismatch: '+archive)
-            required.update({metadata,helper})
+            required.add(metadata)
+            if helper in names:
+                required.add(helper)
+            split_helpers.append((metadata, helper))
         if names!=required:
             raise RuntimeError('Split or unsplit package contains redundant files: '+target)
         expected.append(file_record(receipt_path))
+        if rewrite_helpers is not None and split_helpers:
+            rewrites.append((target, receipt_path, record, split_helpers))
     if include_installer:
-        path = root / INSTALLER
-        if not path.is_file() or path.is_symlink():
-            raise RuntimeError('Mac installer ZIP is missing or linked')
-        with zipfile.ZipFile(path) as archive:
-            entries = archive.infolist()
-            if (len(entries) != 1 or entries[0].filename != INSTALLER_COMMAND
-                    or entries[0].create_system != 3
-                    or entries[0].external_attr >> 16 != stat.S_IFREG | 0o755):
-                raise RuntimeError('Mac installer ZIP must contain one executable command')
-            script = archive.read(entries[0]).decode('utf-8')
-        portable_name = 'SmartAI-macOS-arm64-portable.zip'
-        portable = next(row for row in expected if row['name'] == portable_name)
-        if (f'COMMIT="{commit}"' not in script or f'ARCHIVE_NAME="{portable_name}"' not in script
-                or f'ARCHIVE_SHA256="{portable["sha256"]}"' not in script):
-            raise RuntimeError('Mac installer does not pin the verified app archive and commit')
-        expected.append(file_record(path))
+        expected.append(verify_mac_installer(root, commit, expected))
+    _verify_asset_set(root, expected)
+    if rewrite_helpers is not None:
+        # No original archive, part, helper or receipt is replaced before all
+        # original inputs have passed verification. Only rewritten small files
+        # need fresh records; large unchanged assets retain verified digests.
+        by_name = {row['name']: row for row in expected}
+        for target, receipt_path, record, split_helpers in rewrites:
+            for row in rewrite_helpers(root, target, receipt_path, record, split_helpers):
+                by_name[row['name']] = row
+        expected = list(by_name.values())
+        _verify_asset_set(root, expected)
+    print('All portable/setup package receipts verified for', commit)
+    return sorted(expected, key=lambda item: item['name'])
+
+
+def _verify_file(path, item, *, combined=None, strict=False):
+    actual = file_record(path, combined=combined) if combined is not None else file_record(path)
+    if actual['size'] != item['size']:
+        raise RuntimeError('Package size mismatch: ' + path.name)
+    if actual['sha256'] != item['sha256']:
+        raise RuntimeError('Package hash mismatch: ' + path.name)
+    if strict and actual != item:
+        raise RuntimeError('Original package record mismatch: ' + path.name)
+    return actual
+
+
+def verify_mac_installer(root, commit, expected):
+    path = Path(root) / INSTALLER
+    if not path.is_file() or path.is_symlink():
+        raise RuntimeError('Mac installer ZIP is missing or linked')
+    with zipfile.ZipFile(path) as archive:
+        entries = archive.infolist()
+        if (len(entries) != 1 or entries[0].filename != INSTALLER_COMMAND
+                or entries[0].create_system != 3
+                or entries[0].external_attr >> 16 != stat.S_IFREG | 0o755):
+            raise RuntimeError('Mac installer ZIP must contain one executable command')
+        script = archive.read(entries[0]).decode('utf-8')
+    portable_name = 'SmartAI-macOS-arm64-portable.zip'
+    portable = next(row for row in expected if row['name'] == portable_name)
+    if (f'COMMIT="{commit}"' not in script or f'ARCHIVE_NAME="{portable_name}"' not in script
+            or f'ARCHIVE_SHA256="{portable["sha256"]}"' not in script):
+        raise RuntimeError('Mac installer does not pin the verified app archive and commit')
+    return file_record(path)
+
+
+def _verify_asset_set(root, expected):
     names = [item['name'] for item in expected]
     if len(names) != len(set(names)) or len(names) > MAX_RELEASE_ASSETS:
         raise RuntimeError('The release has duplicate or too many assets')
     actual_names = {path.name for path in root.iterdir()}
     if actual_names != set(names):
         raise RuntimeError('Unexpected files in release directory: ' + ', '.join(sorted(actual_names - set(names))))
-    print('All portable/setup package receipts verified for', commit)
-    return sorted(expected, key=lambda item: item['name'])
 
 
 if __name__ == '__main__':
@@ -219,7 +279,8 @@ if __name__ == '__main__':
     parser.add_argument('--include-installer', action='store_true')
     parser.add_argument('--manifest')
     parser.add_argument('--require-cuda', action='store_true')
+    parser.add_argument('--target', action='append', choices=TARGETS)
     args = parser.parse_args()
-    assets = verify(args.root, args.commit, include_installer=args.include_installer, require_cuda=args.require_cuda)
+    assets = verify(args.root, args.commit, include_installer=args.include_installer, require_cuda=args.require_cuda, targets=args.target or TARGETS)
     if args.manifest:
         Path(args.manifest).write_text(json.dumps({'schema': 1, 'commit': args.commit, 'assets': assets}, indent=2) + '\n', encoding='utf-8')

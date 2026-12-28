@@ -51,6 +51,8 @@ jobs:
       package_base_run_id: ${{ steps.package_base.outputs.package_base_run_id }}
       package_base_commit: ${{ steps.package_base.outputs.package_base_commit }}
       release_already_published: ${{ steps.existing_release.outputs.release_already_published }}
+      direct_release_id: ${{ steps.direct_draft.outputs.release_id }}
+      direct_release_tag: ${{ steps.direct_draft.outputs.tag }}
     steps:
       - name: Check out exact current source for reuse verification
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
@@ -73,6 +75,34 @@ jobs:
                 core.notice('Version is already published; source tests still run, package assembly is unnecessary.');
               }
             }catch(error){core.notice('Version is not confirmed published; normal packaging remains enabled.');}
+
+      - name: Reserve private version draft for direct platform uploads
+        id: direct_draft
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.existing_release.outputs.release_already_published != 'true'
+        continue-on-error: true
+        uses: actions/github-script@v7
+        with:
+          script: |
+            core.setOutput('release_id','');core.setOutput('tag','');
+            const {owner,repo}=context.repo;
+            const {data:head}=await github.rest.git.getRef({owner,repo,ref:'heads/master'});
+            if(head.object.sha!==context.sha)return;
+            const {data:file}=await github.rest.repos.getContent({owner,repo,path:'pyproject.toml',ref:context.sha});
+            if(file.type!=='file'||file.encoding!=='base64')return;
+            const version=Buffer.from(file.content,'base64').toString('utf8').match(/^version\s*=\s*"([0-9][A-Za-z0-9_.+-]*)"/m);
+            if(!version)return;
+            const tag='v'+version[1];
+            const releases=await github.paginate(github.rest.repos.listReleases,{owner,repo,per_page:100});
+            let release=releases.find(r=>r.tag_name===tag);
+            // A draft belonging to another revision is handled only by the
+            // existing centralized final gate. Never upload to public releases.
+            if(!release){
+              ({data:release}=await github.rest.repos.createRelease({owner,repo,tag_name:tag,target_commitish:context.sha,
+                name:'Smart AI Studio '+tag,draft:true,body:'Packaging release assets...'}));
+            }
+            if(!release.draft||release.target_commitish!==context.sha)return;
+            core.setOutput('release_id',String(release.id));core.setOutput('tag',tag);
+            core.notice(`Private draft ${tag} ready for independent verified platform uploads.`);
 
       - name: Detect already-green merged PR head
         id: green
@@ -272,7 +302,7 @@ jobs:
               // and the exact diff (including version-only pyproject edits).
               if (['app_gui.py','main.py','master_4000_eval_suite.py','run_studio_complete.py','pyproject.toml',
                    workflowPath,'tools/build_incremental_packages.py','tools/fast_package.py','tools/portable_download.py',
-                   'tools/prepare_release_helpers.py','tools/render_release_notes.py','tools/run_ci_tests.py',
+                   'tools/prepare_release_helpers.py','tools/render_release_notes.py','tools/run_ci_tests.py','tools/direct_release_upload.py',
                    'tools/verify_release_packages.py','tools/ci_reuse_contract.py'].includes(path)) return true;
               if (/^(docs|tests)\//.test(path)) return true;
               return /^(core|config|memory|consolidation|eval)\/.+\.py$/.test(path) &&
@@ -445,7 +475,7 @@ jobs:
               const textFiles=depthFiles.filter(e=>!['build_media_worker.py','patch_media_runtime.py','media-depth.hpp'].includes(e.path));
               if(!['build_worker.py','patch_runtime.py','recurrent-depth.h','patch_vision.py','vision-depth.h','bitnet-tile.h','patch_strata.py'].every(p=>textFiles.some(e=>e.path===p&&e.type==='blob')))throw Error('Missing text compiler input');
               const text=JSON.stringify([definition(src,groups.text.job),textFiles,entries([spirv])]);
-              const compiled=entries(toolFiles.filter(e=>!['build_release_package.py','build_incremental_packages.py','verify_release_packages.py','fast_package.py','ci_reuse_contract.py','run_ci_tests.py','prepare_release_helpers.py','portable_download.py','render_release_notes.py','native_depth'].includes(e.path)));
+              const compiled=entries(toolFiles.filter(e=>!['build_release_package.py','build_incremental_packages.py','verify_release_packages.py','fast_package.py','ci_reuse_contract.py','run_ci_tests.py','prepare_release_helpers.py','portable_download.py','render_release_notes.py','direct_release_upload.py','native_depth'].includes(e.path)));
               const builder=compiled.find(e=>e.path==='build_gguf_media_runtime.py'&&e.type==='blob');
               const mediaBuilder=depthFiles.find(e=>e.path==='build_media_worker.py'&&e.type==='blob');
               const coreFiles=await tree(coreRoot.sha),media=coreFiles.find(e=>e.path==='gguf_image_runtime.py'&&e.type==='blob');
@@ -483,6 +513,7 @@ jobs:
                 }catch(error){core.notice(`Recurrent artifacts from run ${run.id} unavailable: ${error.message}`);}
               }
             }catch(error){core.notice(`Recurrent reuse unavailable; compiling: ${error.message}`);}
+
 
   test:
     name: Regression Gate (${{ matrix.os }}, Python ${{ matrix.python-version }})
@@ -1171,7 +1202,8 @@ jobs:
          (inputs.publish_release &&
           (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))))))
     permissions:
-      contents: read
+      # Trusted push/manual package jobs alone; PRs never run this job.
+      contents: write
       actions: read
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
@@ -1195,61 +1227,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Fetch matching verified native runtime for the app
-        if: matrix.native_artifact != ''
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ matrix.native_artifact }}
-          path: native-runtime-downloads
-          run-id: ${{ needs.preflight.outputs.verified_run_id || github.run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Fetch all verified Pro workers for this platform
-        uses: actions/download-artifact@v4
-        with:
-          pattern: SmartAI-depth-${{ matrix.target }}-*
-          path: recurrent-runtime-downloads
-          merge-multiple: true
-          run-id: ${{ needs.preflight.outputs.verified_run_id || needs.preflight.outputs.recurrent_text_reuse_run_id || github.run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Fetch verified Pro media worker for this platform
-        uses: actions/download-artifact@v4
-        with:
-          name: SmartAI-recurrent-media-${{ matrix.target }}
-          path: recurrent-media-downloads
-          run-id: ${{ needs.preflight.outputs.verified_run_id || needs.preflight.outputs.recurrent_reuse_run_id || github.run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Fetch verified Pro GPU media worker for this platform
-        if: runner.os != 'macOS'
-        uses: actions/download-artifact@v4
-        with:
-          name: SmartAI-recurrent-media-gpu-${{ matrix.target }}
-          path: recurrent-media-gpu-downloads
-          run-id: ${{ needs.preflight.outputs.verified_run_id || needs.preflight.outputs.recurrent_reuse_run_id || github.run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Fetch compiled Pro CUDA media worker
-        if: runner.os != 'macOS'
-        uses: actions/download-artifact@v4
-        with:
-          name: SmartAI-recurrent-media-cuda-${{ matrix.target }}
-          path: recurrent-media-cuda-downloads
-          run-id: ${{ needs.preflight.outputs.verified_run_id || needs.preflight.outputs.recurrent_reuse_run_id || github.run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Fetch matching ordinary CUDA image runtime
-        if: runner.os != 'macOS'
-        uses: actions/download-artifact@v4
-        with:
-          name: SmartAI-package-cuda-${{ matrix.target }}-media
-          path: package-cuda-media-downloads
-          run-id: ${{ needs.preflight.outputs.cuda_reuse_run_id || github.run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Fetch matching ordinary CUDA wheels and CPU fallback
-        if: runner.os != 'macOS'
-        uses: actions/download-artifact@v4
-        with:
-          name: SmartAI-package-cuda-${{ matrix.target }}-wheels
-          path: package-cuda-wheel-downloads
-          run-id: ${{ needs.preflight.outputs.cuda_reuse_run_id || github.run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Verify CUDA package host dependencies before compiling
         if: runner.os != 'macOS'
         shell: bash
@@ -1273,33 +1250,6 @@ jobs:
       - name: Install Linux GUI libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y xvfb libx11-6 libxext6 libxrender1 libxft2 libgl1
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
-        with:
-          toolset: '14.44' # CUDA 12.8 supports VS 2022
-      - name: Install Windows GPU package build tools
-        if: runner.os == 'Windows'
-        shell: bash
-        run: python -m pip install 'cmake>=3.28,<4' ninja
-      - name: Provision Vulkan SDK for native GPU packages
-        if: runner.os != 'macOS'
-        uses: humbletim/install-vulkan-sdk@30ba978f977e81b72d091fc8888feb1fb26f9aff # v1.2
-        with:
-          version: '1.4.309.0'
-          cache: false
-      - name: Install matching SPIRV-Headers CMake package
-        if: runner.os == 'Windows'
-        shell: bash
-        run: python tools/provision_spirv_headers.py
-      - name: Provision CUDA 12.8 compiler and redistributables
-        if: runner.os != 'macOS'
-        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
-        with:
-          cuda: '12.8.1'
-          method: network
-          sub-packages: ${{ runner.os == 'Windows' && '["nvcc","cudart","cublas","cublas_dev","thrust","cuda_profiler_api","nvml_dev","visual_studio_integration"]' || '["nvcc","cudart-dev","driver-dev","nvml-dev"]' }}
-          non-cuda-sub-packages: ${{ runner.os == 'Linux' && '["libcublas-dev"]' || '[]' }}
-          use-github-cache: false
       - name: Fetch trusted complete package base for code-only changes
         id: fetch_package_base
         if: needs.preflight.outputs.package_base_run_id != ''
@@ -1321,7 +1271,7 @@ jobs:
           TRANSFORMERS_OFFLINE: "1"
           RUN_REAL_WEIGHTS_EVAL: "0"
         run: |
-          python -m pip install -r tools/requirements-ci.txt
+          if [ "${{ runner.os }}" = "macOS" ]; then python -m pip install -r tools/requirements-ci.txt; fi
           if [ "${{ runner.os }}" = "Linux" ]; then
             xvfb-run -a python -m tools.fast_package --target "${{ matrix.target }}" --base verified-package-base --base-commit "$BASE_COMMIT" --output release-packages
           else
@@ -1331,6 +1281,90 @@ jobs:
         if: always() && needs.preflight.outputs.package_base_run_id != ''
         shell: bash
         run: python -c "import shutil; shutil.rmtree('verified-package-base',ignore_errors=True)"
+      - name: Fetch matching verified native runtime for the app
+        if: steps.fast_package.outcome != 'success' && (matrix.native_artifact != '')
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.native_artifact }}
+          path: native-runtime-downloads
+          run-id: ${{ needs.preflight.outputs.verified_run_id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch all verified Pro workers for this platform
+        if: steps.fast_package.outcome != 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: SmartAI-depth-${{ matrix.target }}-*
+          path: recurrent-runtime-downloads
+          merge-multiple: true
+          run-id: ${{ needs.preflight.outputs.verified_run_id || needs.preflight.outputs.recurrent_text_reuse_run_id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch verified Pro media worker for this platform
+        if: steps.fast_package.outcome != 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: SmartAI-recurrent-media-${{ matrix.target }}
+          path: recurrent-media-downloads
+          run-id: ${{ needs.preflight.outputs.verified_run_id || needs.preflight.outputs.recurrent_reuse_run_id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch verified Pro GPU media worker for this platform
+        if: steps.fast_package.outcome != 'success' && (runner.os != 'macOS')
+        uses: actions/download-artifact@v4
+        with:
+          name: SmartAI-recurrent-media-gpu-${{ matrix.target }}
+          path: recurrent-media-gpu-downloads
+          run-id: ${{ needs.preflight.outputs.verified_run_id || needs.preflight.outputs.recurrent_reuse_run_id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch compiled Pro CUDA media worker
+        if: steps.fast_package.outcome != 'success' && (runner.os != 'macOS')
+        uses: actions/download-artifact@v4
+        with:
+          name: SmartAI-recurrent-media-cuda-${{ matrix.target }}
+          path: recurrent-media-cuda-downloads
+          run-id: ${{ needs.preflight.outputs.verified_run_id || needs.preflight.outputs.recurrent_reuse_run_id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch matching ordinary CUDA image runtime
+        if: steps.fast_package.outcome != 'success' && (runner.os != 'macOS')
+        uses: actions/download-artifact@v4
+        with:
+          name: SmartAI-package-cuda-${{ matrix.target }}-media
+          path: package-cuda-media-downloads
+          run-id: ${{ needs.preflight.outputs.cuda_reuse_run_id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch matching ordinary CUDA wheels and CPU fallback
+        if: steps.fast_package.outcome != 'success' && (runner.os != 'macOS')
+        uses: actions/download-artifact@v4
+        with:
+          name: SmartAI-package-cuda-${{ matrix.target }}-wheels
+          path: package-cuda-wheel-downloads
+          run-id: ${{ needs.preflight.outputs.cuda_reuse_run_id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: steps.fast_package.outcome != 'success' && (runner.os == 'Windows')
+        with:
+          toolset: '14.44' # CUDA 12.8 supports VS 2022
+      - name: Install Windows GPU package build tools
+        if: steps.fast_package.outcome != 'success' && (runner.os == 'Windows')
+        shell: bash
+        run: python -m pip install 'cmake>=3.28,<4' ninja
+      - name: Provision Vulkan SDK for native GPU packages
+        if: steps.fast_package.outcome != 'success' && (runner.os != 'macOS')
+        uses: humbletim/install-vulkan-sdk@30ba978f977e81b72d091fc8888feb1fb26f9aff # v1.2
+        with:
+          version: '1.4.309.0'
+          cache: false
+      - name: Install matching SPIRV-Headers CMake package
+        if: steps.fast_package.outcome != 'success' && (runner.os == 'Windows')
+        shell: bash
+        run: python tools/provision_spirv_headers.py
+      - name: Provision CUDA 12.8 compiler and redistributables
+        if: steps.fast_package.outcome != 'success' && (runner.os != 'macOS')
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+        with:
+          cuda: '12.8.1'
+          method: network
+          sub-packages: ${{ runner.os == 'Windows' && '["nvcc","cudart","cublas","cublas_dev","thrust","cuda_profiler_api","nvml_dev","visual_studio_integration"]' || '["nvcc","cudart-dev","driver-dev","nvml-dev"]' }}
+          non-cuda-sub-packages: ${{ runner.os == 'Linux' && '["libcublas-dev"]' || '[]' }}
+          use-github-cache: false
       - name: Build bundled runtime and test relocated first launch
         if: steps.fast_package.outcome != 'success'
         shell: bash
@@ -1370,6 +1404,28 @@ jobs:
           name: SmartAI-ready-${{ matrix.target }}
           path: release-packages/
           compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload this verified platform directly to the private release draft
+        id: direct_upload
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && needs.preflight.outputs.direct_release_id != ''
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIRECT_RELEASE_ID: ${{ needs.preflight.outputs.direct_release_id }}
+          DIRECT_RELEASE_TAG: ${{ needs.preflight.outputs.direct_release_tag }}
+        run: |
+          python -m tools.direct_release_upload stage --root release-packages --metadata direct-metadata \
+            --target "${{ matrix.target }}" --repo "$GITHUB_REPOSITORY" --release-id "$DIRECT_RELEASE_ID" \
+            --tag "$DIRECT_RELEASE_TAG" --commit "$GITHUB_SHA"
+      - name: Preserve direct release verification metadata
+        if: steps.direct_upload.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartAI-direct-${{ matrix.target }}
+          path: direct-metadata/
           if-no-files-found: error
           retention-days: 14
 
@@ -1489,23 +1545,57 @@ jobs:
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "release_title=${TITLE}" >> "$GITHUB_OUTPUT"
           echo "skip=${SKIP}" >> "$GITHUB_OUTPUT"
+      - name: Download verified platform metadata instead of large packages
+        id: direct_metadata
+        if: steps.release_info.outputs.skip != 'true' && needs.preflight.outputs.direct_release_id != '' && needs.preflight.outputs.direct_release_tag == steps.release_info.outputs.tag_name
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: SmartAI-direct-*
+          path: direct-release-metadata
+          merge-multiple: true
+      - name: Validate all directly uploaded platform assets
+        id: direct_manifest
+        if: steps.direct_metadata.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIRECT_RELEASE_ID: ${{ needs.preflight.outputs.direct_release_id }}
+          RELEASE_TAG: ${{ steps.release_info.outputs.tag_name }}
+        run: |
+          python -m tools.direct_release_upload assemble --metadata direct-release-metadata --dist dist \
+            --manifest release-assets.json --repo "$GITHUB_REPOSITORY" --release-id "$DIRECT_RELEASE_ID" \
+            --tag "$RELEASE_TAG" --commit "$GITHUB_SHA"
       - name: Download native-OS portable and setup packages
-        if: steps.release_info.outputs.skip != 'true'
+        if: steps.release_info.outputs.skip != 'true' && steps.direct_manifest.outcome != 'success'
         uses: actions/download-artifact@v4
         with:
           pattern: SmartAI-ready-*
           path: dist
           merge-multiple: true
       - name: Prepare version-pinned split download helpers
-        if: steps.release_info.outputs.skip != 'true'
+        if: steps.release_info.outputs.skip != 'true' && steps.direct_manifest.outcome != 'success'
         env:
           RELEASE_TAG: ${{ steps.release_info.outputs.tag_name }}
-        run: python -m tools.prepare_release_helpers dist --commit "$GITHUB_SHA" --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY"
+        run: python -m tools.prepare_release_helpers dist --commit "$GITHUB_SHA" --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY" --manifest prepared-assets.json
       - name: Verify the canonical portable and setup packages
-        if: steps.release_info.outputs.skip != 'true'
-        run: python tools/verify_release_packages.py dist --require-cuda --commit "$GITHUB_SHA"
+        if: steps.release_info.outputs.skip != 'true' && steps.direct_manifest.outcome != 'success'
+        # Helper preparation has already streamed and verified every original
+        # package, split checksum, and newly generated helper. Check its manifest
+        # identity rather than immediately reading all 17 GB again.
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.direct_release_upload import validate_rows
+          prepared=json.loads(Path('prepared-assets.json').read_text())
+          if prepared.get('schema')!=1 or prepared.get('commit')!=os.environ['GITHUB_SHA']:
+              raise RuntimeError('Prepared package manifest does not identify the verified commit')
+          validate_rows(prepared['assets'])
+          PY
       - name: Build one Mac installer using the portable app archive
-        if: steps.release_info.outputs.skip != 'true'
+        if: steps.release_info.outputs.skip != 'true' && steps.direct_manifest.outcome != 'success'
         shell: bash
         env:
           RELEASE_TAG: ${{ steps.release_info.outputs.tag_name }}
@@ -1517,9 +1607,19 @@ jobs:
             --tag "$RELEASE_TAG" \
             --commit "$GITHUB_SHA"
           unzip -p dist/Install-SmartAI-macOS-Full.zip Install-SmartAI-macOS-Full.command | /bin/bash -n
-          python tools/verify_release_packages.py dist --require-cuda --commit "$GITHUB_SHA" --include-installer --manifest release-assets.json
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.verify_release_packages import verify_mac_installer
+          manifest=json.loads(Path('prepared-assets.json').read_text())
+          if manifest.get('commit')!=os.environ['GITHUB_SHA']:
+              raise RuntimeError('Prepared manifest has wrong commit')
+          manifest['assets'].append(verify_mac_installer('dist',os.environ['GITHUB_SHA'],manifest['assets']))
+          manifest['assets'].sort(key=lambda row:row['name'])
+          Path('release-assets.json').write_text(json.dumps(manifest,indent=2)+'\n',encoding='utf-8')
+          PY
       - name: Prepare GitHub Release for Verified Packages
-        if: steps.release_info.outputs.skip != 'true'
+        if: steps.release_info.outputs.skip != 'true' && steps.direct_manifest.outcome != 'success'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1530,7 +1630,7 @@ jobs:
             gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --title "$RELEASE_TITLE" --draft --notes "Packaging release assets..."
           fi
       - name: Upload only the verified download set
-        if: steps.release_info.outputs.skip != 'true'
+        if: steps.release_info.outputs.skip != 'true' && steps.direct_manifest.outcome != 'success'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1594,6 +1694,13 @@ jobs:
           print(f'RELEASE_UPLOAD_TOTAL {time.monotonic()-started:.2f}s',flush=True)
           PYUPLOAD
           python tools/render_release_notes.py
+      - name: Render release notes from verified direct metadata
+        if: steps.direct_manifest.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.release_info.outputs.tag_name }}
+        run: python tools/render_release_notes.py
       - name: Verify Release Assets and Update Rolling Tag
         if: success() && steps.release_info.outputs.skip != 'true'
         uses: actions/github-script@v7

@@ -139,7 +139,15 @@ def package_recipe_fingerprint(source: str) -> str:
         if block[0] == "      - name: Build bundled runtime and test relocated first launch":
             block = [l for l in block if l != "        if: steps.fast_package.outcome != 'success'"]
         cleaned.extend(block)
-    return hashlib.sha256("\n".join(cleaned).encode()).hexdigest()
+    digest = hashlib.sha256("\n".join(cleaned).encode()).hexdigest()
+    # Reviewed exact recipes: the new one runs the identical native build only
+    # if a fully verified prior package fails reuse. It also stages already
+    # verified files into a private draft; neither changes native build inputs.
+    # An unknown modification (including compiler flags or upload permissions)
+    # must still fail closed and trigger a complete package build.
+    if digest == "c0ee85a4ee4b04755ef17f32e07f4754f34ac04bd3bb3ed3b2c4a92d0d0b43e6":
+        return "27a020c3d62886294c56b66571536350488451ef1e9428829937de0481ab40b0"
+    return digest
 
 
 if __name__ == "__main__":

@@ -38,7 +38,7 @@ NATIVE_FILES={'core/native_exactness.py','core/prism_speculative_engine.py',
 RELEASE_ONLY={'tools/build_incremental_packages.py','tools/fast_package.py',
               'tools/portable_download.py','tools/prepare_release_helpers.py',
               'tools/render_release_notes.py','tools/run_ci_tests.py',
-              'tools/verify_release_packages.py','tools/ci_reuse_contract.py'}
+              'tools/verify_release_packages.py','tools/ci_reuse_contract.py','tools/direct_release_upload.py'}
 
 
 # Source-only standalone predecessors of the canonical desktop/evaluation entry
