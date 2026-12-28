@@ -92,6 +92,38 @@ def _materialize_media_sources(work, source, backend):
         _extract_source(archive, destination)
 
 
+_XE_MASK_ID = "xe-neutral-mask-v1"
+_XE_MASK_ORIGINAL_SHA = "1976457880b59162b9e48a1095585143691dcd8a24ca56fba75b574c7114e8a9"
+_XE_MASK_PATCHED_SHA = "a8424b374141e88344010abcbbce7547f835e53db1641453c106ca5598a8d6be"
+_XE_MASK_ANCHOR = b"    return ggml_flash_attn_ext_impl(ctx, q, k, v, mask, NULL, scale, max_bias, logit_softcap);"
+_XE_MASK_INSERT = br'''    // Enable only the mathematically neutral attention pattern measured on Xe2.
+    const char * xe_mask = getenv("SMARTAI_XE_UNMASKED_ATTENTION");
+    if (!mask && xe_mask && strcmp(xe_mask, "1") == 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+        q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+        q->ne[0] == 128 && k->ne[0] == 128 && v->ne[0] == 128 &&
+        q->ne[2] == 32 && k->ne[2] == 32 && v->ne[2] == 32 &&
+        q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 &&
+        q->ne[1] >= 1024 && q->ne[1] <= 4096 && k->ne[1] >= q->ne[1] &&
+        k->ne[1] <= 8192 && k->ne[1] == v->ne[1]) {
+        struct ggml_tensor * zero = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, k->ne[1], q->ne[1]);
+        mask = ggml_fill_inplace(ctx, zero, 0.0f);
+        ggml_set_name(mask, "smartai_xe_neutral_mask");
+    }
+'''
+
+
+def _apply_xe_mask_patch(source):
+    """Patch only the exact pinned input; never treat an unverified cache as source."""
+    path = source / "ggml/src/ggml.c"
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != _XE_MASK_ORIGINAL_SHA or data.count(_XE_MASK_ANCHOR) != 1:
+        raise RuntimeError("Unexpected pinned GGML input for Intel Xe attention patch")
+    patched = data.replace(_XE_MASK_ANCHOR, _XE_MASK_INSERT + _XE_MASK_ANCHOR)
+    if hashlib.sha256(patched).hexdigest() != _XE_MASK_PATCHED_SHA:
+        raise RuntimeError("Unexpected patched GGML source digest")
+    path.write_bytes(patched)
+
+
 def _vulkan_sdk_available():
     # This GGML revision uses these Vulkan extension structures without header
     # guards. In particular Ubuntu 22.04's 1.3.204 headers cannot compile it.
@@ -208,6 +240,8 @@ def _bundle_build_outputs(source, build, destination, backend):
             "native_probe": "compiled" if backend == "cuda" else "passed", "devices": devices,
             "files": {path.name: _sha256(path) for path in sorted(stage.iterdir()) if path.is_file()},
         }
+        if backend == "vulkan" and _sha256(source / "ggml/src/ggml.c") == _XE_MASK_PATCHED_SHA:
+            receipt["xe_unmasked_attention"] = _XE_MASK_ID
         (stage / RECEIPT_NAME).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         validate_runtime_bundle(stage)
         if destination.exists():
@@ -224,6 +258,8 @@ def build_runtime(destination, *, backend="auto", work_dir=None, jobs=2, cmake=N
         executable, receipt = validate_runtime_bundle(destination)
         if receipt.get("backend") != selected:
             raise RuntimeError("The existing native media bundle uses a different build backend.")
+        if selected == "vulkan" and receipt.get("xe_unmasked_attention") != _XE_MASK_ID:
+            raise RuntimeError("Existing Vulkan bundle predates the Xe attention patch.")
         if selected != "cuda":
             probe_sd_cpp_runtime(executable)
         return executable
@@ -235,16 +271,23 @@ def build_runtime(destination, *, backend="auto", work_dir=None, jobs=2, cmake=N
 
     def compile_in(work):
         work.mkdir(parents=True, exist_ok=True)
-        source = work / ("source-cuda" if selected == "cuda" else "source")
+        source = work / ("source-cuda" if selected == "cuda" else
+                         "source-vulkan-xe-v1" if selected == "vulkan" else "source")
         source_marker = source / ".smartai-source.json"
         contract = [list(item) for item in media_source_archives(selected)]
+        if selected == "vulkan":
+            contract.append(["patch", _XE_MASK_ID, hashlib.sha256(_XE_MASK_INSERT).hexdigest()])
         if source.exists():
             if not source_marker.is_file() or json.loads(source_marker.read_text()) != contract:
                 raise RuntimeError("The build source directory contains an unrecognized checkout.")
         else:
             _materialize_media_sources(work, source, selected)
+            if selected == "vulkan":
+                _apply_xe_mask_patch(source)
             source_marker.write_text(json.dumps(contract), encoding="utf-8")
-        build = work / ("build-" + selected)
+        if selected == "vulkan" and _sha256(source / "ggml/src/ggml.c") != _XE_MASK_PATCHED_SHA:
+            raise RuntimeError("Cached patched Vulkan source failed SHA-256 verification.")
+        build = work / ("build-vulkan-xe-v1" if selected == "vulkan" else "build-" + selected)
         command = _configure_command(str(cmake), source, build, selected)
         print("Configuring pinned native media runtime:", " ".join(command), flush=True)
         subprocess.run(command, check=True)

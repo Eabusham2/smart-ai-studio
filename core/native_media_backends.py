@@ -307,6 +307,64 @@ def _full_frame_vae_capable(listing, backend, description):
                 and re.search(r'^\s*shaderBFloat16CooperativeMatrix\s*=\s*true\b', block, re.M))
 
 
+def xe_unmasked_attention_capable(executable, *, cancel_event=None):
+    """Enable only a patched Vulkan bundle on the actual selected compatible Xe2 GPU."""
+    native = _native_runtime()
+    if (platform.system() not in {"Windows", "Linux"}
+            or os.getenv("SMARTAI_MEDIA_NATIVE_CONSERVATIVE") == "1"
+            or os.getenv("SMARTAI_GGUF_MEDIA_DIR")):
+        return False
+    try:
+        receipt = json.loads((Path(executable).parent / native.RECEIPT_NAME).read_text(encoding="utf-8"))
+        if receipt.get("backend") != "vulkan" or receipt.get("xe_unmasked_attention") != "xe-neutral-mask-v1":
+            return False
+        backend = native.native_backend_arguments(executable)
+        if len(backend) != 2 or not re.fullmatch(r"vulkan\d+", backend[1], re.I):
+            return False
+        key = str(Path(executable).absolute())
+        if key not in _DEVICE_LISTINGS:
+            _DEVICE_LISTINGS[key] = native.run_gguf_media_command(
+                [executable, "--list-devices"], cancel_event=cancel_event,
+                label="Native Xe attention capability probe", timeout=20)
+        listing = _DEVICE_LISTINGS[key]
+        rows = [line.partition("\t")[2].strip() for line in listing.splitlines()
+                if line.partition("\t")[0].strip().casefold() == backend[1].casefold()]
+        if len(rows) != 1 or not re.search(r"Intel", rows[0], re.I):
+            return False
+        description = rows[0]
+        index = int(backend[1].lower().removeprefix("vulkan"))
+        row = re.search(r"^ggml_vulkan:\s*" + str(index) + r"\s*=\s*"
+                        + re.escape(description) + r"[^\r\n]*", listing, re.M | re.I)
+        if not row or not all(re.search(p, row.group(0)) for p in (
+                r"\bfp16:\s*1\b", r"\bwarp size:\s*32\b",
+                r"matrix cores:\s*KHR_coopmat")):
+            return False
+        shared = re.search(r"\bshared memory:\s*(\d+)\b", row.group(0))
+        if not shared or int(shared.group(1)) < 49152:
+            return False
+        matches = []
+        for block in re.split(r"^GPU\d+:\s*$", _vulkaninfo_text(), flags=re.M)[1:]:
+            name = re.search(r"^\s*deviceName\s*=\s*([^\r\n]+)", block, re.M)
+            if name and name.group(1).strip().casefold() == description.casefold():
+                matches.append(block)
+        if len(matches) != 1:
+            return False
+        # GGML's Xe2 architecture classification uses Intel's SIMD16 minimum.
+        # Require the same actual features as the existing Xe attention kernel.
+        block = matches[0]
+        native._check_cancelled(cancel_event)
+        return all(re.search(pattern, block, re.M | re.I) for pattern in (
+            r"^\s*vendorID\s*=\s*(?:0x8086|32902)\b",
+            r"^\s*minSubgroupSize\s*=\s*16\b",
+            r"^\s*cooperativeMatrix\s*=\s*true\b",
+            r"^\s*workgroupMemoryExplicitLayout\s*=\s*true\b",
+            r"^\s*workgroupMemoryExplicitLayout16BitAccess\s*=\s*true\b"))
+    except native.GGUFMediaCancelled:
+        raise
+    except (RuntimeError, OSError, ValueError, TypeError):
+        return False
+
+
 def image_tuning_fallback_arguments(tuning, architecture, width, height):
     """If the measured full-frame profile fails, first retry the tiled GPU path."""
     if (tuning == ['--flash-attn','on'] and architecture == 'qwen_image_2_1'

@@ -99,7 +99,7 @@ def _stop_process(process):
 
 
 def run_gguf_media_command(command, *, cancel_event=None, progress_callback=None, preview_poll=None,
-                           cwd=None, label="Native media generation", timeout=None):
+                           cwd=None, label="Native media generation", timeout=None, xe_unmasked_attention=False):
     """Run an owned native process, including cancellable video encoding.
 
     Progress is read from the actual CLI step counter. Stage resets cannot move
@@ -109,6 +109,9 @@ def run_gguf_media_command(command, *, cancel_event=None, progress_callback=None
     _check_cancelled(cancel_event)
     command = [str(value) for value in command]
     env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    env.pop("SMARTAI_XE_UNMASKED_ATTENTION", None)
+    if xe_unmasked_attention:
+        env["SMARTAI_XE_UNMASKED_ATTENTION"] = "1"
     if Path(command[0]).parent.name in {"gguf-media-cuda", "recurrent-media-cuda"}:
         from accelerator_runtime import cuda_runtime_env
         env = cuda_runtime_env(Path(__file__).resolve().parents[1], env)
@@ -451,8 +454,9 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
             command.extend(["--preview", "proj", "--preview-path", snapshot, "--preview-interval", "1"])
             preview_poll = ImageSnapshot(snapshot, preview_callback).poll
         _notify(progress_callback, 0.03, "Loading the selected GGUF image components")
-        def execute(argv):
+        def execute(argv, *, xe_attention=False):
             run_gguf_media_command(argv, cancel_event=cancel_event,
+                                   **({"xe_unmasked_attention": True} if xe_attention else {}),
                                    **({"preview_poll": preview_poll} if preview_poll else {}),
                                    progress_callback=lambda value, text: _notify(progress_callback, 0.04 + value * 0.91, text),
                                    label="GGUF image generation", timeout=None)
@@ -463,10 +467,24 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
             with Image.open(generated) as check:
                 if check.size != (width, height):
                     raise RuntimeError("The native image runtime returned an unexpected image size.")
-        from core.native_media_backends import image_tuning_arguments, image_tuning_fallback_arguments
+        from core.native_media_backends import (image_tuning_arguments, image_tuning_fallback_arguments,
+                                                xe_unmasked_attention_capable)
         tuning = image_tuning_arguments(executable, architecture, width, height, cancel_event=cancel_event)
+        xe_attention = recurrent_passes == 1 and xe_unmasked_attention_capable(executable, cancel_event=cancel_event)
+        if xe_attention and qwen_21 and "--flash-attn" not in tuning:
+            tuning = [*tuning, "--flash-attn", "on"]
         try:
-            execute([*command, *tuning])
+            try:
+                execute([*command, *tuning], xe_attention=xe_attention)
+            except GGUFMediaCancelled:
+                raise
+            except (RuntimeError, OSError):
+                if not xe_attention:
+                    raise
+                _check_cancelled(cancel_event)
+                generated.unlink(missing_ok=True)
+                _notify(progress_callback, 0.04, "Xe attention failed; retrying the original attention kernel")
+                execute([*command, *tuning])
         except GGUFMediaCancelled:
             raise
         except (RuntimeError, OSError):

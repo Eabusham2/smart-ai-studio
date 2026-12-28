@@ -138,3 +138,31 @@ def test_arc_decode_profile_uses_verified_selected_gpu_capabilities(
     assert ("--vae-tiling" not in args) == expected_full
     assert args[:2] == ["--flash-attn", "on"]
     assert "--vae-tiling" in backends.image_tuning_arguments("sd-cli", "qwen_image_2_1", 1536, 1024)
+
+@pytest.mark.parametrize("system,mark,gpu,min_subgroup,layout,expected", [
+    ("Windows", "xe-neutral-mask-v1", "Intel(R) Arc(TM) 140V GPU (16GB)", 16, True, True),
+    ("Linux", "xe-neutral-mask-v1", "Intel Arc B580", 16, True, True),
+    ("Windows", "xe-neutral-mask-v1", "Intel Arc A770", 8, True, False),
+    ("Windows", "xe-neutral-mask-v1", "Intel Arc 140V", 16, False, False),
+    ("Windows", "", "Intel Arc 140V", 16, True, False),
+    ("Windows", "xe-neutral-mask-v1", "AMD Radeon", 16, True, False),
+    ("Darwin", "xe-neutral-mask-v1", "Intel Arc 140V", 16, True, False),
+])
+def test_xe_unmasked_attention_gates_actual_device(monkeypatch, tmp_path, system, mark, gpu,
+                                                  min_subgroup, layout, expected):
+    executable = tmp_path / "sd-cli"
+    (tmp_path / native.RECEIPT_NAME).write_text(json.dumps({"backend": "vulkan",
+                                                           "xe_unmasked_attention": mark}))
+    monkeypatch.setattr(backends.platform, "system", lambda: system)
+    monkeypatch.delenv("SMARTAI_MEDIA_NATIVE_CONSERVATIVE", raising=False)
+    monkeypatch.delenv("SMARTAI_GGUF_MEDIA_DIR", raising=False)
+    monkeypatch.setattr(backends, "_DEVICE_LISTINGS", {})
+    monkeypatch.setattr(native, "native_backend_arguments", lambda _: ["--backend", "vulkan0"])
+    monkeypatch.setattr(native, "run_gguf_media_command", lambda *a, **k:
+        f"ggml_vulkan: 0 = {gpu} | fp16: 1 | warp size: 32 | shared memory: 49152 | matrix cores: KHR_coopmat\n"
+        f"Vulkan0\t{gpu}")
+    monkeypatch.setattr(backends, "_vulkaninfo_text", lambda:
+        f"GPU0:\n deviceName = {gpu}\n vendorID = 0x8086\n minSubgroupSize = {min_subgroup}\n"
+        f" cooperativeMatrix = true\n workgroupMemoryExplicitLayout = true\n"
+        f" workgroupMemoryExplicitLayout16BitAccess = {str(layout).lower()}\n")
+    assert backends.xe_unmasked_attention_capable(executable) == expected

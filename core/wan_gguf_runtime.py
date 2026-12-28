@@ -263,9 +263,25 @@ def generate_wan_gguf_video(model_info, prompt, output_path, *, frames=33,
                                           native_video, preview if preview_callback else None)
             if recurrent_passes != 1:
                 command, receipt = recurrent_depth_native_media.configure(command, recurrent_passes, work)
+            from core.native_media_backends import xe_unmasked_attention_capable
+            xe_attention = recurrent_passes == 1 and xe_unmasked_attention_capable(executable, cancel_event=cancel_event)
             try:
-                run_gguf_media_command(command, cancel_event=cancel_event, progress_callback=on_progress,
-                                       label="Generating Wan Remix video", timeout=None)
+                try:
+                    run_gguf_media_command(command, cancel_event=cancel_event, progress_callback=on_progress,
+                                           **({"xe_unmasked_attention": True} if xe_attention else {}),
+                                           label="Generating Wan Remix video", timeout=None)
+                    if xe_attention and (not native_video.is_file() or native_video.stat().st_size == 0):
+                        raise RuntimeError("Xe attention returned no video")
+                except (RuntimeError, OSError):
+                    if not xe_attention:
+                        raise
+                    _check_cancelled(cancel_event)
+                    native_video.unlink(missing_ok=True)
+                    preview.unlink(missing_ok=True)
+                    if progress_callback:
+                        progress_callback(0.10, "Xe attention failed; retrying the original attention kernel")
+                    run_gguf_media_command(command, cancel_event=cancel_event, progress_callback=on_progress,
+                                           label="Generating Wan Remix video", timeout=None)
                 if alternative and (not native_video.is_file() or native_video.stat().st_size == 0):
                     raise RuntimeError("The optional native accelerator returned no video")
             except (RuntimeError, OSError):

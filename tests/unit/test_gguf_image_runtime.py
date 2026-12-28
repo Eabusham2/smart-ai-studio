@@ -412,3 +412,38 @@ def test_full_frame_profile_failure_tries_tiled_before_original(selected,native_
     assert result["status"]=="success"
     assert len(attempts)==2 and "--vae-tiling" in attempts[1]
     assert attempts[0][:-2]==attempts[1][:-9]
+
+
+def test_xe_unmasked_attention_env_is_per_process(monkeypatch):
+    monkeypatch.setenv("SMARTAI_XE_UNMASKED_ATTENTION", "1")
+    command = [sys.executable, "-c", "import os; print(os.environ.get('SMARTAI_XE_UNMASKED_ATTENTION', 'off'))"]
+    assert "off" in runtime.run_gguf_media_command(command, timeout=10)
+    assert "1" in runtime.run_gguf_media_command(command, timeout=10, xe_unmasked_attention=True)
+
+
+def test_xe_attention_failure_keeps_exact_generation_args(selected, native_fixture, tmp_path, monkeypatch):
+    from core import native_media_backends
+    monkeypatch.setattr(native_media_backends, "xe_unmasked_attention_capable", lambda *a, **k: True)
+    attempts = []
+    original = runtime.run_gguf_media_command
+    def run(argv, **kwargs):
+        attempts.append(([str(v) for v in argv], kwargs.get("xe_unmasked_attention", False)))
+        if kwargs.get("xe_unmasked_attention"):
+            raise RuntimeError("simulated Xe kernel failure")
+        return original(argv, **kwargs)
+    monkeypatch.setattr(runtime, "run_gguf_media_command", run)
+    result = runtime.generate_gguf_image(selected, "same prompt", tmp_path/"xe-fallback.png",
+                                         width=64, height=64, steps=4, seed=23)
+    assert result["status"] == "success"
+    assert len(attempts) == 2 and attempts[0][0] == attempts[1][0]
+    assert attempts[0][1] is True and attempts[1][1] is False
+
+
+def test_xe_mask_patch_refuses_unknown_source(tmp_path):
+    source = tmp_path/"ggml/src"
+    source.mkdir(parents=True)
+    file = source/"ggml.c"
+    file.write_bytes(builder._XE_MASK_ANCHOR)
+    with pytest.raises(RuntimeError, match="Unexpected pinned GGML"):
+        builder._apply_xe_mask_patch(tmp_path)
+    assert file.read_bytes() == builder._XE_MASK_ANCHOR
