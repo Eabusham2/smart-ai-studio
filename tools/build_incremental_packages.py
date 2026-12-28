@@ -99,6 +99,65 @@ def archive_inventory(path,target,kind,commit):
     return manifest
 
 
+def prepared_inventory_cache(directory, root, target, commit):
+    """Accept only same-job inventory produced from the actual ZIP writer.
+
+    The receipt binds the internal cache digest; the cache binds exact package
+    file records (including archive digests). The
+    central directory must still match every recorded CRC, size and mode, and
+    the final release verifier independently hashes the actual archives/parts.
+    A missing, stale or malformed cache always falls back to decompress+hash.
+    """
+    if directory is None:return {}
+    try:
+        path=Path(directory)/f'{target}.json.gz'
+        if path.is_symlink() or not path.is_file():return {}
+        receipt=Path(root)/f'SmartAI-{target}.receipt.json'
+        record=json.loads(receipt.read_text(encoding='utf-8'))
+        if (record.get('target')!=target or record.get('commit')!=commit
+                or record.get('inventory_cache_sha256')!=file_record(path)['sha256']):
+            raise ValueError('Prepared inventory cache was not bound to the build receipt')
+        with gzip.open(path,'rb') as source:
+            raw=source.read(3*delta.MAX_MANIFEST+1)
+        if len(raw)>3*delta.MAX_MANIFEST:raise ValueError('Prepared inventory cache exceeds bound')
+        cache=json.loads(raw)
+        records_raw=json.dumps(record['files'],sort_keys=True,separators=(',',':')).encode()
+        if (cache.get('schema')!=1 or cache.get('target')!=target or cache.get('commit')!=commit
+                or cache.get('package_records_sha256')!=hashlib.sha256(records_raw).hexdigest()):
+            raise ValueError('Prepared inventory has wrong package identity')
+        inventories=cache['inventories']
+        if set(inventories)!={'portable','setup'}:raise ValueError('Prepared inventory missing package kind')
+        result={}
+        for kind,label in [('portable','portable'),('setup','Setup')]:
+            item=inventories[kind];manifest=item['manifest'];crcs=item['crcs']
+            delta._validate(manifest,target,kind,commit)
+            files=manifest['files']
+            if not isinstance(crcs,dict) or set(crcs)!=set(files):raise ValueError('Prepared inventory missing CRCs')
+            prefix=ROOT_NAMES[target]+'/'
+            members=set()
+            with archive_reader(Path(root)/f'SmartAI-{target}-{label}.zip') as archive:
+                if len(archive.infolist())>delta.MAX_FILES:raise ValueError('Too many ZIP entries')
+                for info in archive.infolist():
+                    if info.is_dir():continue
+                    name=info.orig_filename
+                    if not name.startswith(prefix):raise ValueError('Wrong package root')
+                    name=name[len(prefix):];delta._path(name,target)
+                    mode=info.external_attr>>16
+                    row=files.get(name)
+                    if (name in members or stat.S_IFMT(mode) not in (0,stat.S_IFREG) or not row
+                            or info.file_size!=row['size'] or (mode&0o777 or 0o644)!=row['mode']
+                            or type(crcs.get(name)) is not int or info.CRC!=crcs[name]):
+                        raise ValueError('Prepared inventory does not match packaged central directory')
+                    members.add(name)
+            if members!=set(files):raise ValueError('Prepared inventory members differ from archive')
+            result[kind]=manifest
+        print(f'INVENTORY_CACHE_VERIFIED {target}: {sum(len(m["files"]) for m in result.values())} members; no second decompression',flush=True)
+        return result
+    except (OSError,ValueError,TypeError,RuntimeError,KeyError,AttributeError,zipfile.BadZipFile) as error:
+        print('::notice::Prepared inventory unavailable; scanning archives:',error,flush=True)
+        return {}
+
+
 def _read_inventory(root,target,kind,commit):
     receipt=json.loads((root/f'SmartAI-{target}.receipt.json').read_text())
     if receipt.get('target')!=target or receipt.get('commit')!=commit:raise ValueError('Wrong base receipt')
@@ -134,15 +193,18 @@ def _write_delta(base,current,archive_path,path):
     return True
 
 
-def emit_incremental_assets(root,target,commit,*,base_dir=None,base_commit=None):
+def emit_incremental_assets(root,target,commit,*,base_dir=None,base_commit=None,inventory_cache=None):
     root=Path(root);receipt_path=root/f'SmartAI-{target}.receipt.json'
     receipt=json.loads(receipt_path.read_text())
     if receipt.get('target')!=target or receipt.get('commit')!=commit:raise ValueError('Wrong target receipt')
     if receipt.get('inventories') or receipt.get('incremental'):raise ValueError('Incremental assets already emitted')
     receipt['inventories']=[];receipt['incremental']=[]
+    cached=prepared_inventory_cache(inventory_cache,root,target,commit)
+    receipt.pop('inventory_cache_sha256',None)
     for kind,label in [('portable','portable'),('setup','Setup')]:
         src=root/f'SmartAI-{target}-{label}.zip'
-        manifest=archive_inventory(src,target,kind,commit)
+        manifest=cached.get(kind)
+        if manifest is None:manifest=archive_inventory(src,target,kind,commit)
         name=f'SmartAI-{target}-{kind}.inventory.json.gz'
         path=root/name
         raw=json.dumps(manifest,separators=(',',':')).encode()
@@ -175,12 +237,19 @@ def fetch_base(target,commit,directory):
         base=ref['sha']
         if base==commit or api(f'repos/{repo}/compare/{base}...{commit}')['status']!='ahead':return None
         wanted=[f'SmartAI-{target}.receipt.json',*(f'SmartAI-{target}-{kind}.inventory.json.gz' for kind in ('portable','setup'))]
+        assets={}
         for name in wanted:
             matches=[a for a in release['assets'] if a['name']==name]
             if len(matches)!=1:return None
             asset=matches[0]
             if not 0<asset['size']<=delta.MAX_MANIFEST or not re.fullmatch(r'sha256:[a-f0-9]{64}',asset.get('digest') or ''):return None
-            subprocess.run(['gh','release','download',tag,'--repo',repo,'--pattern',name,'--dir',str(directory)],check=True,timeout=120)
+            assets[name]=asset
+        # One GitHub CLI invocation for all three exact named metadata files,
+        # rather than separately resolving the same release for each download.
+        command=['gh','release','download',tag,'--repo',repo]
+        for name in wanted:command+=['--pattern',name]
+        subprocess.run(command+['--dir',str(directory)],check=True,timeout=120)
+        for name,asset in assets.items():
             record=file_record(Path(directory)/name)
             if record['size']!=asset['size'] or 'sha256:'+record['sha256']!=asset['digest']:return None
         return base
@@ -191,6 +260,7 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root');parser.add_argument('--target',required=True);parser.add_argument('--commit',required=True)
     parser.add_argument('--optional',action='store_true')
+    parser.add_argument('--inventory-cache',type=Path)
     args=parser.parse_args()
     with tempfile.TemporaryDirectory() as base_dir:
         base=fetch_base(args.target,args.commit,base_dir)
@@ -199,10 +269,14 @@ if __name__=='__main__':
         before=receipt.read_bytes()
         existing={path.name for path in root.iterdir()}
         try:
-            emit_incremental_assets(root,args.target,args.commit,base_dir=base_dir,base_commit=base)
+            emit_incremental_assets(root,args.target,args.commit,base_dir=base_dir,base_commit=base,inventory_cache=args.inventory_cache)
         except (OSError,ValueError,RuntimeError,KeyError,zipfile.BadZipFile) as error:
             if not args.optional:raise
-            receipt.write_bytes(before)
+            original=json.loads(before)
+            if 'inventory_cache_sha256' in original:
+                original.pop('inventory_cache_sha256')
+                receipt.write_text(json.dumps(original,indent=2)+'\n')
+            else:receipt.write_bytes(before)
             for path in root.iterdir():
                 if path.name not in existing and path.name.startswith(f'SmartAI-{args.target}-') and (path.name.endswith('.inventory.json.gz') or path.name.endswith('.delta.zip')):
                     path.unlink()

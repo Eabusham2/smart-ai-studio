@@ -1273,9 +1273,9 @@ jobs:
         run: |
           if [ "${{ runner.os }}" = "macOS" ]; then python -m pip install -r tools/requirements-ci.txt; fi
           if [ "${{ runner.os }}" = "Linux" ]; then
-            xvfb-run -a python -m tools.fast_package --target "${{ matrix.target }}" --base verified-package-base --base-commit "$BASE_COMMIT" --output release-packages
+            xvfb-run -a python -m tools.fast_package --target "${{ matrix.target }}" --base verified-package-base --base-commit "$BASE_COMMIT" --output release-packages --inventory-cache verified-inventory-cache
           else
-            python -m tools.fast_package --target "${{ matrix.target }}" --base verified-package-base --base-commit "$BASE_COMMIT" --output release-packages
+            python -m tools.fast_package --target "${{ matrix.target }}" --base verified-package-base --base-commit "$BASE_COMMIT" --output release-packages --inventory-cache verified-inventory-cache
           fi
       - name: Remove temporary package base
         if: always() && needs.preflight.outputs.package_base_run_id != ''
@@ -1398,7 +1398,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python -m tools.build_incremental_packages release-packages --target "${{ matrix.target }}" --commit "$GITHUB_SHA" --optional
+        run: python -m tools.build_incremental_packages release-packages --target "${{ matrix.target }}" --commit "$GITHUB_SHA" --optional --inventory-cache verified-inventory-cache
       - uses: actions/upload-artifact@v4
         with:
           name: SmartAI-ready-${{ matrix.target }}

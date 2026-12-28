@@ -6,6 +6,7 @@ package is modified, and all relocated launch and CUDA checks still execute.
 from __future__ import annotations
 import argparse
 import hashlib
+import gzip
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -215,6 +216,7 @@ def _archive_reusing_members(app, destination, base_archive, original_digests, t
     app,destination=Path(app),Path(destination)
     if destination.exists():raise FileExistsError(destination)
     reused=rewritten=bytes_reused=0
+    files={};crcs={}
     started=time.monotonic()
     try:
         with archive_reader(base_archive) as previous, zipfile.ZipFile(destination,'x',zipfile.ZIP_DEFLATED,compresslevel=4,allowZip64=True) as output:
@@ -226,19 +228,30 @@ def _archive_reusing_members(app, destination, base_archive, original_digests, t
                 name=app.name+'/'+relative
                 digest=original_digests.get(name)
                 info=previous.NameToInfo.get(name)
-                if (digest is not None and info is not None and info.file_size==path.stat().st_size
+                current=zipfile.ZipInfo.from_file(path,arcname=name)
+                if (digest is not None and info is not None and info.file_size==current.file_size
                         and builder.sha(path)==digest):
-                    _copy_compressed_member(previous,output,info,zipfile.ZipInfo.from_file(path,arcname=name))
+                    _copy_compressed_member(previous,output,info,current)
                     reused+=1;bytes_reused+=info.compress_size
                 else:
-                    output.write(path,name);rewritten+=1
+                    # Hash exactly the byte stream delivered to the ZIP writer,
+                    # so optional inventories never have to decompress it again.
+                    h=hashlib.sha256();current.compress_type=zipfile.ZIP_DEFLATED;current._compresslevel=4
+                    with path.open('rb') as incoming,output.open(current,'w') as outgoing:
+                        for block in iter(lambda:incoming.read(4*1024*1024),b''):
+                            h.update(block);outgoing.write(block)
+                    digest=h.hexdigest();rewritten+=1
+                files[relative]={'size':current.file_size,'sha256':digest,'mode':(current.external_attr>>16)&0o777 or 0o644}
+                crcs[relative]=current.CRC
         print(f'ZIP_MEMBER_REUSE {target}: {reused} unchanged, {rewritten} new/changed, {bytes_reused} compressed bytes, {time.monotonic()-started:.2f}s',flush=True)
+        return {'files':files,'crcs':crcs}
     except (OSError,ValueError,AttributeError,NotImplementedError,zipfile.BadZipFile) as exc:
         # A nonstandard ZIP implementation or unsupported old entry must not
         # change package contents or prevent the ordinary verified release.
         destination.unlink(missing_ok=True)
         print(f'ZIP_MEMBER_REUSE_FALLBACK {target}: {type(exc).__name__}: {exc}',flush=True)
         builder.archive_tree(app,destination)
+        return None
 
 
 def _split_archive_once(path, limit=1_850_000_000):
@@ -272,7 +285,7 @@ def _archive_verified_mac(app, destination, base_archive, original_digests, targ
     # checks; only archive construction uses the compressed-member fast path.
     subprocess.run(['/usr/bin/xattr','-cr',str(app)],check=True)
     subprocess.run(['/usr/bin/codesign','--force','--sign','-','--timestamp=none',str(app)],check=True)
-    _archive_reusing_members(app,destination,base_archive,original_digests,target)
+    inventory=_archive_reusing_members(app,destination,base_archive,original_digests,target)
     with tempfile.TemporaryDirectory(prefix='verify Mac archive ',dir=destination.parent) as folder:
         subprocess.run(['/usr/bin/ditto','-x','-k',str(destination),folder],check=True)
         extracted=Path(folder)/app.name
@@ -280,9 +293,33 @@ def _archive_verified_mac(app, destination, base_archive, original_digests, targ
         subprocess.run(verify,check=True)
         builder.smoke_app(extracted/'Contents/Resources/app',setup_home=setup_home,smoke_data_dir=Path(folder)/'launch preferences')
         subprocess.run(verify,check=True)
+    return inventory
 
 
-def fast_package(target,base,base_commit,output):
+def write_inventory_cache(directory,receipt_path,target,commit,inventories):
+    """Internal same-job cache, never an unverified downloaded release asset."""
+    if set(inventories)!={'portable','setup'} or any(value is None for value in inventories.values()):
+        return
+    prepared={}
+    for kind,value in inventories.items():
+        manifest={'schema':1,'target':target,'kind':kind,'commit':commit,'files':value['files']}
+        delta._validate(manifest,target,kind,commit)
+        prepared[kind]={'manifest':manifest,'crcs':value['crcs']}
+    receipt=json.loads(Path(receipt_path).read_text(encoding='utf-8'))
+    files_raw=json.dumps(receipt['files'],sort_keys=True,separators=(',',':')).encode()
+    data={'schema':1,'target':target,'commit':commit,'package_records_sha256':hashlib.sha256(files_raw).hexdigest(),'inventories':prepared}
+    raw=json.dumps(data,separators=(',',':')).encode()
+    if len(raw)>3*delta.MAX_MANIFEST:return
+    directory=Path(directory);directory.mkdir(parents=True,exist_ok=True)
+    path=directory/f'{target}.json.gz'
+    with gzip.open(path,'xb',compresslevel=4) as stream:stream.write(raw)
+    # Bind the internal cache in the verified build receipt, without a circular
+    # receipt hash. The next stage removes this internal field before publishing.
+    receipt['inventory_cache_sha256']=builder.sha(path)
+    Path(receipt_path).write_text(json.dumps(receipt,indent=2)+'\n',encoding='utf-8')
+
+
+def fast_package(target,base,base_commit,output,*,inventory_cache=None):
     from bootstrap_runtime import fingerprint
     from build_app import _project_version
     if builder.target_name()!=target:raise ValueError('Prior package must be assembled on matching OS')
@@ -290,7 +327,7 @@ def fast_package(target,base,base_commit,output):
     changes=code_changes(ROOT,base_commit,identity['commit'])
     receipt=_verified_base(base,target,base_commit)
     output=Path(output).resolve();output.mkdir(parents=True,exist_ok=False)
-    outputs=[]
+    outputs=[];inventories={}
     try:
         with tempfile.TemporaryDirectory(prefix='smartai-reuse-',dir=output.parent) as temp:
             work=Path(temp)
@@ -337,8 +374,8 @@ def fast_package(target,base,base_commit,output):
                     if markers[0].stat().st_mtime_ns!=mtime:raise ValueError('Setup unexpectedly reinstalled dependencies')
                 print(f'PACKAGE_SMOKE {target} {kind}: {time.monotonic()-started:.2f}s',flush=True)
                 archive=output/name
-                if target.startswith('macOS'):_archive_verified_mac(app,archive,base_archive,original_digests,target,setup_home=setup_home)
-                else:_archive_reusing_members(app,archive,base_archive,original_digests,target)
+                if target.startswith('macOS'):inventories[kind]=_archive_verified_mac(app,archive,base_archive,original_digests,target,setup_home=setup_home)
+                else:inventories[kind]=_archive_reusing_members(app,archive,base_archive,original_digests,target)
                 started=time.monotonic()
                 outputs+=_split_archive_once(archive)
                 print(f'PACKAGE_SPLIT {target} {kind}: {time.monotonic()-started:.2f}s',flush=True)
@@ -346,9 +383,14 @@ def fast_package(target,base,base_commit,output):
                     if target.startswith('Windows'):outputs.append(write_windows_downloader(archive.with_name(name+'.parts.json'),output,repository=identity['repository'],tag=identity['tag']))
                     elif target.startswith('Linux'):outputs.append(write_linux_downloader(archive.with_name(name+'.parts.json'),output,repository=identity['repository'],tag=identity['tag']))
                 shutil.rmtree(folder)
-            receipt.pop('inventories',None);receipt.pop('incremental',None)
+            receipt.pop('inventories',None);receipt.pop('incremental',None);receipt.pop('inventory_cache_sha256',None)
             receipt.update(commit=identity['commit'],files=[file_record(path) for path in outputs],reused_base_commit=base_commit)
-            (output/f'SmartAI-{target}.receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
+            receipt_path=output/f'SmartAI-{target}.receipt.json'
+            receipt_path.write_text(json.dumps(receipt,indent=2)+'\n')
+            if inventory_cache is not None:
+                try:write_inventory_cache(inventory_cache,receipt_path,target,identity['commit'],inventories)
+                except (OSError,ValueError,RuntimeError) as exc:
+                    print(f'Inventory cache unavailable; normal archive scan will run: {exc}',flush=True)
     except Exception:
         shutil.rmtree(output,ignore_errors=True)
         raise
@@ -359,4 +401,5 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--target',required=True);parser.add_argument('--base',required=True,type=Path)
     parser.add_argument('--base-commit',required=True);parser.add_argument('--output',required=True)
-    args=parser.parse_args();fast_package(args.target,args.base,args.base_commit,args.output)
+    parser.add_argument('--inventory-cache',type=Path)
+    args=parser.parse_args();fast_package(args.target,args.base,args.base_commit,args.output,inventory_cache=args.inventory_cache)
