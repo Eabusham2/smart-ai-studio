@@ -348,6 +348,15 @@ def add_thought(app, content="", *, duration_s=None, live=False, thought_id=None
     return thought_id
 
 
+def _trim_thought_answer_gap(text):
+    """Remove blank delimiter-padding lines from the DISPLAY only.
+
+    The dropdown inserts its own line break. Model-generated whitespace and
+    reasoning remain unchanged in the saved transcript and prompt.
+    """
+    return re.sub(r"^(?:[ \t]*\r?\n)+", "", text)
+
+
 class ThinkingStream:
     """Tk-thread renderer; new thoughts expand, close once, then obey the user."""
 
@@ -361,6 +370,8 @@ class ThinkingStream:
         self._round_active = True
         self._round_control = False
         self._bracketed_round = False
+        self._after_thought = False
+        self._gap_prefix = ""
 
     def feed(self, text, elapsed_s=0.0, *, final=False):
         app, stream = self.app, self.app.chat_stream
@@ -390,6 +401,8 @@ class ThinkingStream:
                 stream.tag_delete(f"tag_btn_{tid}", f"tag_body_{tid}")
                 stream.mark_unset(f"thought_end_{tid}")
                 stream.insert("end", value, "ai_msg")
+                self._after_thought = False
+                self._gap_prefix = ""
             elif kind == "close_unopened" and self._bracketed_round and not self._round_control:
                 # Without a template hint we first streamed this as ordinary
                 # prose. The actual closing marker proves it is reasoning.
@@ -399,7 +412,11 @@ class ThinkingStream:
                     tid = add_thought(app, prefix, duration_s=None, expanded=False)
                     self.ids.append(tid)
                 self._round_control = True
+                self._after_thought = bool(prefix.strip())
+                self._gap_prefix = ""
             elif kind == "open":
+                self._after_thought = False
+                self._gap_prefix = ""
                 self._round_control = True
                 self.started = float(elapsed_s)
                 self.active_id = add_thought(app, live=True)
@@ -415,7 +432,16 @@ class ThinkingStream:
                 update_thought(app, tid)
                 stream.mark_unset(f"thought_end_{tid}")
                 self.active_id = None
+                self._after_thought = True
+                self._gap_prefix = ""
             elif kind == "text":
+                if self._after_thought:
+                    self._gap_prefix += value
+                    if not self._gap_prefix.strip():
+                        continue
+                    value = _trim_thought_answer_gap(self._gap_prefix)
+                    self._after_thought = False
+                    self._gap_prefix = ""
                 stream.insert("end", value, "ai_msg")
         if final:
             stream.mark_unset(self._round_mark)
@@ -466,6 +492,7 @@ def render_segments(app, segments, *, duration_s=None, thought_durations=None, e
     available = list(existing_ids)
     times = iter(thought_durations or ())
     stream = app.chat_stream
+    after_thought = False
     for is_thought, value in segments:
         if is_thought:
             # A tokenizer may omit its opening delimiter; the final parser can
@@ -478,7 +505,13 @@ def render_segments(app, segments, *, duration_s=None, thought_durations=None, e
             measured = thought_duration(next(times, None))
             duration = measured if measured is not None else (app.thinking_meta.get(tid, {}).get("duration_s", duration_s) if tid else duration_s)
             add_thought(app, value, duration_s=duration, thought_id=tid, expanded=expanded)
+            after_thought = True
             continue
+        if after_thought:
+            if not value.strip():
+                continue
+            value = _trim_thought_answer_gap(value)
+            after_thought = False
         for index, part in enumerate(value.split("```")):
             if index % 2 == 0:
                 app._render_styled_markdown(part)

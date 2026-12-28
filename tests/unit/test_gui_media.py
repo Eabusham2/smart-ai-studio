@@ -234,3 +234,39 @@ def test_round_boundary_resets_unterminated_code_and_timing():
     timing.feed("thought</think>answer", 4)
     timing.feed(REASONING_ROUND_END, 5)
     assert timing.durations(completed_display_segments(raw + second)) == [3.0]
+
+
+def test_collapsed_thought_delimiter_padding_does_not_create_blank_display_lines(tk_root):
+    """Real Tk display chars and line geometry: live and replay are compact."""
+    from types import SimpleNamespace
+    from core.gui_thinking import ThinkingStream, render_segments, completed_display_segments
+    from core.tool_transcript import assistant_output_payload
+    stream = tk.Text(tk_root, wrap="word", spacing1=6, spacing3=6)
+    stream.pack(fill="both", expand=True)
+    app = SimpleNamespace(chat_stream=stream, thinking_cache={}, thinking_expanded={},
+                          thinking_meta={}, _think_counter=0, _code_counter=0,
+                          _on_toggle_thinking_dropdown=lambda tid: None,
+                          _render_styled_markdown=lambda value: stream.insert("end", value))
+    raw = "<think>actual reason</think>\n\n \nHi there!\n\nNext paragraph."
+    renderer = ThinkingStream(app)
+    for chunk in ("<think>actual reason</think>", "\n", "\n ", "\nHi there!", "\n\nNext paragraph."):
+        renderer.feed(chunk)
+    renderer.feed("", final=True)
+    def check():
+        visible = stream.tk.call(stream._w, "get", "-displaychars", "1.0", "end-1c")
+        assert visible.endswith("\nHi there!\n\nNext paragraph.")
+        assert not visible.endswith("\n\nHi there!\n\nNext paragraph.")
+        assert "actual reason" not in visible
+        tk_root.update_idletasks()
+        btn = stream.dlineinfo("1.0")
+        ans = stream.dlineinfo(stream.search("Hi there!", "1.0"))
+        assert btn is not None and ans is not None
+        assert ans[1] - btn[1] <= btn[3] + 16
+    check()
+    stream.delete("1.0", "end")
+    render_segments(app, completed_display_segments(raw))
+    check()
+    saved = assistant_output_payload(raw)
+    assert saved["raw_model_output"] == raw
+    assert "actual reason" in saved["model_content"]
+    assert "\n\n \nHi there!" in saved["model_content"]
