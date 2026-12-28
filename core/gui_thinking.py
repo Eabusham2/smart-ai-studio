@@ -442,12 +442,19 @@ def transcript_payload(segments, *, thought_durations=None):
 
 def transcript_segments(turn):
     text = str(turn.get("content", ""))
-    thoughts = turn.get("display_thoughts")
+    # Older or external callers may use display_thoughts for arbitrary UI
+    # metadata. Only well-formed records from the transcript parser represent
+    # model-generated reasoning; invalid metadata cannot break prompt packing.
+    thoughts = [
+        thought for thought in (turn.get("display_thoughts") or ())
+        if isinstance(thought, dict) and isinstance(thought.get("offset"), int)
+        and isinstance(thought.get("text"), str)
+    ]
     if not thoughts:
         return reasoning_segments(text)
     result, cursor = [], 0
     for thought in thoughts:
-        offset = max(cursor, min(len(text), int(thought["offset"])))
+        offset = max(cursor, min(len(text), thought["offset"]))
         result.extend(((False, text[cursor:offset]), (True, str(thought["text"]))))
         cursor = offset
     result.append((False, text[cursor:]))

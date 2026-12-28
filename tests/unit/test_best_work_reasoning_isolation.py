@@ -164,7 +164,11 @@ class BestWorkReasoningIsolationTests(unittest.TestCase):
         self.assertEqual(compared[0]['candidates'][0]['text'], '<think>' + sampled)
         self.assertEqual(actions, [('read_file', {'path': '<thinking>literal</thinking>'})])
         self.assertEqual(len(continuations), 1)
-        self.assertIn('<think>' + sampled, continuations[0])
+        # Historical native templates may discard think tags. The selected
+        # thought is presented in explicit ordinary assistant content, with
+        # the selected tool invocation and literal JSON still untouched.
+        self.assertIn('[Assistant thinking]\nORIGINAL_THOUGHT.\n[/Assistant thinking]\n' + action,
+                      continuations[0])
         self.assertNotIn('DISCARD_', continuations[0])
         self.assertNotIn('BEST_WORK_COMPARISON', continuations[0])
         self.assertIn('<think>AFTER_TOOL_THOUGHT.</think>Finished.', result)
