@@ -1,0 +1,114 @@
+"""Fail-closed equivalence checks for native and complete package reuse.
+
+This code only judges eligibility; the existing package assembler still checks
+each receipt, compiler key, binary digest and relocated launcher.
+"""
+from __future__ import annotations
+
+import ast
+import hashlib
+import re
+import sys
+
+# This function is an application entry point. The build tools never call it;
+# its signature/decorators are still part of the compiler fingerprint.
+_GENERATION = "generate_gguf_image"
+_POLL = ast.dump(ast.parse("if preview_poll is not None:\n    preview_poll()").body[0], include_attributes=False)
+
+
+def media_fingerprint(source: str) -> str:
+    tree = ast.parse(source)
+    found = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    if _GENERATION not in found or "run_gguf_media_command" not in found:
+        raise ValueError("Unknown media runtime layout")
+    # Only the application generation body is excluded. Imports, constants,
+    # signatures, defaults, source archive hashes and all verification code
+    # remain exact. The compiler probe calls the runner without a preview.
+    found[_GENERATION].body[:] = [ast.Pass()]
+    runner = found["run_gguf_media_command"]
+    args = runner.args
+    indices = [i for i, item in enumerate(args.kwonlyargs) if item.arg == "preview_poll"]
+    if indices:
+        if len(indices) != 1:
+            raise ValueError("Ambiguous preview parameter")
+        i = indices[0]
+        if not isinstance(args.kw_defaults[i], ast.Constant) or args.kw_defaults[i].value is not None:
+            raise ValueError("Preview callback is active by default")
+        del args.kwonlyargs[i]
+        del args.kw_defaults[i]
+        class StripPoll(ast.NodeTransformer):
+            def visit_If(self, node):
+                if ast.dump(node, include_attributes=False) == _POLL:
+                    return None
+                return self.generic_visit(node)
+        StripPoll().visit(runner)
+        if any(isinstance(node, ast.Name) and node.id == "preview_poll" for node in ast.walk(runner)):
+            raise ValueError("Preview callback affects compiler probe")
+    return hashlib.sha256(ast.dump(tree, include_attributes=False).encode()).hexdigest()
+
+
+def package_recipe_fingerprint(source: str) -> str:
+    """Compare the actual native package construction recipe, not scheduling.
+
+    The allowed omitted steps only fetch/reassemble previously verified packages
+    or add optional delta archives. Relocated verification still runs.
+    """
+    source = source.replace("\r\n", "\n")
+    if re.search(r"^(env|defaults):", source, re.M):
+        raise ValueError("Global build environment changed")
+    lines = source.splitlines()
+    start = lines.index("  package:")
+    end = next((i for i in range(start + 1, len(lines))
+                if re.match(r"^  [A-Za-z][A-Za-z0-9_-]*:", lines[i])), len(lines))
+    job = lines[start:end]
+    # Ignore job scheduling only (never commands, runner, matrix, env or permissions).
+    head, steps = job[:job.index("    steps:")], job[job.index("    steps:") + 1:]
+    cleaned = []
+    skip = False
+    for line in head:
+        if re.match(r"^    (if|needs):", line):
+            skip = True
+            continue
+        if skip and (not line.strip() or line.startswith("      ")):
+            continue
+        skip = False
+        cleaned.append(line)
+    blocks = []
+    for line in steps:
+        if line.startswith("      - "):
+            blocks.append([line])
+        elif blocks:
+            blocks[-1].append(line)
+        elif line.strip():
+            raise ValueError("Unknown package step layout")
+    ignored = {
+        "      - name: Fetch trusted complete package base for code-only changes",
+        "      - name: Reuse verified runtime and smoke-test changed application",
+        "      - name: Remove temporary package base",
+        "      - name: Create verified optional incremental download assets",
+    }
+    for block in blocks:
+        if block[0] in ignored:
+            continue
+        if block[0] == "      - uses: actions/checkout@v4":
+            # Fetching complete Git ancestry does not change the checked-out SHA.
+            if block[1:] == ["        with:", "          fetch-depth: 0"]:
+                block = block[:1]
+        if block[0] in {"      - name: Fetch matching ordinary CUDA image runtime",
+                        "      - name: Fetch matching ordinary CUDA wheels and CPU fallback"}:
+            # Artifact origin is independently validated in preflight and by
+            # the compiled receipt; the native input binaries must be identical.
+            block = [l for l in block if l not in {
+                "          run-id: ${{ needs.preflight.outputs.cuda_reuse_run_id || github.run_id }}",
+                "          github-token: ${{ secrets.GITHUB_TOKEN }}",
+            }]
+        if block[0] == "      - name: Build bundled runtime and test relocated first launch":
+            block = [l for l in block if l != "        if: steps.fast_package.outcome != 'success'"]
+        cleaned.extend(block)
+    return hashlib.sha256("\n".join(cleaned).encode()).hexdigest()
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1]
+    source = sys.stdin.read()
+    print({"media": media_fingerprint, "package": package_recipe_fingerprint}[mode](source))

@@ -40,7 +40,7 @@ def test_non_code_only_input_rejects_reused_package(tmp_path,changed):
     with pytest.raises(ValueError,match='full build'):
         code_changes(root,base,git(root,'rev-parse','HEAD'))
 
-@pytest.mark.parametrize('fault',[None,'runtime_change','other_repo','failed_package','expired','missing','diverged'])
+@pytest.mark.parametrize('fault',[None,'runtime_change','other_repo','failed_package','expired','missing','diverged','python_preview','changed_pin','changed_recipe'])
 def test_package_reuse_gate_fails_closed(tmp_path,fault):
     import json,shutil,textwrap
     node=shutil.which('node')
@@ -51,15 +51,60 @@ def test_package_reuse_gate_fails_closed(tmp_path,fault):
     harness=r"""
 const p=JSON.parse(process.argv[2]),old='a'.repeat(40),head='b'.repeat(40),results={};
 const core={setOutput:(k,v)=>results[k]=v,notice:()=>{}};
-const context={repo:{owner:'owner',repo:'repo'},ref:'refs/heads/main',eventName:'push',sha:head,workflow:'CI',runId:42};
+const context={repo:{owner:'owner',repo:'repo'},ref:'refs/heads/master',eventName:'push',sha:head,workflow:'CI',runId:42};
 const jobsMethod=()=>{}, artifactsMethod=()=>{};
 const targets=['Linux-x86_64','Windows-x86_64','macOS-arm64'];
+const changed=(p.fault==='python_preview'||p.fault==='changed_pin')?'core/gguf_image_runtime.py':p.fault==='changed_recipe'?'.github/workflows/ci-build-release.yml':p.fault==='runtime_change'?'requirements.txt':'core/example.py';
 const github={paginate:async(m)=>m===jobsMethod?targets.map((t,i)=>({name:`Portable and Setup (${t}, no models)`,conclusion:p.fault==='failed_package'&&i===0?'failure':'success'})):
 targets.filter((t,i)=>!(p.fault==='missing'&&i===0)).map((t,i)=>({name:'SmartAI-ready-'+t,expired:p.fault==='expired'&&i===0,size_in_bytes:100,expires_at:'2999-01-01T00:00:00Z'})),
-rest:{repos:{compareCommits:async()=>({data:{status:p.fault==='diverged'?'diverged':'ahead',files:[{status:'modified',filename:p.fault==='runtime_change'?'requirements.txt':'core/example.py'}]}})},
+rest:{repos:{compareCommits:async()=>({data:{status:p.fault==='diverged'?'diverged':'ahead',files:[{status:'modified',filename:changed}]}}),
+getContent:async({path,ref})=>({data:{type:'file',encoding:'base64',sha:'c'.repeat(40),content:Buffer.from(path.endsWith('.yml')&&ref===old?p.workflow.replaceAll('python tools/build_release_package.py --target','python tools/different.py --target'):path.endsWith('.yml')?p.workflow:ref===old&&p.fault==='changed_pin'?p.media.replace('52491bd9f1fc15281791723bdff13baab7fd6819','12491bd9f1fc15281791723bdff13baab7fd6819'):p.media).toString('base64')}})},
 actions:{listWorkflowRunsForRepo:async()=>({data:{workflow_runs:[{id:41,name:'CI',path:'.github/workflows/ci-build-release.yml',head_sha:old,head_branch:'main',head_repository:{full_name:p.fault==='other_repo'?'fork/repo':'owner/repo'}}]}}),listJobsForWorkflowRun:jobsMethod,listWorkflowRunArtifacts:artifactsMethod}}};
-(async()=>{await (new Function('github','context','core',`return (async()=>{${p.script}})()`))(github,context,core);console.log(JSON.stringify(results));})().catch(e=>{console.error(e);process.exit(1)});
+(async()=>{await (new Function('github','context','core','require',`return (async()=>{${p.script}})()`))(github,context,core,require);console.log(JSON.stringify(results));})().catch(e=>{console.error(e);process.exit(1)});
 """
     path=tmp_path/'gate.js';path.write_text(harness)
-    result=subprocess.run([node,str(path),json.dumps(dict(script=script,fault=fault))],capture_output=True,text=True,check=True)
-    assert json.loads(result.stdout)['package_base_run_id']==('41' if fault is None else '')
+    result=subprocess.run([node,str(path),json.dumps(dict(script=script,fault=fault,workflow=source,media=(Path(__file__).resolve().parents[2]/'core/gguf_image_runtime.py').read_text()))],capture_output=True,text=True,check=True)
+    assert json.loads(result.stdout)['package_base_run_id']==('41' if fault in (None,'python_preview') else '')
+
+def test_media_fingerprint_covers_native_pins_and_probe_but_not_app_generation():
+    from tools.ci_reuse_contract import media_fingerprint
+    source = (Path(__file__).resolve().parents[2] / 'core/gguf_image_runtime.py').read_text()
+    assert media_fingerprint(source) == media_fingerprint(source.replace(
+        'Generate and decode real pixels, then atomically publish the result.',
+        'Updated application generation implementation.'))
+    # Compiler pins and probe code are not excluded.
+    assert media_fingerprint(source) != media_fingerprint(source.replace(
+        '52491bd9f1fc15281791723bdff13baab7fd6819', '12491bd9f1fc15281791723bdff13baab7fd6819'))
+    assert media_fingerprint(source) != media_fingerprint(source.replace(
+        'The native media executable reports a different publisher revision.',
+        'Different probe message.'))
+    with pytest.raises(ValueError, match='active by default'):
+        media_fingerprint(source.replace('preview_poll=None', 'preview_poll=True'))
+    with pytest.raises(ValueError, match='affects compiler probe'):
+        media_fingerprint(source.replace('preview_poll()', 'preview_poll(1)'))
+
+
+def test_package_recipe_fingerprint_is_independent_of_preflight_but_not_build():
+    from tools.ci_reuse_contract import package_recipe_fingerprint
+    source = (Path(__file__).resolve().parents[2] / '.github/workflows/ci-build-release.yml').read_text()
+    assert package_recipe_fingerprint(source) == package_recipe_fingerprint(
+        source.replace('Detect reusable ordinary CUDA artifacts', 'New scheduling label'))
+    assert package_recipe_fingerprint(source) != package_recipe_fingerprint(
+        source.replace('python tools/build_release_package.py --target', 'python tools/changed_builder.py --target'))
+    with pytest.raises(ValueError,match='Global build environment'):
+        package_recipe_fingerprint(source.replace('jobs:\n','env:\n  CHANGED: 1\njobs:\n',1))
+
+
+def test_only_deliberately_retired_unbundled_root_scripts_are_ignored(tmp_path):
+    root, _ = repo(tmp_path)
+    (root/"run_master.py").write_text("legacy")
+    git(root,"add","-A");git(root,"commit","-qm","old standalone")
+    base=git(root,"rev-parse","HEAD")
+    (root/"run_master.py").unlink()
+    git(root,"add","-A");git(root,"commit","-qm","retire standalone")
+    assert code_changes(root,base,git(root,"rev-parse","HEAD")) == []
+    base=git(root,"rev-parse","HEAD")
+    (root/"run_master.py").write_text("new code")
+    git(root,"add","-A");git(root,"commit","-qm","reintroduced root")
+    with pytest.raises(ValueError,match="full build"):
+        code_changes(root,base,git(root,"rev-parse","HEAD"))

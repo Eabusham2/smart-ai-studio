@@ -22,7 +22,7 @@ def test_cuda_reuse_requires_verified_inputs_and_all_artifacts(tmp_path, fault):
     harness = r"""
 const p=JSON.parse(process.argv[2]), old='b'.repeat(40), head='a'.repeat(40), outputs={};
 const core={setOutput:(k,v)=>outputs[k]=v,notice:()=>{}};
-const context={repo:{owner:'owner',repo:'repo'},eventName:'push',ref:'refs/heads/main',sha:head,runId:42,workflow:'CI'};
+const context={repo:{owner:'owner',repo:'repo'},eventName:'push',ref:'refs/heads/master',sha:head,runId:42,workflow:'CI'};
 const jobsMethod=()=>{}, artifactsMethod=()=>{};
 const github={paginate:async(method)=>method===jobsMethod?p.jobs.map((name,i)=>({name,conclusion:p.fault==='failed_job'&&i===0?'failure':'success'})):
  p.names.filter((name,i)=>!(p.fault==='missing'&&i===0)).concat(p.fault==='duplicate'?[p.names[0]]:[]).map((name,i)=>({name,expired:p.fault==='expired'&&i===0,expires_at:'2999-01-01T00:00:00Z',size_in_bytes:100})),

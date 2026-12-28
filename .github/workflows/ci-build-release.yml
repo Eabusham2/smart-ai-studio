@@ -2,17 +2,13 @@ name: CI & Auto-Release on Commit Pipeline
 
 on:
   push:
-    branches: [ master, main ]
+    branches: [ master ]
     tags:
       - 'v*'
   pull_request:
-    branches: [ master, main ]
+    branches: [ master ]
   workflow_dispatch:
     inputs:
-      publish_verified_v2310:
-        description: "Publish only the already verified v2.3.10 packages"
-        type: boolean
-        default: false
       publish_release:
         description: 'Publish packages after green CI (default branch or version tag only)'
         required: false
@@ -40,7 +36,6 @@ concurrency:
 
 jobs:
   preflight:
-    if: github.event_name != 'workflow_dispatch' || !inputs.publish_verified_v2310
     name: Verify Existing Green Gate
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -56,13 +51,16 @@ jobs:
       package_base_commit: ${{ steps.package_base.outputs.package_base_commit }}
       release_already_published: ${{ steps.existing_release.outputs.release_already_published }}
     steps:
+      - name: Check out exact current source for reuse verification
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: actions/checkout@v4
       - name: Avoid rebuilding packages for an already published version
         id: existing_release
         uses: actions/github-script@v7
         with:
           script: |
             core.setOutput('release_already_published','false');
-            if(context.eventName!=='push'||!['refs/heads/main','refs/heads/master'].includes(context.ref))return;
+            if(context.eventName!=='push'||context.ref !== 'refs/heads/master')return;
             try {
               const {data:file}=await github.rest.repos.getContent({...context.repo,path:'pyproject.toml',ref:context.sha});
               if(file.type!=='file'||file.encoding!=='base64')return;
@@ -87,7 +85,7 @@ jobs:
             // Ordinary runs execute the focused model-free gate. A manual
             // full_tests run always executes the complete regression matrix.
             if (context.eventName !== 'push') return;
-            if (!['refs/heads/master', 'refs/heads/main'].includes(context.ref)) return;
+            if (context.ref !== 'refs/heads/master') return;
 
             const { owner, repo } = context.repo;
             const commit = await github.rest.repos.getCommit({
@@ -177,6 +175,7 @@ jobs:
             const pr = context.payload.pull_request;
             if (pr && pr.head.repo?.full_name !== `${owner}/${repo}`) return;
             const sourceBranch = pr ? pr.head.ref : context.ref.replace('refs/heads/', '');
+            const defaultPush = !pr && context.eventName === 'push' && ['main','master'].includes(sourceBranch);
             const workflowPath = '.github/workflows/ci-build-release.yml';
             const inputs = ['core/native_exactness.py', 'tools/prepare_speculative_runtime.py'];
             // Only the job's scheduling condition may differ. Runner, matrix,
@@ -206,12 +205,12 @@ jobs:
               const definition = nativeDefinition((await fileAt(workflowPath, context.sha)).text);
               if (!definition) return;
               const { data } = await github.rest.actions.listWorkflowRunsForRepo({
-                owner, repo, branch: sourceBranch, event: pr ? 'pull_request' : context.eventName, status: 'completed', per_page: 30,
+                owner, repo, ...(defaultPush ? {} : {branch: sourceBranch}), event: pr ? 'pull_request' : context.eventName, status: 'completed', per_page: 50,
               });
               for (const run of data.workflow_runs) {
                 if (run.id === context.runId || run.name !== context.workflow || run.path !== workflowPath ||
                     run.head_repository?.full_name !== `${owner}/${repo}` ||
-                    run.head_branch !== sourceBranch ||
+                    (defaultPush ? !['main','master'].includes(run.head_branch) : run.head_branch !== sourceBranch) ||
                     (pr && !run.pull_requests.some(item => item.number === pr.number && item.base.sha === pr.base.sha))) continue;
                 try {
                   // A head containing the recorded base has the same build tree
@@ -262,29 +261,45 @@ jobs:
           script: |
             core.setOutput('package_base_run_id','');
             core.setOutput('package_base_commit','');
-            if (context.eventName !== 'push' || !['refs/heads/main','refs/heads/master'].includes(context.ref)) return;
+            if (context.eventName !== 'push' || context.ref !== 'refs/heads/master') return;
             const {owner,repo}=context.repo;
-            const branch=context.ref.replace('refs/heads/','');
             const workflowPath='.github/workflows/ci-build-release.yml';
             const targets=['Linux-x86_64','Windows-x86_64','macOS-arm64'];
-            function allowed(path) {
+            function allowed(path,status) {
+              if(status==='removed' && ['complete_unified_engine.py','engine_addon_full_completion.py','eval_telemetry_monitor.py','live_monitor.py','live_stats.py','mem_watchdog.py','ogp_dashboard.py','run_autonomous_benchmarks.py','run_flagship_evaluation.py','run_frontier_benchmarks.py','run_live_master_evaluation.py','run_master.py','run_master_autonomous_pipeline.py','run_real_mlx_pipeline.py','studio_addon_enhancer.py','test_live_outputs.py','test_live_pipeline.py','verify_full_codebase_integrity.py'].includes(path))return true;
               // The native package assembler independently checks Git ancestry
               // and the exact diff (including version-only pyproject edits).
-              if (['app_gui.py','main.py','master_4000_eval_suite.py','run_studio_complete.py','pyproject.toml'].includes(path)) return true;
+              if (['app_gui.py','main.py','master_4000_eval_suite.py','run_studio_complete.py','pyproject.toml',
+                   workflowPath,'tools/build_incremental_packages.py','tools/fast_package.py','tools/portable_download.py',
+                   'tools/prepare_release_helpers.py','tools/render_release_notes.py','tools/run_ci_tests.py',
+                   'tools/verify_release_packages.py','tools/ci_reuse_contract.py'].includes(path)) return true;
               if (/^(docs|tests)\//.test(path)) return true;
               return /^(core|config|memory|consolidation|eval)\/.+\.py$/.test(path) &&
-                     !['core/gguf_image_runtime.py','core/native_exactness.py','core/prism_speculative_engine.py',
+                     !['core/native_exactness.py','core/prism_speculative_engine.py',
                         'core/recurrent_depth_native.py','core/recurrent_media_native.py'].includes(path);
             }
+            async function fingerprint(path, ref, mode) {
+              const {data}=await github.rest.repos.getContent({owner,repo,path,ref});
+              if(data.type!=='file'||data.encoding!=='base64'||!/^([a-f0-9]{40})$/.test(data.sha))throw Error('Unverifiable '+path);
+              return require('child_process').execFileSync('python3',['tools/ci_reuse_contract.py',mode],
+                {input:Buffer.from(data.content,'base64'),encoding:'utf8'}).trim();
+            }
             try {
-              const {data}=await github.rest.actions.listWorkflowRunsForRepo({owner,repo,branch,event:'push',status:'completed',per_page:30});
+              const {data}=await github.rest.actions.listWorkflowRunsForRepo({owner,repo,event:'push',status:'completed',per_page:50});
               for (const run of data.workflow_runs) {
                 if (run.id===context.runId || run.name!==context.workflow || run.path!==workflowPath ||
-                    run.head_repository?.full_name!==`${owner}/${repo}` || run.head_branch!==branch) continue;
+                    run.head_repository?.full_name!==`${owner}/${repo}` || !['main','master'].includes(run.head_branch)) continue;
                 try {
                   const {data:comparison}=await github.rest.repos.compareCommits({owner,repo,base:run.head_sha,head:context.sha});
                   if (comparison.status!=='ahead'||!Array.isArray(comparison.files)||comparison.files.length>=300||
-                      !comparison.files.every(file=>['added','modified','removed'].includes(file.status)&&allowed(file.filename))) continue;
+                      !comparison.files.every(file=>['added','modified','removed'].includes(file.status)&&allowed(file.filename,file.status))) continue;
+                  let compatible=true;
+                  for (const [path,mode] of [[workflowPath,'package'],['core/gguf_image_runtime.py','media']]) {
+                    if(comparison.files.some(file=>file.filename===path)) {
+                      if(await fingerprint(path,run.head_sha,mode)!==await fingerprint(path,context.sha,mode)){compatible=false;break;}
+                    }
+                  }
+                  if(!compatible)continue;
                   const jobs=await github.paginate(github.rest.actions.listJobsForWorkflowRun,{owner,repo,run_id:run.id,filter:'latest',per_page:100});
                   if (!targets.every(target=>jobs.filter(job=>job.name===`Portable and Setup (${target}, no models)`&&job.conclusion==='success').length===1)) continue;
                   const artifacts=await github.paginate(github.rest.actions.listWorkflowRunArtifacts,{owner,repo,run_id:run.id,per_page:100});
@@ -306,10 +321,9 @@ jobs:
         with:
           script: |
             core.setOutput('cuda_reuse_run_id', '');
-            if (context.eventName !== 'push' || !['refs/heads/main','refs/heads/master'].includes(context.ref)) return;
+            if (context.eventName !== 'push' || context.ref !== 'refs/heads/master') return;
             const {owner,repo} = context.repo;
-            const branch = context.ref.replace('refs/heads/','');
-            const workflowPath = '.github/workflows/ci-build-release.yml';
+                        const workflowPath = '.github/workflows/ci-build-release.yml';
             const inputs = ['tools/build_release_package.py','tools/build_gguf_media_runtime.py',
               'core/gguf_image_runtime.py','bootstrap_runtime.py','accelerator_runtime.py',
               'packaging/python-runtimes.json','requirements.txt'];
@@ -340,17 +354,22 @@ jobs:
             }
             try {
               const current = await Promise.all(inputs.map(path=>fileAt(path,context.sha)));
+              function mediaEquivalent(a,b) {
+                if(a.sha===b.sha)return true;
+                const digest=t=>require('child_process').execFileSync('python3',['tools/ci_reuse_contract.py','media'],{input:t,encoding:'utf8'}).trim();
+                return digest(a.text)===digest(b.text);
+              }
               const currentDefinition = definition((await fileAt(workflowPath,context.sha)).text);
               if (!currentDefinition) return;
-              const {data} = await github.rest.actions.listWorkflowRunsForRepo({owner,repo,branch,event:'push',status:'completed',per_page:30});
+              const {data} = await github.rest.actions.listWorkflowRunsForRepo({owner,repo,event:'push',status:'completed',per_page:50});
               for (const run of data.workflow_runs) {
                 if (run.id === context.runId || run.name !== context.workflow || run.path !== workflowPath ||
-                    run.head_repository?.full_name !== `${owner}/${repo}` || run.head_branch !== branch) continue;
+                    run.head_repository?.full_name !== `${owner}/${repo}` || !['main','master'].includes(run.head_branch)) continue;
                 try {
                   const {data:comparison} = await github.rest.repos.compareCommits({owner,repo,base:run.head_sha,head:context.sha});
                   if (!['ahead','identical'].includes(comparison.status)) continue;
                   const previous = await Promise.all(inputs.map(path=>fileAt(path,run.head_sha)));
-                  if (previous.some((file,i)=>file.sha !== current[i].sha) ||
+                  if (previous.some((file,i)=>inputs[i]==='core/gguf_image_runtime.py' ? !mediaEquivalent(file,current[i]) : file.sha !== current[i].sha) ||
                       definition((await fileAt(workflowPath,run.head_sha)).text) !== currentDefinition) continue;
                   const jobs=await github.paginate(github.rest.actions.listJobsForWorkflowRun,{owner,repo,run_id:run.id,filter:'latest',per_page:100});
                   if (!jobNames.every(name=>jobs.filter(item=>item.name===name&&item.conclusion==='success').length===1)) continue;
@@ -377,10 +396,9 @@ jobs:
             // regression/MLX gates or package verification. Compiled input trees,
             // exact job definitions and every artifact must match; package build
             // still validates all current build keys, pinned source and file hashes.
-            if (context.eventName !== 'push' || !['refs/heads/main','refs/heads/master'].includes(context.ref)) return;
+            if (context.eventName !== 'push' || context.ref !== 'refs/heads/master') return;
             const {owner, repo} = context.repo;
-            const branch = context.ref.replace('refs/heads/', '');
-            const workflowPath = '.github/workflows/ci-build-release.yml';
+                        const workflowPath = '.github/workflows/ci-build-release.yml';
             const targets = ['Linux-x86_64','Windows-x86_64','macOS-arm64'];
             const kinds = ['gguf','prism','bitnet','strata'];
             const jobNames = targets.flatMap(target => kinds.map(kind => `Compile Pro Worker (${target}, ${kind}, no models)`));
@@ -419,18 +437,23 @@ jobs:
               // must match exactly, so package-only fixes do not recompile Pro.
               const {data:toolFiles} = await github.rest.git.getTree({owner,repo,tree_sha:toolTree.sha});
               if (toolFiles.truncated || !toolFiles.tree.some(entry => entry.path === 'build_release_package.py' && entry.type === 'blob')) throw Error('Unverifiable tool tree');
-              const compiledInputs = toolFiles.tree.filter(entry => !['build_release_package.py','build_incremental_packages.py','verify_release_packages.py','fast_package.py','run_ci_tests.py','prepare_release_helpers.py','portable_download.py','render_release_notes.py'].includes(entry.path))
+              const compiledInputs = toolFiles.tree.filter(entry => !['build_release_package.py','build_incremental_packages.py','verify_release_packages.py','fast_package.py','ci_reuse_contract.py','run_ci_tests.py','prepare_release_helpers.py','portable_download.py','render_release_notes.py'].includes(entry.path))
                 .map(({path,type,mode,sha}) => ({path,type,mode,sha})).sort((a,b) => a.path.localeCompare(b.path));
               if (!compiledInputs.length || compiledInputs.some(entry => !/^[a-f0-9]{40}$/.test(entry.sha))) throw Error('Unverifiable tool entries');
-              return JSON.stringify([compiledInputs, media.sha]);
+              const {data:blob}=await github.rest.git.getBlob({owner,repo,file_sha:media.sha});
+              if(blob.encoding!=='base64'||blob.sha!==media.sha)throw Error('Unverifiable runtime source');
+              const mediaContract=require('child_process').execFileSync('python3',['tools/ci_reuse_contract.py','media'],
+                {input:Buffer.from(blob.content,'base64'),encoding:'utf8'}).trim();
+              if(!/^[a-f0-9]{64}$/.test(mediaContract))throw Error('Invalid media compiler contract');
+              return JSON.stringify([compiledInputs, mediaContract]);
             }
             try {
               const [inputs,currentDefinition] = await Promise.all([buildInputs(context.sha),workflowAt(context.sha)]);
               if (!currentDefinition) return;
-              const {data} = await github.rest.actions.listWorkflowRunsForRepo({owner,repo,branch,event:'push',status:'completed',per_page:30});
+              const {data} = await github.rest.actions.listWorkflowRunsForRepo({owner,repo,event:'push',status:'completed',per_page:50});
               for (const run of data.workflow_runs) {
                 if (run.id === context.runId || run.name !== context.workflow || run.path !== workflowPath ||
-                    run.head_repository?.full_name !== `${owner}/${repo}` || run.head_branch !== branch) continue;
+                    run.head_repository?.full_name !== `${owner}/${repo}` || !['main','master'].includes(run.head_branch)) continue;
                 try {
                   const {data:comparison} = await github.rest.repos.compareCommits({owner,repo,base:run.head_sha,head:context.sha});
                   if (!['ahead','identical'].includes(comparison.status)) continue;
@@ -1049,7 +1072,7 @@ jobs:
        (github.event_name == 'workflow_dispatch' &&
         (inputs.verify_packages ||
          (inputs.publish_release &&
-          (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))))))
+          (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))))))
     permissions:
       contents: read
       actions: read
@@ -1132,7 +1155,7 @@ jobs:
        (github.event_name == 'workflow_dispatch' &&
         (inputs.verify_packages ||
          (inputs.publish_release &&
-          (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))))))
+          (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))))))
     permissions:
       contents: read
       actions: read
@@ -1379,107 +1402,6 @@ jobs:
           path: release-assets.json
           if-no-files-found: error
 
-  publish-verified-v2310:
-    name: Publish already verified v2.3.10 packages
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_verified_v2310 && github.ref == 'refs/heads/main'
-    concurrency:
-      group: smartai-release-${{ github.repository }}-latest
-      cancel-in-progress: false
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      RELEASE_TAG: v2.3.10
-      RELEASE_COMMIT: 55ae8017a194fd6a380541a3f1d4688f78a560a9
-      SOURCE_RUN: '52144657045'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Verify exact trusted source run and package artifacts
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const {owner,repo}=context.repo;
-            const run_id=Number(process.env.SOURCE_RUN);
-            const {data:run}=await github.rest.actions.getWorkflowRun({owner,repo,run_id});
-            if(run.head_sha!==process.env.RELEASE_COMMIT||run.head_branch!=='main'||run.event!=='push'||run.head_repository.full_name!==`${owner}/${repo}`||run.status!=='completed'||run.path!=='.github/workflows/ci-build-release.yml')throw Error('Wrong source build');
-            const {data:relation}=await github.rest.repos.compareCommits({owner,repo,base:process.env.RELEASE_COMMIT,head:context.sha});
-            if(!['ahead','identical'].includes(relation.status))throw Error('Source build is not an ancestor');
-            const jobs=await github.paginate(github.rest.actions.listJobsForWorkflowRun,{owner,repo,run_id,filter:'latest',per_page:100});
-            const names=['Verify Existing Green Gate','Regression Gate (ubuntu-latest, Python 3.11)','Native MLX Learning (ubuntu-latest, cpu)','Native MLX Learning (windows-latest, cpu)','Native MLX Learning (macos-latest, metal)','Reuse Native Verifier (cpu, verified artifact)','Reuse Native Verifier (metal, verified artifact)',
-              ...['Linux-x86_64','Windows-x86_64','macOS-arm64'].map(target=>`Portable and Setup (${target}, no models)`),
-              ...['Linux-x86_64','Windows-x86_64'].flatMap(target=>['media','wheels'].map(component=>`Compile Package CUDA (${target}, ${component}, no models)`))];
-            if(!names.every(name=>jobs.filter(job=>job.name===name&&job.conclusion==='success').length===1))throw Error('A required build or verification job failed');
-            const artifacts=await github.paginate(github.rest.actions.listWorkflowRunArtifacts,{owner,repo,run_id,per_page:100});
-            for(const [name,id] of [['SmartAI-ready-Windows-x86_64',17999842622],['SmartAI-ready-Linux-x86_64',17999183764],['SmartAI-ready-macOS-arm64',17998962906]]) {
-              const matches=artifacts.filter(a=>a.name===name);
-              if(matches.length!==1||matches[0].id!==id||matches[0].expired||!/^sha256:[a-f0-9]{64}$/.test(matches[0].digest||''))throw Error('Unverified original artifact: '+name);
-            }
-            const {data:ref}=await github.rest.git.getRef({owner,repo,ref:'heads/main'});
-            if(ref.object.sha!==context.sha)throw Error('Newer source work superseded this publication');
-      - name: Fetch exact successful package artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: SmartAI-ready-*
-          path: dist
-          merge-multiple: true
-          run-id: '52144657045'
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Verify original package bytes and split Setup helpers
-        run: python -m tools.prepare_release_helpers dist --commit "$RELEASE_COMMIT" --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY"
-      - name: Build and verify the canonical Mac installer
-        run: |
-          python -m tools.build_macos_full_installer --receipt dist/SmartAI-macOS-arm64.receipt.json --output-dir dist --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT"
-          unzip -p dist/Install-SmartAI-macOS-Full.zip Install-SmartAI-macOS-Full.command | /bin/bash -n
-          python tools/verify_release_packages.py dist --require-cuda --commit "$RELEASE_COMMIT" --include-installer --manifest release-assets.json
-      - name: Create immutable version draft and upload verified assets
-        shell: bash
-        run: |
-          if gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null | grep -qx false; then
-            echo "Version already published; never overwrite." >&2; exit 1
-          fi
-          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --target "$RELEASE_COMMIT" --title "Smart AI Studio $RELEASE_TAG" --draft --notes "Packaging verified release assets"
-          fi
-          python - <<'PYUPLOAD'
-          from pathlib import Path
-          import json,os,subprocess
-          rows=json.loads(Path('release-assets.json').read_text())['assets']
-          for row in rows:
-              subprocess.run(['gh','release','upload',os.environ['RELEASE_TAG'],str(Path('dist')/row['name']),'--clobber'],check=True)
-          PYUPLOAD
-          GITHUB_SHA="$RELEASE_COMMIT" python tools/render_release_notes.py
-      - name: Verify remote uploaded digests then publish exact tested commit
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs=require('fs').promises,{owner,repo}=context.repo;
-            const tag=process.env.RELEASE_TAG,commit=process.env.RELEASE_COMMIT;
-            const manifest=JSON.parse(await fs.readFile('release-assets.json','utf8'));
-            if(manifest.schema!==1||manifest.commit!==commit||!Array.isArray(manifest.assets)||manifest.assets.length<10||manifest.assets.length>64||new Set(manifest.assets.map(x=>x.name)).size!==manifest.assets.length)throw Error('Invalid release manifest');
-            const releases=await github.paginate(github.rest.repos.listReleases,{owner,repo,per_page:100});
-            const release=releases.find(item=>item.tag_name===tag&&item.draft);
-            if(!release)throw Error('No matching draft; refusing to overwrite published release');
-            const assets=await github.paginate(github.rest.repos.listReleaseAssets,{owner,repo,release_id:release.id,per_page:100});
-            if(assets.length!==manifest.assets.length)throw Error('Unexpected extra assets');
-            for(const row of manifest.assets){
-              const matches=assets.filter(a=>a.name===row.name);
-              if(matches.length!==1||matches[0].state!=='uploaded'||matches[0].size!==row.size||matches[0].digest!=='sha256:'+row.sha256)throw Error('Asset verification failed: '+row.name);
-            }
-            const {data:ref}=await github.rest.git.getRef({owner,repo,ref:'heads/main'});
-            if(ref.object.sha!==context.sha)throw Error('Newer source work superseded publication');
-            try {
-              const {data:existing}=await github.rest.git.getRef({owner,repo,ref:'tags/'+tag});
-              if(existing.object.type!=='commit'||existing.object.sha!==commit)throw Error('Version tag already points elsewhere');
-            }catch(error){if(error.status!==404)throw error;}
-            await github.rest.repos.updateRelease({owner,repo,release_id:release.id,name:'Smart AI Studio '+tag,body:await fs.readFile('smartai-release-notes.md','utf8'),target_commitish:commit,draft:false,make_latest:'true'});
-            const {data:published}=await github.rest.repos.getReleaseByTag({owner,repo,tag});
-            const {data:versionRef}=await github.rest.git.getRef({owner,repo,ref:'tags/'+tag});
-            if(published.draft||versionRef.object.sha!==commit)throw Error('Published version identity mismatch');
-            core.notice('Published exact verified v2.3.10 package commit '+commit);
-
   build-and-release:
     name: Build & Auto-Publish Release Packages
     needs: [preflight, test, mlx-learning, native-build, reuse-native, recurrent-build, recurrent-media-build, package]
@@ -1487,7 +1409,7 @@ jobs:
       always() &&
       (github.event_name == 'push' ||
        (github.event_name == 'workflow_dispatch' && inputs.publish_release &&
-        (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))) &&
+        (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))) &&
       needs.preflight.result == 'success' &&
       needs.package.result == 'success' &&
       (needs.preflight.outputs.reuse_green == 'true' ||

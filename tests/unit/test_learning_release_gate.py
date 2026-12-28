@@ -80,7 +80,7 @@ def test_native_learning_lanes_fail_on_errors_and_require_both_devices():
 
 @pytest.mark.parametrize("worker", ["recurrent-build", "recurrent-media-build"])
 def test_recurrent_reuse_allows_packaging_but_never_bypasses_release_tests(worker):
-    ref = "refs/heads/main"
+    ref = "refs/heads/master"
     assert not job_allowed("package", "push", ref, failure=worker)
     assert job_allowed("package", "push", ref, recurrent_reuse=True, failure=worker)
     assert not release_allowed("push", ref, recurrent_reuse=True, failure="test")
@@ -121,9 +121,9 @@ def test_cuda_compiles_are_separate_parallel_required_jobs():
     assert 'export CMAKE_GENERATOR=Ninja' in build['run']
     package = jobs['package']
     assert 'package-cuda-build' in package['needs']
-    assert not job_allowed('package', 'push', 'refs/heads/main', failure='package-cuda-build')
-    assert not job_allowed('package', 'push', 'refs/heads/main', reuse=True, failure='package-cuda-build')
-    assert not job_allowed('package', 'push', 'refs/heads/main', recurrent_reuse=True, failure='package-cuda-build')
+    assert not job_allowed('package', 'push', 'refs/heads/master', failure='package-cuda-build')
+    assert not job_allowed('package', 'push', 'refs/heads/master', reuse=True, failure='package-cuda-build')
+    assert not job_allowed('package', 'push', 'refs/heads/master', recurrent_reuse=True, failure='package-cuda-build')
     build = next(step for step in package['steps'] if step.get('name') == 'Build bundled runtime and test relocated first launch')
     assert build['env']['SMARTAI_REQUIRE_PREBUILT_CUDA'] == '1'
     assert 'package-cuda-media-downloads' in build['env']['SMARTAI_PREBUILT_CUDA_MEDIA_DIR']
@@ -131,13 +131,13 @@ def test_cuda_compiles_are_separate_parallel_required_jobs():
     for component in ('media', 'wheels'):
         downloads = [step for step in package['steps'] if step.get('uses') == 'actions/download-artifact@v4' and step.get('with', {}).get('name', '').endswith('-' + component) and 'SmartAI-package-cuda-' in step['with']['name']]
         assert len(downloads) == 1 and downloads[0]['with']['run-id'] == '${{ needs.preflight.outputs.cuda_reuse_run_id || github.run_id }}'
-    assert job_allowed('package','push','refs/heads/main',cuda_reuse=True,skipped='package-cuda-build')
-    assert not job_allowed('package','push','refs/heads/main',skipped='package-cuda-build')
-    assert not job_allowed('package','push','refs/heads/main',cuda_reuse=True,failure='package-cuda-build')
+    assert job_allowed('package','push','refs/heads/master',cuda_reuse=True,skipped='package-cuda-build')
+    assert not job_allowed('package','push','refs/heads/master',skipped='package-cuda-build')
+    assert not job_allowed('package','push','refs/heads/master',cuda_reuse=True,failure='package-cuda-build')
 
 
 def test_already_published_source_commit_skips_packaging_without_bypassing_manual_verification():
-    ref='refs/heads/main'
+    ref='refs/heads/master'
     assert not job_allowed('package','push',ref,already_published=True)
     assert not job_allowed('package-cuda-build','push',ref,already_published=True)
     assert job_allowed('package','workflow_dispatch',ref,verify_packages=True)

@@ -19,6 +19,7 @@ from tools import build_release_package as builder
 from tools.build_incremental_packages import archive_reader, ROOT_NAMES, delta
 from tools.portable_download import write_linux_downloader, write_windows_downloader
 from tools.verify_release_packages import file_record
+from tools.ci_reuse_contract import media_fingerprint, package_recipe_fingerprint
 
 ROOT=Path(__file__).resolve().parents[1]
 VERSION=re.compile(r'^version\s*=\s*"([^"]+)"\s*$',re.M)
@@ -26,9 +27,19 @@ APP_ROOTS={'core','config','memory','consolidation','eval'}
 APP_FILES={'app_gui.py','main.py','master_4000_eval_suite.py','run_studio_complete.py'}
 APP_DOCS={'docs/ternary-speedups.md','docs/bonsai25-models.md','docs/local-model-api.md',
           'docs/eagle4-acceleration.md','docs/qwen4-presets.md'}
-NATIVE_FILES={'core/gguf_image_runtime.py','core/native_exactness.py','core/prism_speculative_engine.py',
+NATIVE_FILES={'core/native_exactness.py','core/prism_speculative_engine.py',
               'core/recurrent_depth_native.py','core/recurrent_media_native.py'}
+# These are release assembly/verification scripts, not files in the packaged
+# application's dependency tree. The current versions execute after overlay.
+RELEASE_ONLY={'tools/build_incremental_packages.py','tools/fast_package.py',
+              'tools/portable_download.py','tools/prepare_release_helpers.py',
+              'tools/render_release_notes.py','tools/run_ci_tests.py',
+              'tools/verify_release_packages.py','tools/ci_reuse_contract.py'}
 
+
+# Source-only standalone predecessors of the canonical desktop/evaluation entry
+# points. Eligible only for deletion; they were never embedded in release assets.
+RETIRED_ROOT_ONLY={'complete_unified_engine.py','engine_addon_full_completion.py','eval_telemetry_monitor.py','live_monitor.py','live_stats.py','mem_watchdog.py','ogp_dashboard.py','run_autonomous_benchmarks.py','run_flagship_evaluation.py','run_frontier_benchmarks.py','run_live_master_evaluation.py','run_master.py','run_master_autonomous_pipeline.py','run_real_mlx_pipeline.py','studio_addon_enhancer.py','test_live_outputs.py','test_live_pipeline.py','verify_full_codebase_integrity.py'}
 
 def git(root,*args):
     return subprocess.check_output(['git','-C',str(root),*args],text=True)
@@ -53,6 +64,17 @@ def code_changes(root,base,head):
             before=git(root,'show',base+':'+name);after=git(root,'show',head+':'+name)
             if len(VERSION.findall(before))!=1 or len(VERSION.findall(after))!=1 or VERSION.sub('version="VERSION"',before)!=VERSION.sub('version="VERSION"',after):
                 raise ValueError('Project dependencies changed; full build required')
+        elif name == 'core/gguf_image_runtime.py':
+            if status != 'M' or media_fingerprint(git(root,'show',base+':'+name)) != media_fingerprint(git(root,'show',head+':'+name)):
+                raise ValueError('Native media build contract changed; full build required')
+        elif name == '.github/workflows/ci-build-release.yml':
+            if status != 'M' or package_recipe_fingerprint(git(root,'show',base+':'+name)) != package_recipe_fingerprint(git(root,'show',head+':'+name)):
+                raise ValueError('Package build recipe changed; full build required')
+            continue
+        elif name in RELEASE_ONLY:
+            continue
+        elif status == 'D' and name in RETIRED_ROOT_ONLY:
+            continue
         elif name in NATIVE_FILES:
             raise ValueError('Native runtime changed; full build required')
         elif name in APP_FILES or name in APP_DOCS or (path.parts[0] in APP_ROOTS and path.suffix=='.py'):
