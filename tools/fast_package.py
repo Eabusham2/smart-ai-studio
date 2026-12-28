@@ -5,6 +5,7 @@ package is modified, and all relocated launch and CUDA checks still execute.
 """
 from __future__ import annotations
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -12,8 +13,11 @@ import plistlib
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import tempfile
+import time
+import zipfile
 
 from tools import build_release_package as builder
 from tools.build_incremental_packages import archive_reader, ROOT_NAMES, delta
@@ -121,13 +125,14 @@ def _verified_base(root,target,commit):
         if record.get('macos_archive_signature')!='passed':raise ValueError('Previous Mac signature unverified')
     elif record.get('cuda_native_bundle')!='compiled_and_hash_verified':
         raise ValueError('Previous CUDA bundle unverified')
-    seen=set()
+    seen=set();verified_records={}
     for row in record['files']:
         name=row['name']
         if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9_.-]+',name) or name in ('.','..') or name in seen:raise ValueError('Unsafe prior receipt')
         seen.add(name)
         path=root/name
         if path.is_symlink() or not path.is_file() or file_record(path)!=row:raise ValueError('Previous package digest mismatch')
+        verified_records[name]=row
     for label in ('portable','Setup'):
         name=f'SmartAI-{target}-{label}.zip'
         if name not in seen:
@@ -135,11 +140,11 @@ def _verified_base(root,target,commit):
             manifest=json.loads((root/(name+'.parts.json')).read_text())
             if manifest.get('archive')!=name or not manifest.get('parts'):raise ValueError('Previous split package malformed')
             for index,row in enumerate(manifest['parts']):
-                if row['name']!=name+f'.part{index:03d}' or row['name'] not in seen or file_record(root/row['name'])!=row:raise ValueError('Previous split part mismatch')
+                if row['name']!=name+f'.part{index:03d}' or verified_records.get(row['name'])!=row:raise ValueError('Previous split part mismatch')
     return record
 
 
-def _extract(archive_path,root,target):
+def _extract(archive_path,root,target,*,digests=None):
     name=ROOT_NAMES[target];prefix=name+'/'
     root=Path(root)
     with archive_reader(archive_path) as archive:
@@ -157,9 +162,124 @@ def _extract(archive_path,root,target):
             out=root/name/path
             out.parent.mkdir(parents=True,exist_ok=True)
             with archive.open(info) as incoming,out.open('xb') as outgoing:
-                shutil.copyfileobj(incoming,outgoing,1024*1024)
+                if digests is None:
+                    shutil.copyfileobj(incoming,outgoing,1024*1024)
+                else:
+                    digest=hashlib.sha256()
+                    for block in iter(lambda:incoming.read(4*1024*1024),b''):
+                        digest.update(block);outgoing.write(block)
+                    digests[info.orig_filename]=digest.hexdigest()
             if mode&0o777:out.chmod(mode&0o777)
     return root/name
+
+
+def _copy_compressed_member(old, output, info, current):
+    """Write a fresh ZIP header around previously verified compressed bytes.
+
+    The original ZIP was SHA-256 verified and each member was decompressed
+    during extraction. The staged tree is compared by SHA-256 before this
+    helper is invoked. No compressed data is trusted from a changed file.
+    A new local and central header handles ZIP64 offsets independently of the
+    previous archive. The usual ZipFile writer handles all changed entries.
+    """
+    old.fp.seek(info.header_offset)
+    header=old.fp.read(30)
+    if len(header)!=30:raise ValueError('Truncated ZIP member header')
+    signature,version,flags,method,mtime,mdate,crc,compressed,uncompressed,namesize,extrasize=struct.unpack('<4s5H3I2H',header)
+    if (signature!=b'PK\x03\x04' or method!=info.compress_type
+            or flags&1 or info.flag_bits&1 or method not in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED)):
+        raise ValueError('Unable to safely reuse compressed ZIP member')
+    start=info.header_offset+30+namesize+extrasize
+    if start+info.compress_size>old.start_dir:raise ValueError('ZIP member exceeds data region')
+    old.fp.seek(start)
+    current.compress_type=info.compress_type
+    current.compress_size=info.compress_size
+    current.file_size=info.file_size
+    current.CRC=info.CRC
+    output.fp.seek(output.start_dir)
+    current.header_offset=output.fp.tell()
+    output._writecheck(current)
+    output._didModify=True
+    output.fp.write(current.FileHeader(current.file_size>zipfile.ZIP64_LIMIT or current.compress_size>zipfile.ZIP64_LIMIT))
+    remaining=info.compress_size
+    while remaining:
+        block=old.fp.read(min(4*1024*1024,remaining))
+        if not block:raise ValueError('Truncated compressed member')
+        output.fp.write(block);remaining-=len(block)
+    output.start_dir=output.fp.tell()
+    output.filelist.append(current);output.NameToInfo[current.filename]=current
+
+
+def _archive_reusing_members(app, destination, base_archive, original_digests, target):
+    """Repack the exact staged tree without re-deflating unchanged files."""
+    app,destination=Path(app),Path(destination)
+    if destination.exists():raise FileExistsError(destination)
+    reused=rewritten=bytes_reused=0
+    started=time.monotonic()
+    try:
+        with archive_reader(base_archive) as previous, zipfile.ZipFile(destination,'x',zipfile.ZIP_DEFLATED,compresslevel=4,allowZip64=True) as output:
+            for path in sorted(app.rglob('*')):
+                if path.is_symlink():raise ValueError('Unexpected link in staged package')
+                if not path.is_file():continue
+                relative=path.relative_to(app).as_posix()
+                delta._path(relative,target)
+                name=app.name+'/'+relative
+                digest=original_digests.get(name)
+                info=previous.NameToInfo.get(name)
+                if (digest is not None and info is not None and info.file_size==path.stat().st_size
+                        and builder.sha(path)==digest):
+                    _copy_compressed_member(previous,output,info,zipfile.ZipInfo.from_file(path,arcname=name))
+                    reused+=1;bytes_reused+=info.compress_size
+                else:
+                    output.write(path,name);rewritten+=1
+        print(f'ZIP_MEMBER_REUSE {target}: {reused} unchanged, {rewritten} new/changed, {bytes_reused} compressed bytes, {time.monotonic()-started:.2f}s',flush=True)
+    except (OSError,ValueError,AttributeError,NotImplementedError,zipfile.BadZipFile) as exc:
+        # A nonstandard ZIP implementation or unsupported old entry must not
+        # change package contents or prevent the ordinary verified release.
+        destination.unlink(missing_ok=True)
+        print(f'ZIP_MEMBER_REUSE_FALLBACK {target}: {type(exc).__name__}: {exc}',flush=True)
+        builder.archive_tree(app,destination)
+
+
+def _split_archive_once(path, limit=1_850_000_000):
+    """Keep the canonical split format; hash while streaming instead of rereading."""
+    path=Path(path)
+    if path.stat().st_size<=limit:return [path]
+    rows=[];full=hashlib.sha256()
+    with path.open('rb') as source:
+        index=0
+        while True:
+            block=source.read(min(8*1024*1024,limit))
+            if not block:break
+            part=path.with_name(path.name+f'.part{index:03d}')
+            digest=hashlib.sha256();written=0
+            with part.open('xb') as output:
+                while block:
+                    output.write(block);digest.update(block);full.update(block);written+=len(block)
+                    if written>=limit:break
+                    block=source.read(min(8*1024*1024,limit-written))
+            rows.append({'name':part.name,'size':written,'sha256':digest.hexdigest()})
+            index+=1
+    manifest=path.with_name(path.name+'.parts.json')
+    with manifest.open('x',encoding='utf-8') as output:
+        output.write(json.dumps({'archive':path.name,'sha256':full.hexdigest(),'parts':rows},indent=2)+'\n')
+    path.unlink()
+    return [path.parent/row['name'] for row in rows]+[manifest]
+
+
+def _archive_verified_mac(app, destination, base_archive, original_digests, target, *, setup_home=None):
+    # Keep exactly the normal signing, extraction, verification and launch
+    # checks; only archive construction uses the compressed-member fast path.
+    subprocess.run(['/usr/bin/xattr','-cr',str(app)],check=True)
+    subprocess.run(['/usr/bin/codesign','--force','--sign','-','--timestamp=none',str(app)],check=True)
+    _archive_reusing_members(app,destination,base_archive,original_digests,target)
+    with tempfile.TemporaryDirectory(prefix='verify Mac archive ',dir=destination.parent) as folder:
+        subprocess.run(['/usr/bin/ditto','-x','-k',str(destination),folder],check=True)
+        extracted=Path(folder)/app.name
+        verify=['/usr/bin/codesign','--verify','--deep','--strict','--verbose=2',str(extracted)]
+        subprocess.run(verify,check=True)
+        builder.smoke_app(extracted/'Contents/Resources/app',setup_home=setup_home,smoke_data_dir=Path(folder)/'launch preferences')
+        subprocess.run(verify,check=True)
 
 
 def fast_package(target,base,base_commit,output):
@@ -177,7 +297,11 @@ def fast_package(target,base,base_commit,output):
             for kind,label in [('portable','portable'),('setup','Setup')]:
                 name=f'SmartAI-{target}-{label}.zip'
                 folder=work/('relocated '+kind);folder.mkdir()
-                app=_extract(Path(base)/name,folder,target)
+                original_digests={}
+                base_archive=Path(base)/name
+                started=time.monotonic()
+                app=_extract(base_archive,folder,target,digests=original_digests)
+                print(f'PACKAGE_EXTRACT {target} {kind}: {time.monotonic()-started:.2f}s',flush=True)
                 code=app/'Contents/Resources/app' if target.startswith('macOS') else app/'SmartAI.AppDir/usr/bin' if target.startswith('Linux') else app
                 original=json.loads((code/builder.BUILD_RECORD).read_text())
                 if original.get('commit')!=base_commit or original.get('target')!=target or original.get('package_kind')!=kind:
@@ -193,6 +317,7 @@ def fast_package(target,base,base_commit,output):
                 if target.startswith('macOS'):
                     subprocess.run(['/usr/bin/codesign','--force','--sign','-','--timestamp=none',str(app)],check=True)
                 smoke_data=work/(kind+' preferences')
+                started=time.monotonic()
                 if kind=='portable':
                     if (code/'runtime/python/.smartai-deps-ready').read_text().strip()!=fingerprint(code):raise ValueError('Dependency fingerprint changed')
                     builder.smoke_app(code,smoke_data_dir=smoke_data);builder.smoke_app(code,smoke_data_dir=smoke_data,launch=2)
@@ -210,10 +335,13 @@ def fast_package(target,base,base_commit,output):
                     mtime=markers[0].stat().st_mtime_ns
                     builder.smoke_app(code,setup_home=setup_home,smoke_data_dir=smoke_data,launch=2)
                     if markers[0].stat().st_mtime_ns!=mtime:raise ValueError('Setup unexpectedly reinstalled dependencies')
+                print(f'PACKAGE_SMOKE {target} {kind}: {time.monotonic()-started:.2f}s',flush=True)
                 archive=output/name
-                if target.startswith('macOS'):builder.archive_macos_app(app,archive,setup_home=setup_home)
-                else:builder.archive_tree(app,archive)
-                outputs+=builder.split_large(archive)
+                if target.startswith('macOS'):_archive_verified_mac(app,archive,base_archive,original_digests,target,setup_home=setup_home)
+                else:_archive_reusing_members(app,archive,base_archive,original_digests,target)
+                started=time.monotonic()
+                outputs+=_split_archive_once(archive)
+                print(f'PACKAGE_SPLIT {target} {kind}: {time.monotonic()-started:.2f}s',flush=True)
                 if kind=='portable' and not archive.exists():
                     if target.startswith('Windows'):outputs.append(write_windows_downloader(archive.with_name(name+'.parts.json'),output,repository=identity['repository'],tag=identity['tag']))
                     elif target.startswith('Linux'):outputs.append(write_linux_downloader(archive.with_name(name+'.parts.json'),output,repository=identity['repository'],tag=identity['tag']))

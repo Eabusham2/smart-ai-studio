@@ -136,3 +136,54 @@ def test_xe_only_compiler_input_equivalence_does_not_ignore_unknown_changes():
     # Full package contract is still strict; never use the exception to reuse
     # the previous Vulkan binaries.
     assert media_fingerprint(media) != unaffected_media_fingerprint(media)
+
+
+@pytest.mark.parametrize('split,force_zip64',[(False,False),(True,False),(False,True)])
+def test_reuse_zip_members_preserves_actual_tree_and_compressed_bytes(tmp_path,monkeypatch,capsys,split,force_zip64):
+    import struct,zipfile
+    from tools import build_release_package as builder
+    from tools.fast_package import _extract,_archive_reusing_members
+    from tools.build_incremental_packages import archive_reader
+    target='Linux-x86_64'
+    if force_zip64:monkeypatch.setattr(zipfile,'ZIP64_LIMIT',2048)
+    root=tmp_path/'original'/'SmartAI-Linux';root.mkdir(parents=True)
+    (root/'unchanged.bin').write_bytes(bytes(range(256))*100)
+    (root/'unchanged.bin').chmod(0o755)
+    (root/'change.py').write_text('old!')
+    (root/'removed.py').write_text('remove')
+    (root/'é.py').write_text('unicode')
+    base=tmp_path/'base.zip';builder.archive_tree(root,base)
+    if split:builder.split_large(base,limit=200)
+    def compressed(archive,name):
+        info=archive.getinfo(name);archive.fp.seek(info.header_offset)
+        header=archive.fp.read(30);sizes=struct.unpack('<4s5H3I2H',header)[-2:]
+        archive.fp.seek(sum(sizes),1);return archive.fp.read(info.compress_size)
+    digests={}
+    staged=_extract(base,tmp_path/'staged',target,digests=digests)
+    (staged/'change.py').write_text('new!')  # same byte length as old, still changed
+    (staged/'removed.py').unlink()
+    (staged/'added.py').write_text('added')
+    (staged/'unchanged.bin').chmod(0o700)  # compressed data can be reused; mode must be current
+    out=tmp_path/'out.zip'
+    _archive_reusing_members(staged,out,base,digests,target)
+    assert 'ZIP_MEMBER_REUSE Linux-x86_64: 2 unchanged, 2 new/changed' in capsys.readouterr().out
+    with archive_reader(base) as old,zipfile.ZipFile(out) as new:
+        assert new.testzip() is None
+        assert set(new.namelist())=={'SmartAI-Linux/'+p.name for p in staged.iterdir()}
+        for p in staged.iterdir():assert new.read('SmartAI-Linux/'+p.name)==p.read_bytes()
+        name='SmartAI-Linux/unchanged.bin'
+        assert compressed(old,name)==compressed(new,name)
+        assert new.getinfo(name).external_attr>>16 & 0o777 == 0o700
+        assert new.read('SmartAI-Linux/é.py')==b'unicode'
+
+
+@pytest.mark.parametrize('length',[8,9,16,17,128])
+def test_single_pass_split_matches_canonical_parts_and_manifest(tmp_path,length):
+    from tools import build_release_package as builder
+    from tools.fast_package import _split_archive_once
+    a=tmp_path/'normal';a.mkdir();b=tmp_path/'fast';b.mkdir()
+    data=bytes(range(length));(a/'test.zip').write_bytes(data);(b/'test.zip').write_bytes(data)
+    old=builder.split_large(a/'test.zip',limit=8)
+    new=_split_archive_once(b/'test.zip',limit=8)
+    assert [p.name for p in old]==[p.name for p in new]
+    assert [p.read_bytes() for p in old]==[p.read_bytes() for p in new]
