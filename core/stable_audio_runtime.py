@@ -475,8 +475,17 @@ def _native_worker(request):
         step = min(count, int(state["i"]) + 1)
         _event(0.35 + 0.5 * step / count, f"Generating audio: denoising step {step}/{count}")
     _event(0.35, "Generating the waveform from the selected model")
+    conditioning = {}
+    if request.get("audio_path"):
+        import soundfile as sf
+        samples, rate = sf.read(request["audio_path"], dtype="float32", always_2d=True)
+        if not len(samples) or samples.shape[1] not in (1, 2):
+            raise ValueError("Reference audio must contain mono or stereo samples.")
+        conditioning = {"init_audio": (rate, torch.from_numpy(samples.T.copy())),
+                        "init_noise_level": 0.5}
     audio = engine.generate(prompt=request["prompt"], duration=request["duration"], steps=count,
-                            cfg_scale=request["cfg_scale"], seed=request["seed"], callback=step_progress)
+                            cfg_scale=request["cfg_scale"], seed=request["seed"], callback=step_progress,
+                            **conditioning)
     import numpy as np
     import soundfile as sf
     samples = audio.detach().float().cpu().numpy()
@@ -555,11 +564,13 @@ def inspect_waveform(path):
 
 
 def generate_stable_audio(prepared, prompt, output_path, *, duration=10.0, steps=8, cfg_scale=1.0,
-                          progress_callback=None, preview_callback=None, cancel_event=None, recurrent_passes=1):
+                          progress_callback=None, preview_callback=None, cancel_event=None, recurrent_passes=1, audio_path=None):
     backend = "mlx_audio_isolated" if prepared.get("repo_id") in MLX_MODEL_REPOS else "stable_audio_3_isolated"
     try:
         from core.hf_transfer import hf_subprocess_command
         _check_cancelled(cancel_event)
+        if audio_path and backend != "stable_audio_3_isolated":
+            raise ValueError("The MLX Stable Audio adapter does not accept reference audio.")
         duration, steps, cfg_scale = float(duration), int(steps), float(cfg_scale)
         if not math.isfinite(duration) or not 0 < duration <= 120:
             raise ValueError("Stable Audio Small supports a duration above zero and at most 120 seconds.")
@@ -573,7 +584,8 @@ def generate_stable_audio(prepared, prompt, output_path, *, duration=10.0, steps
             temporary = Path(job) / "generated.wav"
             request = {**prepared, "prompt": str(prompt), "duration": duration, "steps": steps,
                        "cfg_scale": cfg_scale, "device": os.getenv("SMARTAI_AUDIO_DEVICE", "auto").lower(),
-                       "output_path": str(temporary)}
+                       "output_path": str(temporary),
+                       **({"audio_path": str(Path(audio_path).resolve())} if audio_path else {})}
             if recurrent_passes != 1:
                 from core.recurrent_depth_media import configure_media_worker
                 configure_media_worker(request, recurrent_passes, job)

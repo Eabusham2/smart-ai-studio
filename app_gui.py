@@ -5482,10 +5482,14 @@ class SmartAIChatbotApp:
                 self._append_ai_message(f"Could not open the attached image: {exc}", studio_status=True)
                 return
         elif attached and not is_learn and getattr(self, "multimodal", None) is not None and self.multimodal.media_kind(attached):
+            from core.media_inputs import reference_media_capabilities
+            selected = self.models_config.get(self.active_tab_id, {})
             kind = self.multimodal.media_kind(attached)
-            if not self.multimodal._can_perceive(kind):
-                self._append_ai_message(f"The selected text model cannot ingest {kind} input.", studio_status=True)
+            if selected.get("model_type", "text") != "text" and kind not in reference_media_capabilities(selected):
+                self._append_ai_message(f"The selected media model cannot accept {kind} references.", studio_status=True)
                 return
+            # A text-only controller can still pass an explicitly attached file
+            # to a compatible generator without pretending to perceive it.
             image_source_path = attached
             self._on_remove_attachment()
         elif attached:
@@ -5608,14 +5612,19 @@ class SmartAIChatbotApp:
                 record = {"artifact_id": Path(path).stem, "kind": kind, "path": path}
                 origin_history.append({"role": "user", "content": f"Attached {kind}: {path}",
                                        "media": record, "media_context_only": True})
-                perception = self.multimodal._inspect_file({"path": path, "kind": kind,
-                             "prompt": user_prompt}, authorized_attachment=True)
-                if perception.get("status") == "success":
-                    self.multimodal._remember_image(origin_history, record, perception)
+                if self.multimodal._can_perceive(kind):
+                    perception = self.multimodal._inspect_file({"path": path, "kind": kind,
+                                 "prompt": user_prompt}, authorized_attachment=True)
+                    if perception.get("status") == "success":
+                        self.multimodal._remember_image(origin_history, record, perception)
+                    else:
+                        _post(0, lambda: self._append_ai_message("Could not inspect the attached media: "
+                              + str(perception.get("reason") or perception.get("error")), studio_status=True))
+                        return
                 else:
-                    _post(0, lambda: self._append_ai_message("Could not inspect the attached media: "
-                          + str(perception.get("reason") or perception.get("error")), studio_status=True))
-                    return
+                    # Preserve the path as text so the model can call a
+                    # compatible editor even without native media perception.
+                    full_msg += f"\n[Attached {kind} file available for reference_media: {path}. You cannot directly perceive this file.]"
             media_command = self.multimodal.handle_command(full_msg)
             if media_command is not None:
                 from core.gui_media import media_artifacts
@@ -5669,6 +5678,7 @@ class SmartAIChatbotApp:
                     preview_callback=lambda payload: _post(
                         0, lambda value=payload: self._update_generation_preview(visual_id, value)),
                     cancel_event=self.cancel_event,
+                    **({"audio_path": image_source_path} if image_source_path else {}),
                 )
                 if audio_res.get("status") == "success":
                     path = str(audio_res.get("path") or output_path)
@@ -5734,6 +5744,7 @@ class SmartAIChatbotApp:
                         frames=int(active_info.get("frames", 49) or 49),
                         progress_callback=_media_progress, preview_callback=_media_preview,
                         cancel_event=self.cancel_event,
+                        **({"image_path": image_source_path} if image_source_path else {}),
                     )
                 if media_res.get("status") == "success":
                     path = str(media_res.get("path") or output_path)

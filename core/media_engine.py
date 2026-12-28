@@ -351,6 +351,7 @@ class MediaGenerationEngine:
         cancel_event=None,
         image_path: Optional[str] = None,
         recurrent_passes: Optional[int] = None,
+        reference_images: Optional[list[str]] = None,
     ) -> Dict[str, Any]:
         repo_id = str(model_info.get("repo_id") or "").strip()
         if not repo_id:
@@ -376,12 +377,15 @@ class MediaGenerationEngine:
             if progress_callback:
                 progress_callback(0.03, "Preparing image pipeline")
             backend_hint = str(model_info.get("image_backend") or "diffusers").lower()
-            if image_path and not model_info.get("supports_image_edit"):
-                raise ValueError("Select a Qwen image preset that supports editing to use an attached image.")
-            if image_path:
-                from PIL import Image
-                with Image.open(image_path) as reference:
-                    reference.verify()
+            if image_path and reference_images is not None:
+                raise ValueError("Specify image_path or reference_images, not both.")
+            references = list(reference_images or ([image_path] if image_path else []))
+            if references:
+                from core.media_inputs import reference_media_capabilities, validate_image_references
+                count = reference_media_capabilities({**model_info, "model_type": "image"}).get("image", 0)
+                if not count:
+                    raise ValueError("Selected image pipeline does not support reference images.")
+                validate_image_references(references, count)
             if backend_hint == "gguf":
                 from core.media_assets import ensure_media_model_assets
                 from core.gguf_image_runtime import generate_gguf_image
@@ -389,7 +393,7 @@ class MediaGenerationEngine:
                 result = generate_gguf_image(
                     model_info, prompt, temporary, steps=steps,
                     width=int(model_info.get("width", 1024)), height=int(model_info.get("height", 1024)),
-                    seed=int(model_info.get("seed", 42)), reference_images=[image_path] if image_path else None,
+                    seed=int(model_info.get("seed", 42)), reference_images=references or None,
                     progress_callback=progress_callback, preview_callback=preview_callback, cancel_event=cancel_event,
                     **depth_options,
                 )
@@ -401,7 +405,8 @@ class MediaGenerationEngine:
             if backend_hint == "bonsai_mlx":
                 from core.bonsai_image_runtime import generate_bonsai_image
                 result = generate_bonsai_image(model_info, prompt, temporary, steps=steps,
-                                              progress_callback=progress_callback, cancel_event=cancel_event, **depth_options)
+                                              progress_callback=progress_callback, cancel_event=cancel_event,
+                                              **({"image_path": references[0]} if references else {}), **depth_options)
                 if result.get("status") != "success":
                     return result
                 depth = validated_media_report(result.get("recurrent_depth"), depth_passes) if depth_options else None
@@ -426,6 +431,8 @@ class MediaGenerationEngine:
                     "--seed", str(int(model_info.get("seed", 42))),
                     "--output", temporary,
                 ]
+                if references:
+                    cmd.extend(["--image-path", references[0]])
                 for key, flag in (("width", "--width"), ("height", "--height"), ("guidance_scale", "--guidance")):
                     if model_info.get(key) is not None:
                         cmd.extend([flag, str(model_info[key])])
@@ -512,6 +519,15 @@ class MediaGenerationEngine:
             for key in ("guidance_scale", "width", "height"):
                 if model_info.get(key) is not None:
                     call_kwargs[key] = model_info[key]
+            if references:
+                if "image" not in inspect.signature(pipe.__call__).parameters:
+                    raise ValueError("Loaded image pipeline does not expose image conditioning.")
+                from PIL import Image
+                images = []
+                for path in references:
+                    with Image.open(path) as image:
+                        images.append(image.convert("RGB"))
+                call_kwargs["image"] = images if len(images) > 1 else images[0]
             depth = None
             if depth_options:
                 result, depth = self._call_recurrent_pipeline(pipe, call_kwargs, _step_callback, depth_passes, cancel_event)
@@ -541,6 +557,7 @@ class MediaGenerationEngine:
         preview_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         cancel_event=None,
         recurrent_passes: Optional[int] = None,
+        image_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         repo_id = str(model_info.get("repo_id") or "").strip()
         if not repo_id:
@@ -565,6 +582,12 @@ class MediaGenerationEngine:
             if progress_callback:
                 progress_callback(0.03, "Preparing video pipeline")
             backend = str(model_info.get("video_backend") or "diffusers")
+            if image_path:
+                from core.media_inputs import reference_media_capabilities, validate_image_references
+                if not reference_media_capabilities({**model_info, "model_type": "video"}).get("image"):
+                    raise ValueError("Selected video pipeline does not support reference images.")
+                validate_image_references([image_path], 1)
+                model_info["image_path"] = str(Path(image_path).resolve())
             if backend in {"wan_gguf", "ltx_mlx", "minimax_mlx"}:
                 from core.media_assets import ensure_media_model_assets, validate_media_platform
                 validate_media_platform(model_info)

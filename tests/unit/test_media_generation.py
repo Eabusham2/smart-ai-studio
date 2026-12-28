@@ -76,8 +76,8 @@ def media(tmp_path, monkeypatch):
         def enable_model_cpu_offload(self):
             self.device = 'cuda-offload'
 
-        def __call__(self, prompt, num_inference_steps, callback_on_step_end=None, **kwargs):
-            calls.append({'prompt': prompt, 'num_inference_steps': num_inference_steps, **kwargs})
+        def __call__(self, prompt, num_inference_steps, callback_on_step_end=None, image=None, **kwargs):
+            calls.append({'prompt': prompt, 'num_inference_steps': num_inference_steps, **kwargs, **({'image': image} if image is not None else {})})
             if state.fail:
                 raise state.fail
             if callback_on_step_end:
@@ -260,7 +260,11 @@ def test_restored_native_preset_routes_complete_assets_to_real_artifact_validati
     resolved = {**info, 'path': str(media.tmp / 'primary'), 'model_path': str(media.tmp / 'primary'),
                 'component_paths': {part['role']: str(media.tmp / part['role'])
                                     for part in info.get('download_components', [])}}
-    media.monkeypatch.setattr(media_assets, 'ensure_media_model_assets', lambda selected, **_: resolved)
+    def resolve(selected, **_):
+        if selected.get("image_path"):
+            resolved["image_path"] = selected["image_path"]
+        return resolved
+    media.monkeypatch.setattr(media_assets, 'ensure_media_model_assets', resolve)
     media.monkeypatch.setattr(media_assets, 'validate_media_platform', lambda selected: None)
     invocations, previews = [], []
     reference = media.tmp / 'reference.png'
@@ -285,7 +289,7 @@ def test_restored_native_preset_routes_complete_assets_to_real_artifact_validati
     output = media.tmp / ('native.png' if kind == 'image' else 'native.mp4')
     output.write_bytes(b'previous output')
     kwargs = {'progress_callback': lambda *_: None, 'preview_callback': previews.append}
-    if info.get('supports_image_edit'):
+    if info.get('supports_image_edit') or backend in {'ltx_mlx', 'minimax_mlx'}:
         kwargs['image_path'] = str(reference)
     if kind == 'image':
         result = media.engine.generate_image(info, 'use the selected pipeline', str(output), **kwargs)
@@ -298,6 +302,8 @@ def test_restored_native_preset_routes_complete_assets_to_real_artifact_validati
     assert not list(media.tmp.glob('.smartai-*'))
     if info.get('supports_image_edit'):
         assert invocations[0][1]['reference_images'] == [str(reference)]
+    if backend in {'ltx_mlx', 'minimax_mlx'}:
+        assert invocations[0][0]['image_path'] == str(reference)
 
 
 def test_native_load_requires_runtime_preparation_before_media_ready(media):
@@ -428,3 +434,14 @@ def test_cogvideox_mps_scheduler_casts_only_float64_coefficients(media, name):
     other = SimpleNamespace(scheduler=SimpleNamespace(alphas=Coefficient("fp64")))
     media.engine._prepare_cogvideox_mps_scheduler(other, "mps")
     assert other.scheduler.alphas.dtype == "fp64"
+
+
+def test_flux_reference_images_reach_diffusers_pipeline(media):
+    info = {"repo_id": "black-forest-labs/FLUX.2-klein-4B"}
+    paths = [media.tmp / "one.png", media.tmp / "two.png"]
+    for path in paths:
+        Image.fromarray(media.pixels).save(path)
+    result = media.engine.generate_image(info, "edit", str(media.tmp / "out.png"), reference_images=list(map(str, paths)))
+    assert result["status"] == "success", result
+    assert len(media.calls[-1]["image"]) == 2
+    np.testing.assert_array_equal(np.asarray(media.calls[-1]["image"][0]), media.pixels)

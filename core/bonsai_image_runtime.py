@@ -344,12 +344,13 @@ def _native_worker(request):
         seed=request["seed"], prompt=request["prompt"],
         num_inference_steps=request["steps"], height=request["height"], width=request["width"],
         guidance=1.0, max_sequence_length=512,
+        **({"image_path": request["image_path"], "image_strength": 0.5} if request.get("image_path") else {}),
     )
     generated.image.save(request["output_path"], format="PNG")
     _event(0.96, "Native image generation complete")
 
 
-def generate_bonsai_image(model_info, prompt, output_path, *, steps=4, progress_callback=None, cancel_event=None, recurrent_passes=1):
+def generate_bonsai_image(model_info, prompt, output_path, *, steps=4, progress_callback=None, cancel_event=None, recurrent_passes=1, image_path=None):
     """Generate a real PNG for the caller to validate and publish atomically."""
     try:
         _check_cancelled(cancel_event)
@@ -391,6 +392,7 @@ def generate_bonsai_image(model_info, prompt, output_path, *, steps=4, progress_
             "output_path": os.path.abspath(output_path), "prompt": str(prompt),
             "seed": int(model_info.get("seed", 42)), "steps": int(steps),
             "width": width, "height": height,
+            **({"image_path": str(Path(image_path).resolve())} if image_path else {}),
         }
         jobs = python.parent.parent / "jobs"
         jobs.mkdir(exist_ok=True)

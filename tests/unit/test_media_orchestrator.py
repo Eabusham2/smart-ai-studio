@@ -633,3 +633,85 @@ def test_clear_conversation_retains_system_prompt_and_nothing_else(tmp_path):
     archive.clear_conversation()
     assert list(archive) == [{"role":"system","content":"Original system prompt"}]
     assert list(other) == [{"role":"user","content":"Leave me alone"}]
+
+
+def test_reference_media_qwen_multiple_and_legacy_path(env):
+    from PIL import Image
+    c, a, _, tmp = env
+    a.models_config["image"].update(image_backend="gguf", gguf_architecture="qwen_image_2_1", supports_image_edit=True)
+    paths = [tmp / f"reference-{i}.png" for i in range(3)]
+    for path in paths:
+        Image.new("RGB", (8, 8)).save(path)
+    original = a.media_engine.generate_image
+    a.media_engine.generate_image = Mock(side_effect=original)
+    result = c.call("media_generate", {"kind":"image", "prompt":"edit", "reference_media":[p.name for p in paths]})
+    assert result["status"] == "success", result
+    assert a.media_engine.generate_image.call_args.kwargs["reference_images"] == [str(p) for p in paths]
+    result = c.call("media_generate", {"kind":"image", "prompt":"edit", "image_path": paths[0].name})
+    assert result["status"] == "success", result
+    assert a.media_engine.generate_image.call_args.kwargs["image_path"] == str(paths[0])
+    assert c.call("media_generate", {"kind":"image", "prompt":"edit", "reference_media":[paths[0].name]*4})["status"] == "error"
+
+
+def test_reference_media_rejects_wrong_input_before_loading(env):
+    c, a, _, tmp = env
+    (tmp / "clip.wav").write_bytes(b"audio")
+    result = c.call("media_generate", {"kind":"image","prompt":"edit","reference_media":["clip.wav"]})
+    assert result["status"] == "error"
+    assert not a.media_engine.calls and not a.engine.loads
+    a.models_config["image"].update(image_backend="gguf", gguf_architecture="qwen_image", supports_image_edit=True)
+    assert c.call("media_generate", {"kind":"image","prompt":"edit","reference_media":["clip.wav"]})["status"] == "error"
+    assert c.call("media_generate", {"kind":"image","prompt":"edit","reference_media":["missing.png"]})["status"] == "error"
+    assert not a.media_engine.calls
+
+
+@pytest.mark.parametrize("backend", ["ltx_mlx", "minimax_mlx"])
+def test_reference_media_video_conditioning(env, backend):
+    from PIL import Image
+    c, a, _, tmp = env
+    a.models_config["video"]["video_backend"] = backend
+    path = tmp / "reference.png"
+    Image.new("RGB", (8, 8)).save(path)
+    # Stop immediately after confirming the original path reached the video engine.
+    a.media_engine.generate_video = Mock(return_value={"status":"error","error":"fixture"})
+    c.call("media_generate", {"kind":"video","prompt":"animate","reference_media":[path.name]})
+    assert a.media_engine.generate_video.call_args.kwargs["image_path"] == str(path)
+    listing = c.call("media_list_models", {})
+    entry = next(row for row in listing["models"] if row["model_id"] == "video")
+    assert entry["reference_media"] == {"image": 1}
+
+
+def test_archive_reference_authorizes_attachment_outside_workspace(env):
+    from PIL import Image
+    c, a, _, tmp = env
+    # Use a separate directory outside the workspace, with an actual chat archive record.
+    workspace = tmp / "workspace"
+    workspace.mkdir()
+    a.workspace_dir = str(workspace)
+    path = tmp / "attached.png"
+    Image.new("RGB", (8,8)).save(path)
+    a.models_config["image"].update(image_backend="gguf", gguf_architecture="qwen_image", supports_image_edit=True)
+    args = {"kind":"image","prompt":"edit","reference_media":[str(path)]}
+    assert c.call("media_generate", args)["status"] == "error"
+    a.chat_history = {"text":[{"role":"user","content":"Attached image", "media":{"kind":"image","path":str(path),"artifact_id":"attached-id"}}]}
+    args["reference_media"] = ["attached-id"]
+    assert c.call("media_generate", args)["status"] == "success"
+
+
+def test_stable_audio_reference_forwarded_and_mlx_rejected(env):
+    import wave
+    c, a, _, tmp = env
+    path = tmp / "audio.wav"
+    with wave.open(str(path), "wb") as writer:
+        writer.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        writer.writeframes(b"\x00" * 160)
+    a.models_config["audio"].update(repo_id="stabilityai/stable-audio-3-small-sfx", audio_backend="stable_audio_3")
+    a.audio_engine.load_model = Mock(return_value={"status":"loaded"})
+    a.audio_engine.generate = Mock(return_value={"status":"error","error":"fixture"})
+    args = {"kind":"audio","prompt":"edit","reference_media":[path.name]}
+    c.call("media_generate", args)
+    assert a.audio_engine.generate.call_args.kwargs["audio_path"] == str(path)
+    a.audio_engine.generate.reset_mock()
+    a.models_config["audio"].update(repo_id="mlx-community/stable-audio-3-small-sfx", audio_backend="mlx_audio")
+    assert c.call("media_generate", args)["status"] == "error"
+    a.audio_engine.generate.assert_not_called()

@@ -22,6 +22,7 @@ from config.paths import get_portable_data_dir
 from core.media_learning import MediaLearningService
 from core.media_review import review_artifact
 from core.gui_dispatch import post_ui
+from core.media_inputs import reference_media_capabilities, validate_image_references
 
 TOOL_NAMES = ("media_list_models", "media_generate", "media_review", "media_pro", "media_rsi", "media_learn", "media_inspect_url", "media_inspect_file", "media_gather")
 
@@ -280,13 +281,13 @@ class MediaController:
             tools = []
             for tool in old_list():
                 if tool.get("name") in {"generate_image", "generate_image_diffusion", "generate_video_diffusion", "generate_audio"}:
-                    tool = {**tool, "parameters": {**tool.get("parameters", {}), "model_id": "optional installed model ID; omit for user default"},
+                    tool = {**tool, "parameters": {**tool.get("parameters", {}), "model_id": "optional installed model ID; omit for user default", "reference_media": "optional list of local media paths or archived artifact IDs"},
                             "description": tool.get("description", "") + " Uses the installed media model default unless model_id is specified from media_list_models."}
                 tools.append(tool)
             tools += [
                 {"name": "media_list_models", "description": "List only installed compatible image/video/audio generators, their exact model IDs, types, capabilities and user defaults.", "parameters": {"kind": "optional image|video|audio"}},
-                {"name": "media_generate", "description": "Generate using an installed model. Omit model_id to use the user default; explicitly select an ID returned by media_list_models if requested. Compatible editors accept image_path.", "parameters": {"kind": "image|video|audio", "prompt": "string", "model_id": "optional installed model ID; omit for user default", "image_path": "optional local image for Qwen editing"}},
-                {"name": "media_pro", "description": "Generate up to four media candidates. If the controller accepts that modality as input, it may also review them; otherwise candidates remain ungraded.", "parameters": {"kind": "image|video|audio", "prompts": "list of strings", "model_id": "optional installed model ID; omit for user default"}},
+                {"name": "media_generate", "description": "Generate using an installed model. Omit model_id to use the user default; explicitly select an ID returned by media_list_models if requested. For editing or conditioning, use reference_media with supported file paths or artifact IDs from this chat.", "parameters": {"kind": "image|video|audio", "prompt": "string", "model_id": "optional installed model ID; omit for user default", "reference_media": "optional list of local media paths or archived artifact IDs; see model capabilities", "image_path": "optional legacy single-image path"}},
+                {"name": "media_pro", "description": "Generate up to four media candidates. If the controller accepts that modality as input, it may also review them; otherwise candidates remain ungraded.", "parameters": {"kind": "image|video|audio", "prompts": "list of strings", "model_id": "optional installed model ID; omit for user default", "reference_media": "optional list of local media paths or archived artifact IDs"}},
                 {"name": "media_learn", "description": "Train a supported media adapter from local media, a folder, JSONL, direct media/page URL, or bounded web-search query. Real media parameters/adapters are updated by the selected media backend.", "parameters": {"model_id": "catalog id", "source": "file|folder|jsonl|url|search query", "caption": "optional label/context"}},
                 {"name": "media_gather", "description": "Gather bounded local/web media into a workspace folder for later media learning. Supports file, folder, direct media/page URL, or search query.", "parameters": {"kind": "image|video|audio", "source": "file|folder|url|search query", "caption": "optional label/context"}},
             ]
@@ -295,7 +296,7 @@ class MediaController:
                     {"name": "media_review", "description": "Review a generated artifact in this conversation, including restored historical images, using the active controller's real media perception. Accepts the saved artifact ID, filename or full archived path.", "parameters": {"artifact_id": "string", "prompt": "optional question"}},
                     {"name": "media_inspect_file", "description": "Inspect a local image, audio or video from an authorized workspace file, attached file or archived chat artifact. Use this for local paths; read_file is for text. Uses real controller perception when supported.", "parameters": {"path": "local file path", "kind": "optional image|video|audio", "prompt": "optional question"}},
                     {"name": "media_inspect_url", "description": "Inspect remote media transiently with the active controller's real supported input; the fetched media is not persisted.", "parameters": {"url": "http(s) media URL", "kind": "optional image|video|audio", "prompt": "optional verification question"}},
-                    {"name": "media_rsi", "description": "Generate, directly perceive, compare, and recursively improve media using the active multimodal text controller and a real media weight-update backend.", "parameters": {"kind": "image|video|audio", "prompts": "list of strings", "model_id": "optional installed model ID; omit for user default"}},
+                    {"name": "media_rsi", "description": "Generate, directly perceive, compare, and recursively improve media using the active multimodal text controller and a real media weight-update backend.", "parameters": {"kind": "image|video|audio", "prompts": "list of strings", "model_id": "optional installed model ID; omit for user default", "reference_media": "optional list of local media paths or archived artifact IDs"}},
                 ])
             return tools
         def execute(_registry, name, args):
@@ -303,8 +304,8 @@ class MediaController:
             aliases = {**dict.fromkeys(("generate_image", "image_gen", "draw_image", "create_image", "generate_image_diffusion", "diffusion_image", "realvis", "z_image", "sdxl_image"), "image"),
                        **dict.fromkeys(("generate_video_diffusion", "video_gen", "ltx_video", "wan_video", "minimax_video"), "video"), "generate_audio":"audio"}
             if active.get("model_type", "text") == "text" and name in {"edit_image_rapid", "image_edit", "qwen_edit"}:
-                if not args.get("image_path"):
-                    return False, "Provide the local image_path to edit."
+                if not args.get("image_path") and not args.get("reference_media"):
+                    return False, "Provide reference_media or the local image_path to edit."
                 args = dict(args, kind="image")
                 name = "media_generate"
             if active.get("model_type", "text") == "text" and name in aliases:
@@ -511,7 +512,8 @@ class MediaController:
         return {"status": "success", "defaults": resolved, "models": [
             {"model_id": mid, "name": info.get("name") or info.get("short_name") or mid,
              "kind": info["model_type"], "generation_type": info.get("audio_variant") or info["model_type"],
-             "is_default": resolved[info["model_type"]] == mid, "supports_image_edit": bool(info.get("supports_image_edit")),
+             "is_default": resolved[info["model_type"]] == mid, "supports_image_edit": bool(info.get("supports_image_edit") or (info["model_type"] == "image" and reference_media_capabilities(info).get("image"))),
+             "reference_media": reference_media_capabilities(info),
              "training": self.learning.capabilities(info)}
             for mid, info in entries]}
 
@@ -743,14 +745,50 @@ class MediaController:
                 elif cleanup_error is not None:
                     raise RuntimeError(f"Media cleanup failed: {cleanup_error}") from cleanup_error
 
+    def _generation_references(self, args, info):
+        refs = args.get("reference_media")
+        legacy = args.get("image_path")
+        if refs is not None and legacy is not None:
+            raise ValueError("Specify reference_media or image_path, not both.")
+        if refs is None:
+            refs = [legacy] if legacy is not None else []
+        if legacy is not None and self.media_kind(legacy) != "image":
+            raise ValueError("image_path refers to an image; use reference_media for other inputs.")
+        if not isinstance(refs, list) or not all(isinstance(p, str) and p.strip() for p in refs):
+            raise ValueError("reference_media must be a list of nonempty local paths or archived artifact IDs.")
+        if not refs:
+            return []
+        supported = reference_media_capabilities(info)
+        if not supported:
+            raise ValueError("Selected model has no supported reference-media input. Check media_list_models.")
+        workspace = Path(self.app.workspace_dir or os.getcwd()).resolve()
+        allowed = {record["path"] for record in self._archived_media()}
+        paths = []
+        for raw in refs:
+            archived = self._archived_artifact(raw)
+            path = Path(archived["path"]) if archived else (workspace / Path(raw).expanduser()).resolve()
+            if not (path.is_relative_to(workspace) or str(path) in allowed):
+                raise ValueError("Reference needs to be a workspace file, chat attachment or archived artifact.")
+            if not path.is_file() or not path.stat().st_size:
+                raise ValueError("Reference media file is missing or empty.")
+            if self.media_kind(path) not in supported:
+                raise ValueError("Selected model cannot accept that reference media type. Check media_list_models.")
+            paths.append(str(path))
+        for media_kind, maximum in supported.items():
+            typed = [path for path in paths if self.media_kind(path) == media_kind]
+            if len(typed) > maximum:
+                raise ValueError(f"Selected model accepts at most {maximum} {media_kind} reference(s).")
+            if media_kind == "image":
+                validate_image_references(typed, maximum)
+        return paths
+
     def _generate(self, args):
         kind = str(args.get("kind", ""))
         model_id = args.get("model_id", args.get("model"))
         if "model_id" in args and "model" in args and args["model_id"] != args["model"]:
             raise ValueError("Conflicting model_id and model arguments")
         mid, info = self._model(kind, model_id)
-        if args.get("image_path") and (kind != "image" or not info.get("supports_image_edit")):
-            raise ValueError("Selected model cannot edit images. Use media_list_models and specify an installed image editor.")
+        references = self._generation_references(args, info)
         prompt = str(args.get("prompt", "")).strip()
         if not prompt:
             raise ValueError("A media prompt is required")
@@ -800,18 +838,20 @@ class MediaController:
                         raise RuntimeError(str(loaded.get("error") or loaded))
                     result = owner.generate(prompt, output_path=str(path),
                         progress_callback=progress, preview_callback=preview,
-                        cancel_event=getattr(self.app, "cancel_event", None))
+                        cancel_event=getattr(self.app, "cancel_event", None),
+                        **({"audio_path": references[0]} if references else {}))
                 elif kind == "image":
                     result = self.app.media_engine.generate_image(info, prompt, output_path=str(path),
                         progress_callback=progress, preview_callback=preview,
                         cancel_event=getattr(self.app, "cancel_event", None),
-                        **({"image_path": str(Path(self.app.workspace_dir or os.getcwd()) / args["image_path"])}
-                           if args.get("image_path") else {}))
+                        **({"image_path": references[0]} if references and args.get("image_path") else
+                           {"reference_images": references} if references else {}))
                 else:
                     result = self.app.media_engine.generate_video(info, prompt, output_path=str(path),
                         frames=int(args.get("frames", info.get("frames",49))),
                         progress_callback=progress, preview_callback=preview,
-                        cancel_event=getattr(self.app, "cancel_event", None))
+                        cancel_event=getattr(self.app, "cancel_event", None),
+                        **({"image_path": references[0]} if references else {}))
                 if result.get("status") != "success":
                     raise RuntimeError(str(result.get("error") or result))
                 actual = Path(result.get("path", path)).resolve()
@@ -825,6 +865,8 @@ class MediaController:
                           "title": title, "repo_id": info["repo_id"], "prompt": prompt, "path": str(actual),
                           "origin_tab": origin_tab,
                           "backend": result.get("backend"), **details}
+                if references:
+                    record["reference_media"] = references
                 if "recurrent_depth" in result:
                     record["recurrent_depth"] = result["recurrent_depth"]
                 self.artifacts[aid] = record
@@ -1230,6 +1272,7 @@ class MediaController:
             "For ordinary generation omit model_id to honor the user's chosen default, never guess a model ID or download another model. "
             'To explicitly select an installed model, use <media_call>{"name":"media_generate","arguments":{"kind":"image","prompt":"...","model_id":"ID_FROM_LIST"}}</media_call>. '
             "The same optional model_id works for image, video, and audio generation and media_pro/media_rsi. Use installed IDs matching the requested kind. "
+            "The model list reference_media mapping reports input types and maximum counts. To edit or condition generation, include optional reference_media, a list of actual attached workspace paths or archived artifact IDs, e.g. [\"reference.png\"]. Do not describe the attachment instead of passing it, invent paths, or send references unsupported by the selected model. "
             "Tools always available: media_list_models, media_generate, media_pro, media_gather, media_learn when the user requests training. "
             "If your actual input capabilities permit it, media_inspect_file inspects local media by path and media_review can review archived generated artifacts; media_inspect_url inspects remote HTTP(S) media transiently. "
             "Ordinary web_search may surface media URLs for that purpose. "

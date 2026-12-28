@@ -421,6 +421,7 @@ class AudioGenerationEngine:
         preview_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         cancel_event=None,
         recurrent_passes: Optional[int] = None,
+        audio_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         if cancel_event is not None and cancel_event.is_set():
             return {"status": "cancelled", "error": "Audio generation cancelled."}
@@ -445,6 +446,8 @@ class AudioGenerationEngine:
 
         try:
             from core.media_depth_policy import resolve_media_passes, validated_media_report, record_media_execution
+            if audio_path and self.backend != "stable_audio_3_isolated":
+                raise ValueError("This audio backend does not expose audio reference conditioning.")
             depth_passes = resolve_media_passes(recurrent_passes)
             depth_options = {"recurrent_passes": depth_passes} if depth_passes > 1 else {}
             if depth_options and self.backend not in {"stable_audio_3_isolated", "mlx_audio_isolated"}:
@@ -458,7 +461,8 @@ class AudioGenerationEngine:
                 from core.stable_audio_runtime import generate_stable_audio
                 result = generate_stable_audio(self.model, prompt, output_path, duration=duration_seconds,
                                              steps=steps, cfg_scale=cfg_scale, progress_callback=progress_callback,
-                                             preview_callback=preview_callback, cancel_event=cancel_event, **depth_options)
+                                             preview_callback=preview_callback, cancel_event=cancel_event,
+                                             **({"audio_path": audio_path} if audio_path else {}), **depth_options)
                 if depth_options and result.get("status") == "success":
                     result["recurrent_depth"] = validated_media_report(result.get("recurrent_depth"), depth_passes)
                     record_media_execution(result["recurrent_depth"], kind="audio")
