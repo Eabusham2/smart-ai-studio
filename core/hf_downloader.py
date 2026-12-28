@@ -194,6 +194,21 @@ def resolve_cached_snapshot(repo_id: str, revision=None, *, allow_patterns=None,
         return None
     if allow_patterns is None and required_files is not None:
         allow_patterns = required_files
+    # Complete pinned snapshots already have a deterministic local path. Avoid
+    # starting the Hub transfer wrapper (and its inventory checks) on every
+    # media generation/selection. Still validate every exact selected file and
+    # shard; never accept a different commit or an explicitly empty allowlist.
+    cache_roots = list(_candidate_hf_cache_roots())
+    if (isinstance(repo_id, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*", repo_id)
+            and isinstance(revision, str) and re.fullmatch(r"[0-9a-fA-F]{40}", revision)
+            and isinstance(required_files, (list, tuple)) and required_files
+            and isinstance(allow_patterns, (list, tuple))
+            and all(name in allow_patterns for name in required_files)):
+        for cache_root in cache_roots:
+            snapshot = os.path.join(cache_root, "models--" + repo_id.replace("/", "--"),
+                                    "snapshots", revision)
+            if cached_snapshot_matches_selection(snapshot, repo_id, revision) and _local_selection_present(snapshot, required_files):
+                return os.path.abspath(snapshot)
     try:
         from core.hf_transfer import snapshot_download
         options = {"repo_id": repo_id, "revision": revision, "local_files_only": True}
@@ -201,7 +216,6 @@ def resolve_cached_snapshot(repo_id: str, revision=None, *, allow_patterns=None,
             options["allow_patterns"] = allow_patterns
         # The default API cache is the same one downloads use. Additional known
         # roots cover a changed HF_HOME/cache setting without trying other pins.
-        cache_roots = list(_candidate_hf_cache_roots())
         for index, cache_root in enumerate(cache_roots or [None]):
             try:
                 snapshot = snapshot_download(**options, **({"cache_dir": cache_root} if index else {}))

@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import sys
 import tempfile
 import time
 from typing import Any, Callable, Dict, Optional
@@ -51,26 +52,31 @@ class AudioGenerationEngine:
         return platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
 
     def unload_model(self) -> Dict[str, Any]:
+        loaded = self.model is not None and self.backend not in {
+            "mlx_audio_isolated", "stable_audio_3_isolated"}
         self.model = None
         self.backend = ""
         self.repo_id = ""
         self.model_info = {}
-        try:
-            import gc
-            gc.collect()
-        except Exception:
-            pass
-        try:
-            import mlx.core as mx
-            mx.clear_cache()
-        except Exception:
-            pass
-        try:
-            import torch
-            from accelerator_runtime import clear_torch_caches
-            clear_torch_caches(torch)
-        except Exception:
-            pass
+        if loaded:
+            try:
+                import gc
+                gc.collect()
+            except Exception:
+                pass
+            try:
+                mx = sys.modules.get("mlx.core")
+                if mx is not None:
+                    mx.clear_cache()
+            except Exception:
+                pass
+            try:
+                torch = sys.modules.get("torch")
+                if torch is not None:
+                    from accelerator_runtime import clear_torch_caches
+                    clear_torch_caches(torch)
+            except Exception:
+                pass
         return {"status": "unloaded"}
 
     def owned_process_ids(self):
@@ -97,11 +103,17 @@ class AudioGenerationEngine:
             identifier = selected.get("repo_id") or repo_id
             if not selected.get("repo_revision") or not selected.get("download_required_files"):
                 return identifier
-            source = snapshot_download(identifier, revision=selected["repo_revision"],
-                                       allow_patterns=selected.get("download_allow_patterns"),
-                                       **({"cancel_event": cancel_event} if cancel_event is not None else {}),
-                                       **({"progress_callback": lambda message, percent: progress_callback(percent / 100, message)}
-                                          if progress_callback is not None else {}))
+            from core.media_acceleration import pinned_complete_snapshot
+            options = dict(repo_id=identifier, revision=selected["repo_revision"],
+                           allow_patterns=selected.get("download_allow_patterns"),
+                           **({"cancel_event": cancel_event} if cancel_event is not None else {}))
+            source = pinned_complete_snapshot(options, selected["download_required_files"])
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Audio loading cancelled.")
+            if source is None:
+                source = snapshot_download(**options,
+                                           **({"progress_callback": lambda message, percent: progress_callback(percent / 100, message)}
+                                              if progress_callback is not None else {}))
             missing = [name for name in selected["download_required_files"] if not (Path(source) / name).is_file()]
             if missing:
                 raise RuntimeError("Pinned audio files are missing: " + ", ".join(missing))
@@ -168,12 +180,13 @@ class AudioGenerationEngine:
                 if os.path.isdir(source):
                     import torch
                     from stable_audio_3.loading_utils import load_diffusion_cond
+                    from core.stable_audio_runtime import _load_audio_weights
                     model_config = self._local_audio_config(source)
                     from accelerator_runtime import torch_device
                     device = torch_device(torch)
                     half = device in {"cuda", "xpu"}
-                    model = run_hf_operation(lambda: load_diffusion_cond(
-                        model_config, str(Path(source) / "model.safetensors"), device=device, model_half=half,
+                    model = run_hf_operation(lambda: _load_audio_weights(
+                        load_diffusion_cond, model_config, str(Path(source) / "model.safetensors"), device, half,
                     ))
                     model.use_lora, model.lora_names = False, []
                     self.model = StableAudioModel(model, model_config, device, half)
@@ -361,6 +374,13 @@ class AudioGenerationEngine:
         except Exception as exc:
             raise RuntimeError(f"Could not save generated waveform: {exc}") from exc
 
+    def _save_and_preview_waveform(self, audio, sample_rate, output_path, preview_callback):
+        # A Torch/MLX waveform should cross the accelerator/host boundary once.
+        # Both preview and output receive the same validated host array.
+        samples = self._wave_array(audio)
+        self._preview_waveform(samples, sample_rate, preview_callback)
+        self._save_wave_array(samples, sample_rate, output_path)
+
     def _generate_recurrently(self, prompt, passes, **options):
         """Wrap the original audio route; keep its scheduler and waveform code."""
         from core.media_depth_policy import (
@@ -535,8 +555,7 @@ class AudioGenerationEngine:
                     cfg_scale=float(cfg_scale),
                 )
                 sample_rate = int(getattr(self.model, "sample_rate", None) or getattr(self.model, "model_config", {}).get("sample_rate", 44100))
-                self._preview_waveform(audio, sample_rate, preview_callback)
-                self._save_wave_array(audio, sample_rate, output_path)
+                self._save_and_preview_waveform(audio, sample_rate, output_path, preview_callback)
                 if progress_callback:
                     progress_callback(1.0, "Audio complete")
                 return {"status": "success", "path": output_path, "backend": self.backend}
@@ -565,8 +584,7 @@ class AudioGenerationEngine:
                 )
                 peak = torch.max(torch.abs(audio)).clamp_min(1e-8)
                 audio = audio.to(torch.float32).div(peak).clamp(-1, 1)
-                self._preview_waveform(audio, sample_rate, preview_callback)
-                self._save_wave_array(audio, sample_rate, output_path)
+                self._save_and_preview_waveform(audio, sample_rate, output_path, preview_callback)
                 if progress_callback:
                     progress_callback(1.0, "Audio complete")
                 return {"status": "success", "path": output_path, "backend": self.backend}
@@ -596,8 +614,7 @@ class AudioGenerationEngine:
                 rate = int(result.get("sampling_rate", 44100)) if isinstance(result, dict) else 44100
                 if audio is None:
                     return {"status": "error", "error": "Transformers audio backend returned no waveform."}
-                self._preview_waveform(audio, rate, preview_callback)
-                self._save_wave_array(audio, rate, output_path)
+                self._save_and_preview_waveform(audio, rate, output_path, preview_callback)
                 if progress_callback:
                     progress_callback(1.0, "Audio complete")
                 return {"status": "success", "path": output_path, "backend": self.backend}

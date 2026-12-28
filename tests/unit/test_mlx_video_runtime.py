@@ -145,7 +145,7 @@ def test_ltx_worker_uses_local_distilled_pipeline_audio_and_real_mp4(selection, 
                                        progress_callback=lambda *args: progress.append(args),
                                        preview_callback=previews.append)
     assert result["status"] == "success", result
-    assert calls == [{"model_dir": info["path"], "low_memory": True, "low_ram_streaming": True}]
+    assert calls == [{"model_dir": info["path"], "low_memory": True, "low_ram_streaming": False}]
     assert result["frames"] == 9 and result["fps"] == 24
     assert any("Denoising stage 1" in message for _, message in events)
     assert previews[-1]["kind"] == "video" and previews[-1]["image"].size == (128, 128)
@@ -270,3 +270,35 @@ def test_cancel_stops_owned_worker_and_clears_tracking(tmp_path):
 def test_native_quantized_lora_residual_when_mlx_is_available():
     pytest.importorskip("mlx.core")
     runtime._probe_quant_lora()
+
+
+def test_ltx_resident_policy_retains_streaming_for_smaller_macs(monkeypatch):
+    request = {"estimated_peak_memory_gb": 20., "previews": True}
+    assert runtime._ltx_low_ram_streaming(request, 32)
+    assert not runtime._ltx_low_ram_streaming(request, 64)
+    assert runtime._ltx_low_ram_streaming({**request, "estimated_peak_memory_gb": 60.}, 64)
+    assert runtime._ltx_low_ram_streaming({**request, "recurrent_passes": 2}, 128)
+    assert runtime._ltx_low_ram_streaming({**request, "ltx_low_ram_streaming": True}, 128)
+    monkeypatch.setenv("SMARTAI_LTX_STREAMING", "always")
+    assert runtime._ltx_low_ram_streaming(request, 128)
+
+
+def test_ltx_resident_worker_memory_error_retries_exact_streamed_request(selection, tmp_path, monkeypatch):
+    info = selection("ltx_mlx")
+    python = tmp_path / "isolated/bin/python"
+    python.parent.mkdir(parents=True)
+    from core import media_assets
+    monkeypatch.setattr(media_assets, "ensure_media_model_assets", lambda *args, **kwargs: info)
+    monkeypatch.setattr(runtime, "ensure_mlx_video_runtime", lambda *args, **kwargs: python)
+    requests = []
+    def run(argv, **kwargs):
+        request = json.loads(Path(argv[argv.index("--worker") + 1]).read_text())
+        requests.append(request)
+        if len(requests) == 1:
+            raise RuntimeError("Metal out of memory")
+        _video(request["output_path"])
+    monkeypatch.setattr(runtime, "_run_command", run)
+    result = runtime.generate_mlx_video(info, "a forest creek", tmp_path / "movie.mp4", seed=42)
+    assert result["status"] == "success", result
+    assert [r.pop("ltx_low_ram_streaming") for r in requests] == [False, True]
+    assert requests[0] == requests[1]

@@ -715,3 +715,13 @@ def test_stable_audio_reference_forwarded_and_mlx_rejected(env):
     a.models_config["audio"].update(repo_id="mlx-community/stable-audio-3-small-sfx", audio_backend="mlx_audio")
     assert c.call("media_generate", args)["status"] == "error"
     a.audio_engine.generate.assert_not_called()
+
+
+def test_selected_media_does_not_scan_unrelated_catalog(env):
+    c,a,_,_=env
+    a.models_config['unused']={'model_type':'image','repo_id':'unselected-large-model'}
+    seen=[]
+    a._model_is_cached=lambda info: seen.append(info['repo_id']) or True
+    a._session_preferences={'media_defaults':{'image':'image'}}
+    assert c._model('image')[0]=='image'
+    assert seen==['tested-image']

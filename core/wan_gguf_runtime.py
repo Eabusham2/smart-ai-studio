@@ -229,12 +229,14 @@ def generate_wan_gguf_video(model_info, prompt, output_path, *, frames=33,
         options = _generation_options(model_info, frames)
         files = _component_files(model_info)
         from core.gguf_image_runtime import ensure_gguf_media_runtime, run_gguf_media_command
+        alternative = False
         if recurrent_passes != 1:
             from core import recurrent_depth_native_media
             executable = recurrent_depth_native_media.ensure_runtime(cancel_event)
         else:
-            executable = ensure_gguf_media_runtime(
-                cancel_event=cancel_event,
+            from core.native_media_backends import select_runtime
+            executable, alternative = select_runtime(
+                cancel_event=cancel_event, original=ensure_gguf_media_runtime,
                 progress_callback=(lambda _fraction, message: progress_callback(0.05, message)) if progress_callback else None,
             )
         _check_cancelled(cancel_event)
@@ -261,8 +263,24 @@ def generate_wan_gguf_video(model_info, prompt, output_path, *, frames=33,
                                           native_video, preview if preview_callback else None)
             if recurrent_passes != 1:
                 command, receipt = recurrent_depth_native_media.configure(command, recurrent_passes, work)
-            run_gguf_media_command(command, cancel_event=cancel_event, progress_callback=on_progress,
-                                   label="Generating Wan Remix video", timeout=None)
+            try:
+                run_gguf_media_command(command, cancel_event=cancel_event, progress_callback=on_progress,
+                                       label="Generating Wan Remix video", timeout=None)
+                if alternative and (not native_video.is_file() or native_video.stat().st_size == 0):
+                    raise RuntimeError("The optional native accelerator returned no video")
+            except (RuntimeError, OSError):
+                if not alternative:
+                    raise
+                _check_cancelled(cancel_event)
+                native_video.unlink(missing_ok=True)
+                preview.unlink(missing_ok=True)
+                if progress_callback:
+                    progress_callback(0.10, "Optional media accelerator failed; retrying the verified original runtime")
+                executable = ensure_gguf_media_runtime(cancel_event=cancel_event, progress_callback=progress_callback)
+                command = _generation_command(executable, files, prompt, model_info, options,
+                                              native_video, preview if preview_callback else None)
+                run_gguf_media_command(command, cancel_event=cancel_event, progress_callback=on_progress,
+                                       label="Generating Wan Remix video", timeout=None)
             _check_cancelled(cancel_event)
             if progress_callback:
                 progress_callback(0.92, "Encoding generated Wan video")

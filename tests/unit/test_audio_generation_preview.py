@@ -71,7 +71,7 @@ def test_unsupported_audio_guard_prevents_download_and_keeps_current_model(monke
 
 
 def test_native_audio_uses_pinned_weights_and_their_local_text_conditioner(tmp_path, monkeypatch):
-    root = tmp_path / "snapshot"
+    root = tmp_path / "models--stabilityai--audio" / "snapshots" / ("b" * 40)
     conditioner = root / "t5gemma-b-b-ul2"
     conditioner.mkdir(parents=True)
     (root / "model.safetensors").write_bytes(b"test checkpoint")
@@ -81,8 +81,8 @@ def test_native_audio_uses_pinned_weights_and_their_local_text_conditioner(tmp_p
     ]}}}
     (root / "model_config.json").write_text(json.dumps(config))
     transfers, loads = [], []
-    def download(repo, **kwargs):
-        transfers.append((repo, kwargs))
+    def download(repo_id, **kwargs):
+        transfers.append((repo_id, kwargs))
         return str(root)
     def load_diffusion(model_config, checkpoint, **kwargs):
         loads.append((model_config, checkpoint, kwargs))
@@ -98,6 +98,9 @@ def test_native_audio_uses_pinned_weights_and_their_local_text_conditioner(tmp_p
     monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(
         cuda=types.SimpleNamespace(is_available=lambda: False),
         backends=types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))))
+    from core import hf_downloader, hf_transfer
+    monkeypatch.setattr(hf_downloader, "_candidate_hf_cache_roots", lambda: [])
+    monkeypatch.setattr(hf_transfer, "snapshot_download", download)
     monkeypatch.setattr("core.audio_engine.snapshot_download", download)
     engine = AudioGenerationEngine()
     monkeypatch.setattr(engine, "_saved_lora_files", lambda repo: [])
@@ -106,7 +109,8 @@ def test_native_audio_uses_pinned_weights_and_their_local_text_conditioner(tmp_p
                                 "audio_variant": "small-music", "repo_revision": "b" * 40,
                                 "download_required_files": required, "download_allow_patterns": required})
     assert result["status"] == "loaded"
-    assert transfers == [("stabilityai/audio", {"revision": "b" * 40, "allow_patterns": required})]
+    assert transfers == [("stabilityai/audio", {"revision": "b" * 40, "allow_patterns": required,
+                                               "local_files_only": True})]
     loaded_config, checkpoint, options = loads[0]
     assert checkpoint == str(root / "model.safetensors")
     assert loaded_config["model"]["conditioning"]["configs"][0]["config"] == {

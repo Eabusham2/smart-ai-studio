@@ -59,6 +59,9 @@ class MediaGenerationEngine:
     def __init__(self) -> None:
         self.active_pipeline = None
         self.active_repo_id = ""
+        self._optimized_pipeline = False
+        self._pipeline_device = None
+        self._pipeline_class = None
         self._process_lock = threading.Lock()
         self._owned_processes = {}
 
@@ -83,15 +86,23 @@ class MediaGenerationEngine:
         return torch_device(torch)
 
     def unload_model(self) -> None:
+        loaded = self.active_pipeline is not None
         self.active_pipeline = None
         self.active_repo_id = ""
-        gc.collect()
-        try:
-            import torch
-            from accelerator_runtime import clear_torch_caches
-            clear_torch_caches(torch)
-        except Exception:
-            pass
+        self._optimized_pipeline = False
+        self._pipeline_device = None
+        self._pipeline_class = None
+        # Native isolated workers already own/release their own allocations.
+        # Do not initialize heavy Torch libraries on every no-op unload.
+        if loaded:
+            gc.collect()
+            try:
+                torch = sys.modules.get("torch")
+                if torch is not None:
+                    from accelerator_runtime import clear_torch_caches
+                    clear_torch_caches(torch)
+            except Exception:
+                pass
 
     @staticmethod
     def _model_info(model_info):
@@ -124,7 +135,13 @@ class MediaGenerationEngine:
                 info = ensure_media_model_assets(info, progress_callback=progress_callback, cancel_event=cancel_event)
                 if backend in {"gguf", "wan_gguf"}:
                     from core.gguf_image_runtime import ensure_sd_cpp_runtime
-                    ensure_sd_cpp_runtime(progress_callback=progress_callback, cancel_event=cancel_event)
+                    from core.native_media_backends import select_runtime, image_tuning_arguments
+                    executable, _alternative = select_runtime(progress_callback=progress_callback, cancel_event=cancel_event,
+                                                               original=ensure_sd_cpp_runtime)
+                    if backend == "gguf":
+                        image_tuning_arguments(executable, info.get("gguf_architecture"),
+                                               int(info.get("width", 1024)), int(info.get("height", 1024)),
+                                               cancel_event=cancel_event)
                 else:
                     from core.mlx_video_runtime import ensure_mlx_video_runtime
                     ensure_mlx_video_runtime(info, progress_callback=progress_callback, cancel_event=cancel_event)
@@ -145,12 +162,20 @@ class MediaGenerationEngine:
             source = Path(local)
             index = source / "model_index.json"
         elif info.get("download_required_files") and info.get("repo_revision"):
-            source = Path(snapshot_download(
-                repo_id=repo_id, revision=info["repo_revision"],
-                allow_patterns=info.get("download_allow_patterns") or info["download_required_files"],
-                cancel_event=cancel_event,
-                progress_callback=(lambda message, _pct: progress_callback(0.05, message)) if progress_callback else None,
-            ))
+            # An immutable complete local snapshot does not need Hub metadata,
+            # auth checks or a remote scan before each generation.
+            from core.media_acceleration import pinned_complete_snapshot
+            revision = info["repo_revision"]
+            options = dict(repo_id=repo_id, revision=revision,
+                           allow_patterns=info.get("download_allow_patterns") or info["download_required_files"],
+                           cancel_event=cancel_event)
+            source = pinned_complete_snapshot(options, info["download_required_files"])
+            self._check_cancelled(cancel_event)
+            if source is None:
+                source = Path(snapshot_download(
+                    **options,
+                    progress_callback=(lambda message, _pct: progress_callback(0.05, message)) if progress_callback else None,
+                ))
             index = source / "model_index.json"
         else:
             source = repo_id
@@ -206,7 +231,7 @@ class MediaGenerationEngine:
             if getattr(tensor, "dtype", None) == torch.float64:
                 setattr(scheduler, name, tensor.to(dtype=torch.float32))
 
-    def _load_pipeline(self, model_info, progress_callback=None, cancel_event=None):
+    def _load_pipeline(self, model_info, progress_callback=None, cancel_event=None, *, generation_options=None):
         import torch
         from diffusers import DiffusionPipeline
         from core.hf_transfer import run_hf_operation
@@ -239,33 +264,20 @@ class MediaGenerationEngine:
             return DiffusionPipeline.from_pretrained(source, **kwargs)
 
         pipe = run_hf_operation(load, cancel_event=cancel_event)
+        # Own the partially placed pipeline too, so failure cleanup still runs.
+        self.active_pipeline = pipe
         from core.media_learning import apply_saved_media_adapter
         apply_saved_media_adapter(pipe, repo_id)
         if index.get("_class_name") == "CogVideoXPipeline":
             self._prepare_cogvideox_mps_scheduler(pipe, device)
 
-        # CUDA can genuinely offload model components. MPS shares unified RAM, so
-        # moving the pipeline to MPS is simpler and avoids duplicate CPU/GPU copies.
-        if device in {"cuda", "xpu"} and hasattr(pipe, "enable_model_cpu_offload"):
-            # Explicit placement keeps each component on the same accelerator
-            # during its forward while leaving room for the next component.
-            if device == "xpu":
-                pipe.enable_model_cpu_offload(device=device)
-            else:
-                pipe.enable_model_cpu_offload()
-        else:
-            pipe.to(device)
-
-        if hasattr(pipe, "enable_attention_slicing"):
-            try:
-                pipe.enable_attention_slicing()
-            except Exception:
-                pass
-        if hasattr(pipe, "enable_vae_slicing"):
-            try:
-                pipe.enable_vae_slicing()
-            except Exception:
-                pass
+        from core.media_acceleration import configure_pipeline
+        self._pipeline_device, self._pipeline_class = device, index.get("_class_name")
+        self._optimized_pipeline = configure_pipeline(
+            pipe, torch, device, self._pipeline_class, generation_options,
+        )
+        if self._optimized_pipeline and progress_callback:
+            progress_callback(0.10, f"Using optimized {device.upper()} media placement")
 
         self.active_pipeline = pipe
         self.active_repo_id = repo_id
@@ -279,6 +291,32 @@ class MediaGenerationEngine:
         if "callback_on_step_end" in parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
             kwargs["callback_on_step_end"] = callback
         return pipe(**kwargs)
+
+    def _call_optimized_pipeline(self, pipe, kwargs, callback, model_info,
+                                 progress_callback, cancel_event):
+        from core.media_acceleration import _allocation_failure, configure_pipeline
+        try:
+            return self._call_pipeline(pipe, kwargs, callback)
+        except Exception as error:
+            if not self._optimized_pipeline or not _allocation_failure(error):
+                raise
+        # The original sampler may have partially consumed its random stream.
+        # Restart from the same requested seed, preserving all other kwargs.
+        # Only an explicit allocation error from an optimized route is retried.
+        self._check_cancelled(cancel_event)
+        import torch
+        from accelerator_runtime import clear_torch_caches
+        if progress_callback:
+            progress_callback(0.12, "Accelerator memory unavailable; retrying with original placement")
+        self._optimized_pipeline = False
+        if hasattr(pipe, "remove_all_hooks"):
+            pipe.remove_all_hooks()
+        pipe.to("cpu")
+        gc.collect()
+        clear_torch_caches(torch)
+        configure_pipeline(pipe, torch, self._pipeline_device, self._pipeline_class)
+        kwargs["generator"] = self._generator(model_info)
+        return self._call_pipeline(pipe, kwargs, callback)
 
     def _call_recurrent_pipeline(self, pipe, kwargs, callback, passes, cancel_event):
         from core.recurrent_depth import UnsupportedRecurrenceError
@@ -501,7 +539,8 @@ class MediaGenerationEngine:
 
             if backend_hint != "diffusers":
                 raise ValueError(f"Unsupported image runtime: {backend_hint}.")
-            pipe = self._load_pipeline(model_info, progress_callback, cancel_event)
+            pipe = self._load_pipeline(model_info, progress_callback, cancel_event,
+                                       generation_options=None if depth_options else model_info)
             if progress_callback:
                 progress_callback(0.12, "Model ready")
 
@@ -542,7 +581,8 @@ class MediaGenerationEngine:
             if depth_options:
                 result, depth = self._call_recurrent_pipeline(pipe, call_kwargs, _step_callback, depth_passes, cancel_event)
             else:
-                result = self._call_pipeline(pipe, call_kwargs, _step_callback)
+                result = self._call_optimized_pipeline(pipe, call_kwargs, _step_callback, model_info,
+                                                       progress_callback, cancel_event)
             images = getattr(result, "images", None)
             if images is None or len(images) == 0:
                 return {"status": "error", "error": "Image pipeline returned no image."}
@@ -555,6 +595,7 @@ class MediaGenerationEngine:
             if depth_receipt_path is not None:
                 Path(depth_receipt_path).unlink(missing_ok=True)
             Path(temporary).unlink(missing_ok=True)
+            pipe = None
             self.unload_model()
 
     def generate_video(
@@ -622,7 +663,8 @@ class MediaGenerationEngine:
             if backend != "diffusers":
                 raise ValueError(f"Unsupported video runtime: {backend}.")
             from diffusers.utils import export_to_video
-            pipe = self._load_pipeline(model_info, progress_callback, cancel_event)
+            pipe = self._load_pipeline(model_info, progress_callback, cancel_event,
+                                       generation_options=None if depth_options else {**model_info, "frames": frames})
             if progress_callback:
                 progress_callback(0.12, "Model ready")
 
@@ -655,7 +697,8 @@ class MediaGenerationEngine:
             if depth_options:
                 result, depth = self._call_recurrent_pipeline(pipe, call_kwargs, _step_callback, depth_passes, cancel_event)
             else:
-                result = self._call_pipeline(pipe, call_kwargs, _step_callback)
+                result = self._call_optimized_pipeline(pipe, call_kwargs, _step_callback, model_info,
+                                                       progress_callback, cancel_event)
             frame_sets = getattr(result, "frames", None)
             if frame_sets is None or len(frame_sets) == 0:
                 return {"status": "error", "error": "Video pipeline returned no frames."}
@@ -675,4 +718,5 @@ class MediaGenerationEngine:
             return {"status": "error", "error": str(exc), "repo_id": repo_id}
         finally:
             Path(temporary).unlink(missing_ok=True)
+            pipe = None
             self.unload_model()

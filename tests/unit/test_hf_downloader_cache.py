@@ -449,3 +449,17 @@ def test_raw_socket_reset_uses_https_fallback_once(monkeypatch):
     assert "HF_HUB_DISABLE_XET" not in os.environ
     monkeypatch.setenv("HF_HUB_DISABLE_XET", "1")
     assert hf_transfer._retry_kind(ConnectionResetError(errno.ECONNRESET, "reset")) == "retry"
+
+
+def test_complete_exact_pinned_media_cache_needs_no_hub_transfer(tmp_path, monkeypatch):
+    from core import hf_downloader, hf_transfer
+    root = tmp_path / 'models--owner--image' / 'snapshots' / ('c' * 40)
+    root.mkdir(parents=True)
+    (root / 'diffusion.gguf').write_bytes(b'weights')
+    (root / 'vae.safetensors').write_bytes(b'vae')
+    monkeypatch.setattr(hf_downloader, '_candidate_hf_cache_roots', lambda: iter([str(tmp_path)]))
+    monkeypatch.setattr(hf_transfer, 'snapshot_download', lambda **_: pytest.fail('exact cache must not invoke Hub transfer'))
+    assert hf_downloader.resolve_cached_snapshot('owner/image', 'c' * 40, required_files=['diffusion.gguf', 'vae.safetensors']) == str(root)
+    (root / 'vae.safetensors').unlink()
+    monkeypatch.setattr(hf_transfer, 'snapshot_download', lambda **_: str(root))
+    assert hf_downloader.resolve_cached_snapshot('owner/image', 'c' * 40, required_files=['diffusion.gguf', 'vae.safetensors']) is None

@@ -39,7 +39,7 @@ RELEASE_ONLY={'tools/build_incremental_packages.py','tools/fast_package.py',
 
 # Source-only standalone predecessors of the canonical desktop/evaluation entry
 # points. Eligible only for deletion; they were never embedded in release assets.
-RETIRED_ROOT_ONLY={'complete_unified_engine.py','engine_addon_full_completion.py','eval_telemetry_monitor.py','live_monitor.py','live_stats.py','mem_watchdog.py','ogp_dashboard.py','run_autonomous_benchmarks.py','run_flagship_evaluation.py','run_frontier_benchmarks.py','run_live_master_evaluation.py','run_master.py','run_master_autonomous_pipeline.py','run_real_mlx_pipeline.py','studio_addon_enhancer.py','test_live_outputs.py','test_live_pipeline.py','verify_full_codebase_integrity.py'}
+RETIRED_ROOT_ONLY={'complete_unified_engine.py','engine_addon_full_completion.py','eval_telemetry_monitor.py','live_monitor.py','live_stats.py','mem_watchdog.py','ogp_dashboard.py','run_autonomous_benchmarks.py','run_flagship_evaluation.py','run_frontier_benchmarks.py','run_live_master_evaluation.py','run_master.py','run_master_autonomous_pipeline.py','run_real_mlx_pipeline.py','studio_addon_enhancer.py','test_live_outputs.py','test_live_pipeline.py','verify_full_codebase_integrity.py','.github/workflows/feature-audit.yml'}
 
 def git(root,*args):
     return subprocess.check_output(['git','-C',str(root),*args],text=True)

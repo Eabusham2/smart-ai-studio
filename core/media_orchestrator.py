@@ -432,7 +432,7 @@ class MediaController:
         if event is not None and event.is_set():
             raise RuntimeError("Media operation cancelled")
 
-    def installed_models(self, kind=None):
+    def installed_models(self, kind=None, selection=None):
         """Enumerate runnable installed entries, including custom imports.
 
         Use the same model-residency validation as the desktop Load action;
@@ -446,6 +446,10 @@ class MediaController:
             info = dict(original)
             typ = info.get("model_type")
             if typ not in {"image", "video", "audio"} or (kind and typ != kind):
+                continue
+            # A selected default/tool model does not require checking unrelated
+            # catalog entries (including their multi-file Hub inventories).
+            if selection is not None and mid != selection and info.get("repo_id") != selection:
                 continue
             if info.get("download_unavailable_reason"):
                 continue
@@ -481,7 +485,7 @@ class MediaController:
         if model_id is not None and (not isinstance(model_id, str) or not model_id.strip()):
             raise ValueError("model_id must be an installed model ID or omitted")
         selected = model_id if model_id is not None else self._media_defaults().get(kind)
-        candidates = self.installed_models(kind)
+        candidates = self.installed_models(kind, selection=selected)
         if selected is not None:
             for mid, info in self.app.models_config.items():
                 if (info.get("model_type") == kind and (mid == selected or info.get("repo_id") == selected)
@@ -607,7 +611,7 @@ class MediaController:
                             else getattr(engine, "controller_backend", None))
         model_path = getattr(original_backend, "model_path", None)
         scoped_checkpoint = None
-        if not self._room(needed_gb) and was_loaded:
+        if was_loaded and not self._room(needed_gb):
             backend = original_backend
             local_controller = (backend_name == "controller" and original_load_spec
                                 and getattr(backend, "runtime", None) not in {"eagle4", "qwen4_server"}

@@ -468,6 +468,33 @@ def _mlx_audio_worker(request, root):
                        "Actual decoded audio waveform")
 
 
+def _load_audio_weights(load, config, checkpoint, device, half):
+    """Transfer the exact final precision, not a transient FP32 GPU copy.
+
+    The pinned publisher loader creates/loads the checkpoint on CPU, calls
+    model.to(device), then casts to FP16.  On a half-precision accelerator the
+    identical cast can be done before transfer, avoiding the FP32 allocation
+    and transfer without changing the checkpoint, conditioner or sampler.
+    Keep the publisher's loading order available for unsupported conversions.
+    """
+    if half and device in {"cuda", "xpu"}:
+        model = None
+        try:
+            model = load(config, checkpoint, device="cpu", model_half=True)
+            return model.to(device)
+        except (NotImplementedError, RuntimeError) as exc:
+            message = str(exc).lower()
+            if not (isinstance(exc, NotImplementedError) or any(
+                    word in message for word in ("out of memory", "not implemented", "not supported"))):
+                raise
+        # Drop the partial model before invoking the original loader. Do not
+        # replay the sampler or hide corrupt checkpoint/dependency failures.
+        del model
+        import gc
+        gc.collect()
+    return load(config, checkpoint, device=device, model_half=half)
+
+
 def _native_worker(request):
     if not all(os.getenv(name) == "1" for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")):
         raise RuntimeError("Audio generation must use the already downloaded local snapshot offline.")
@@ -482,7 +509,7 @@ def _native_worker(request):
     device = _device(torch, request["device"], request.get("torch_index"))
     half = device in {"cuda", "xpu"}
     _event(0.2, f"Loading the selected Stable Audio model and local text conditioner on {device.upper()}")
-    model = load_diffusion_cond(config, str(root / "model.safetensors"), device=device, model_half=half)
+    model = _load_audio_weights(load_diffusion_cond, config, str(root / "model.safetensors"), device, half)
     model.use_lora, model.lora_names = False, []
     engine = StableAudioModel(model, config, device, half)
     if request["lora_files"]:
@@ -576,18 +603,24 @@ def inspect_waveform(path):
         channels, sample_width, rate, frames = handle.getnchannels(), handle.getsampwidth(), handle.getframerate(), handle.getnframes()
         if channels not in {1, 2} or sample_width != 2 or not 8000 <= rate <= 192000 or frames <= 0:
             raise RuntimeError("The audio runtime did not produce a valid PCM waveform.")
-        remaining = frames
-        while remaining:
-            count = min(65536, remaining)
-            if len(handle.readframes(count)) != count * channels * sample_width:
-                raise RuntimeError("The audio runtime produced a truncated WAV file.")
-            remaining -= count
-        count = min(2048, frames)
+        # Validate every byte and sample the same 2,048 exact frame positions
+        # on the first sequential pass; no second set of tiny disk seeks.
+        sample_count = min(2048, frames)
+        indices = iter(i * (frames - 1) // max(1, sample_count - 1) for i in range(sample_count))
+        next_index = next(indices, None)
+        sample_struct = struct.Struct("<" + "h" * channels)
         samples = []
-        for i in range(count):
-            handle.setpos(i * (frames - 1) // max(1, count - 1))
-            values = struct.unpack("<" + "h" * channels, handle.readframes(1))
-            samples.append(sum(values) / channels / 32768.0)
+        start = 0
+        while start < frames:
+            count = min(65536, frames - start)
+            data = handle.readframes(count)
+            if len(data) != count * channels * sample_width:
+                raise RuntimeError("The audio runtime produced a truncated WAV file.")
+            while next_index is not None and next_index < start + count:
+                values = sample_struct.unpack_from(data, (next_index - start) * channels * sample_width)
+                samples.append(sum(values) / channels / 32768.0)
+                next_index = next(indices, None)
+            start += count
     return {"kind": "audio", "samples": samples, "sample_rate": rate,
             "duration_seconds": frames / rate, "label": "Completed audio waveform"}
 

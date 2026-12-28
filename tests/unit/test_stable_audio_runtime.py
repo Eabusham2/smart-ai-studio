@@ -381,3 +381,48 @@ def test_real_audio_event_delivers_samples_without_replacing_step_label(tmp_path
         label="fixture", progress_callback=lambda *args:progress.append(args), preview_callback=previews.append)
     assert progress[-1] == (0.5,"Generating audio: denoising step 2/4")
     assert previews == [{"kind":"audio","samples":[0.125,0.7,0.25],"label":"Live measured latent amplitude"}]
+
+
+@pytest.mark.parametrize("device", ["cuda", "xpu"])
+def test_publisher_half_weights_transfer_in_final_precision(device):
+    events = []
+    class Model:
+        def to(self, target):
+            events.append(("transfer", target))
+            return self
+    def load(config, path, **options):
+        events.append(("load", config, path, options))
+        return Model()
+    result = runtime._load_audio_weights(load, {"fixed": True}, "fixed.safetensors", device, True)
+    assert isinstance(result, Model)
+    assert events == [
+        ("load", {"fixed": True}, "fixed.safetensors", {"device": "cpu", "model_half": True}),
+        ("transfer", device),
+    ]
+
+
+def test_audio_loader_fallback_preserves_original_device_precision():
+    events = []
+    def load(config, path, **options):
+        events.append(options)
+        if options["device"] == "cpu":
+            raise RuntimeError("half conversion not supported")
+        return "same checked weights"
+    assert runtime._load_audio_weights(load, {}, "fixed.safetensors", "cuda", True) == "same checked weights"
+    assert events == [{"device": "cpu", "model_half": True}, {"device": "cuda", "model_half": True}]
+
+
+def test_wav_sequential_validation_preserves_exact_preview(tmp_path):
+    # Deliberately asymmetric PCM fixture, including block boundary positions.
+    path = tmp_path / "pcm.wav"
+    frames = 131073
+    left = (np.arange(frames) % 65536 - 32768).astype("<i2")
+    right = (32767 - np.arange(frames) % 65536).astype("<i2")
+    with wave.open(str(path), "wb") as writer:
+        writer.setparams((2, 2, 8000, 0, "NONE", "not compressed"))
+        writer.writeframes(np.column_stack([left, right]).astype("<i2").tobytes())
+    preview = runtime.inspect_waveform(path)
+    expected_indices = [i * (frames - 1) // 2047 for i in range(2048)]
+    expected = [(int(left[i]) + int(right[i])) / 2 / 32768.0 for i in expected_indices]
+    assert preview["samples"] == expected
+    assert preview["duration_seconds"] == frames / 8000

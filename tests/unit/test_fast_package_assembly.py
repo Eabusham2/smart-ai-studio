@@ -108,3 +108,16 @@ def test_only_deliberately_retired_unbundled_root_scripts_are_ignored(tmp_path):
     git(root,"add","-A");git(root,"commit","-qm","reintroduced root")
     with pytest.raises(ValueError,match="full build"):
         code_changes(root,base,git(root,"rev-parse","HEAD"))
+
+
+def test_only_deleted_retired_feature_audit_is_not_packaged(tmp_path):
+    root, _ = repo(tmp_path)
+    p=root/'.github/workflows/feature-audit.yml';p.parent.mkdir(parents=True,exist_ok=True);p.write_text('old audit')
+    git(root,'add','-A');git(root,'commit','-qm','legacy audit')
+    base=git(root,'rev-parse','HEAD')
+    p.unlink();git(root,'add','-A');git(root,'commit','-qm','retire audit')
+    head=git(root,'rev-parse','HEAD')
+    assert code_changes(root,base,head)==[]
+    p.write_text('different workflow');git(root,'add','-A');git(root,'commit','-qm','other workflow')
+    with pytest.raises(ValueError,match='full build'):
+        code_changes(root,head,git(root,'rev-parse','HEAD'))

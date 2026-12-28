@@ -113,3 +113,39 @@ Diffusers pipelines retain their usual device selection.
 Release checks exercise native executable startup, publisher APIs, tiny native
 operators, LoRA application and media codecs. They do not download the large
 pretrained models or certify generation quality across every GPU/RAM setup.
+
+### Hardware-specific media acceleration
+
+Studio preserves the installed model revision, quantization, adapter, scheduler,
+seed, dimensions, frame count and sampling steps when selecting a faster route.
+GPU computations may differ slightly in floating-point rounding.
+
+- Native GGUF image and Wan video: the existing Metal, CUDA, Vulkan and CPU
+  runtimes remain available. Compatible Windows/Linux AMD hardware can prepare
+  the exact pinned publisher ROCm runtime on demand; the archive and every
+  executable dependency are verified and an actual GPU device must initialize.
+  Linux requires a compatible ROCm driver and glibc at least 2.39. If unavailable
+  or generation fails, Studio retries the original verified runtime with the
+  same generation inputs. The optional runtime is not downloaded to other GPUs.
+- Intel Lunar Lake Arc 130V/140V running the pinned Vulkan Qwen Image 2.1
+  pipeline uses explicit flash attention at 1024×1024-equivalent resolution or above instead of the small automatic probe
+  that can mispredict high-resolution performance. Smaller images and other GPU families retain
+  automatic kernel selection. The original route remains the retry fallback.
+  A separately built exact-revision SYCL media bundle can be tested by setting
+  `SMARTAI_MEDIA_SYCL_DIR` to its verified runtime directory; this release does
+  not claim a measured or bundled SYCL image backend.
+- Diffusers image/video paths retain publisher attention processors and can
+  use resident CUDA/ROCm/XPU memory or native MPS SDPA when actual available
+  memory and model/workspace estimates support it. CPU-offload and attention
+  slicing are retained on small/unknown devices and used on allocation retry.
+- Apple Silicon LTX video can use resident execution on sufficiently roomy
+  devices; streaming is preserved for low memory. Stable Audio accelerators
+  retain the original half-precision weights while avoiding a redundant FP32
+  GPU transfer; waveform validation avoids repeated full host-array copies.
+- Complete immutable local media snapshots are resolved directly, validating
+  all selected files and index shards. Explicit model selection no longer scans
+  unrelated catalog entries before starting the media task.
+
+These routes are capability-gated; performance on a particular device depends
+on its driver and supported operators. Studio does not substitute a different
+model, lower the requested resolution, or skip requested sampling steps.

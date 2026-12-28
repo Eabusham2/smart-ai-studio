@@ -36,12 +36,18 @@ def media(tmp_path, monkeypatch):
 
     def snapshot_download(**kwargs):
         downloads.append(kwargs)
-        directory = tmp_path / kwargs['repo_id'].replace('/', '--') / kwargs['revision']
+        directory = tmp_path / ('models--' + kwargs['repo_id'].replace('/', '--')) / 'snapshots' / kwargs['revision']
         files = kwargs['allow_patterns']
         for name in files:
             path = directory / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b'offline component fixture')
+            if name.endswith('.index.json'):
+                prefix = str(Path(name).parent)
+                shards = [Path(other).name for other in files if other.endswith('.safetensors')
+                          and str(Path(other).parent) == prefix]
+                path.write_text(json.dumps({'weight_map': {f'tensor_{i}': shard for i, shard in enumerate(shards)}}))
+            else:
+                path.write_bytes(b'offline component fixture')
         if 'model_index.json' in files:
             class_name = 'WanPipeline' if 'Wan' in kwargs['repo_id'] else 'Flux2KleinPipeline'
             manifest = dict(components, _class_name=class_name)
@@ -58,6 +64,9 @@ def media(tmp_path, monkeypatch):
                                run_hf_operation=lambda operation, **_: operation(),
                                hf_subprocess_command=lambda command: command)
     monkeypatch.setitem(sys.modules, 'core.hf_transfer', transfer)
+    from core import hf_downloader
+    monkeypatch.setattr(hf_downloader, '_candidate_hf_cache_roots', lambda: [])
+
     monkeypatch.setitem(sys.modules, 'core.media_learning', SimpleNamespace(
         apply_saved_media_adapter=Mock(), get_saved_media_adapter=lambda _: None))
     torch = SimpleNamespace(float16='fp16', float32='fp32', bfloat16='bf16',
@@ -133,6 +142,7 @@ def test_realvis_reads_exact_fp16_components_renders_png_and_reports_actual_prog
     result = media.engine.generate_image({'repo_id': repo}, 'red and green panels',
         str(media.tmp / 'image.png'), progress_callback=lambda p, m: progress.append((p, m)), preview_callback=previews.append)
     assert result['status'] == 'success' and result['backend'] == 'diffusers' and result['format'] == 'PNG'
+    assert len(media.downloads) == 1 and media.downloads[0]['local_files_only'] is True
     assert media.downloads[0]['revision'] == media.metadata(repo)['repo_revision']
     assert media.downloads[0]['allow_patterns'] == media.metadata(repo)['download_required_files']
     assert media.loads[0][1]['variant'] == 'fp16'
@@ -445,3 +455,34 @@ def test_flux_reference_images_reach_diffusers_pipeline(media):
     assert result["status"] == "success", result
     assert len(media.calls[-1]["image"]) == 2
     np.testing.assert_array_equal(np.asarray(media.calls[-1]["image"][0]), media.pixels)
+
+
+@pytest.mark.parametrize("kind", ["image", "video"])
+def test_native_generation_oom_retries_same_seed_and_original_placement(media, kind):
+    from core import media_acceleration
+    from unittest.mock import Mock
+    media.monkeypatch.setattr(media.engine, "_torch_device", lambda: "cuda")
+    media.monkeypatch.setattr(media_acceleration, "choose_placement",
+                             lambda pipe, torch, device, name, options: (True, False) if options else (False, False))
+    attempts = []
+    original = media.engine._call_pipeline
+
+    def call(pipe, kwargs, callback):
+        attempts.append(dict(kwargs))
+        if len(attempts) == 1:
+            assert pipe.device == "cuda"
+            raise RuntimeError("CUDA out of memory")
+        assert pipe.device == "cuda-offload"
+        return original(pipe, kwargs, callback)
+
+    media.monkeypatch.setattr(media.engine, "_call_pipeline", call)
+    if kind == "image":
+        info = {"repo_id": "SG161222/RealVisXL_V5.0", "seed": 31337}
+        result = media.engine.generate_image(info, "a color pattern", str(media.tmp / "oom.png"))
+    else:
+        media.state.video = True
+        info = {"repo_id": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers", "seed": 31337}
+        result = media.engine.generate_video(info, "a color pattern", str(media.tmp / "oom.mp4"), frames=4)
+    assert result["status"] == "success", result
+    assert attempts[0] == attempts[1]
+    assert attempts[0]["generator"] == ("seed", "cuda", 31337)

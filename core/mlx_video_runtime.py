@@ -474,14 +474,37 @@ class _LTXProgress:
         return on_step
 
 
+def _ltx_low_ram_streaming(request, available_gib=None):
+    """Use the publisher's faster resident Q4 route only with ample headroom.
+
+    The catalog is a 26.8-GiB model pack. The resident threshold deliberately
+    exceeds the full on-disk size plus workspace and preview/cache overhead.
+    Long clips increase that reserve; smaller devices retain block streaming.
+    The worker checks again after runtime initialization.
+    """
+    if request.get("ltx_low_ram_streaming") is True or request.get("recurrent_passes", 1) != 1:
+        return True
+    if os.getenv("SMARTAI_LTX_STREAMING", "").strip().lower() in {"1", "true", "always"}:
+        return True
+    if available_gib is None:
+        import psutil
+        available_gib = psutil.virtual_memory().available / 1024 ** 3
+    required = 48.0 + max(0., float(request["estimated_peak_memory_gb"]) - 20.)
+    if request.get("previews"):
+        required += 4.0
+    return available_gib < required
+
+
 def _ltx_generate(request):
     from ltx_pipelines_mlx import DistilledPipeline
     from ltx_pipelines_mlx.utils.generation import is_ltx25_pack
     root = request["roots"]["model"]
     if not is_ltx25_pack(root):
         raise RuntimeError("The selected local LTX pack does not declare the LTX-2.5 architecture.")
-    _event(0.18, "Loading LTX-2.5 with its local Gemma text encoder and streamed Q4 transformer")
-    pipeline = DistilledPipeline(model_dir=root, low_memory=True, low_ram_streaming=True)
+    streaming = _ltx_low_ram_streaming(request)
+    placement = "streamed" if streaming else "GPU-resident"
+    _event(0.18, f"Loading LTX-2.5 with its local Gemma text encoder and {placement} Q4 transformer")
+    pipeline = DistilledPipeline(model_dir=root, low_memory=True, low_ram_streaming=streaming)
     pipeline.stepwise = _LTXProgress(request)
     pipeline.generate_audio = True
     pipeline.generate_and_save(
@@ -751,12 +774,33 @@ def generate_mlx_video(model_info, prompt, output_path, *, steps=None, frames=No
                 from core.recurrent_depth_media import configure_media_worker
                 configure_media_worker(request, recurrent_passes, job)
             request_file = job / "request.json"
-            request_file.write_text(json.dumps(request), encoding="utf-8")
-            _run_command([str(python), "-I", str(Path(__file__).resolve()), "--worker", str(request_file),
-                          "--runtime-dir", str(python.parent.parent)], env=_child_env(offline=True),
-                         label="MLX video generation", cancel_event=cancel_event,
-                         progress_callback=progress_callback, preview_callback=preview_callback,
-                         preview_root=job, timeout=48 * 60 * 60)
+            if kind == "ltx_mlx":
+                request["ltx_low_ram_streaming"] = _ltx_low_ram_streaming(request)
+
+            def run_worker():
+                request_file.write_text(json.dumps(request), encoding="utf-8")
+                _run_command([str(python), "-I", str(Path(__file__).resolve()), "--worker", str(request_file),
+                              "--runtime-dir", str(python.parent.parent)], env=_child_env(offline=True),
+                             label="MLX video generation", cancel_event=cancel_event,
+                             progress_callback=progress_callback, preview_callback=preview_callback,
+                             preview_root=job, timeout=48 * 60 * 60)
+
+            try:
+                run_worker()
+            except RuntimeError as error:
+                # An isolated worker allocation failure can be retried with
+                # publisher block streaming. Do not retry model/codec errors,
+                # cancelled requests or the Pro recurrence receipt route.
+                _check_cancelled(cancel_event)
+                if (kind != "ltx_mlx" or request.get("ltx_low_ram_streaming") is not False
+                        or recurrent_passes != 1 or not any(
+                            marker in str(error).lower() for marker in
+                            ("out of memory", "insufficient memory", "metal memory allocation"))):
+                    raise
+                request["ltx_low_ram_streaming"] = True
+                Path(request["output_path"]).unlink(missing_ok=True)
+                _notify(progress_callback, 0.18, "Resident LTX allocation unavailable; retrying with block streaming")
+                run_worker()
             if recurrent_passes != 1:
                 from core.recurrent_depth_media import read_media_depth_receipt
                 report = read_media_depth_receipt(request["depth_receipt"], recurrent_passes)

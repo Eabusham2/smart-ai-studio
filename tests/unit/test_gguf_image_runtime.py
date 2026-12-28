@@ -371,3 +371,19 @@ def test_native_live_preview_delivers_two_distinct_sampling_snapshots(selected, 
     assert [item["image"].getpixel((0,0)) for item in preview] == [(90,20,10),(10,90,20)]
     assert all("latent projection" in item["label"] for item in preview)
     assert native_fixture[0][native_fixture[0].index("--preview-interval")+1] == "1"
+
+
+def test_tuned_image_failure_retries_exact_original_command(selected,native_fixture,tmp_path,monkeypatch):
+    from core import native_media_backends
+    monkeypatch.setattr(native_media_backends,'image_tuning_arguments',lambda *a,**k:['--flash-attn','on'])
+    original=runtime.run_gguf_media_command
+    attempts=[]
+    def run(argv,**kwargs):
+        attempts.append([str(v) for v in argv])
+        if '--flash-attn' in argv:
+            raise RuntimeError('simulated tuned GPU allocation failure')
+        return original(argv,**kwargs)
+    monkeypatch.setattr(runtime,'run_gguf_media_command',run)
+    result=runtime.generate_gguf_image(selected,'same prompt',tmp_path/'retry.png',width=64,height=64,steps=4,seed=23)
+    assert result['status']=='success'
+    assert len(attempts)==2 and attempts[0][:-2]==attempts[1]

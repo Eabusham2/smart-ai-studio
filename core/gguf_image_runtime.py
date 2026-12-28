@@ -396,11 +396,14 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
     if len(references) > 3:
         raise ValueError("Qwen Image Edit accepts up to three reference images here.")
     components = _image_components(model_info)
+    alternative = False
     if recurrent_passes != 1:
         from core import recurrent_depth_native_media
         executable = recurrent_depth_native_media.ensure_runtime(cancel_event)
     else:
-        executable = ensure_sd_cpp_runtime(progress_callback=progress_callback, cancel_event=cancel_event)
+        from core.native_media_backends import select_runtime
+        executable, alternative = select_runtime(progress_callback=progress_callback, cancel_event=cancel_event,
+                                                  original=ensure_sd_cpp_runtime)
     destination = Path(output_path).absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
     formats = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}
@@ -448,17 +451,40 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
             command.extend(["--preview", "proj", "--preview-path", snapshot, "--preview-interval", "1"])
             preview_poll = ImageSnapshot(snapshot, preview_callback).poll
         _notify(progress_callback, 0.03, "Loading the selected GGUF image components")
-        run_gguf_media_command(command, cancel_event=cancel_event,
-                               **({"preview_poll": preview_poll} if preview_poll else {}),
-                               progress_callback=lambda value, text: _notify(progress_callback, 0.04 + value * 0.91, text),
-                               label="GGUF image generation", timeout=None)
+        def execute(argv):
+            run_gguf_media_command(argv, cancel_event=cancel_event,
+                                   **({"preview_poll": preview_poll} if preview_poll else {}),
+                                   progress_callback=lambda value, text: _notify(progress_callback, 0.04 + value * 0.91, text),
+                                   label="GGUF image generation", timeout=None)
+            if not generated.is_file() or generated.stat().st_size == 0:
+                raise RuntimeError("The native image runtime exited without producing an image.")
+            with Image.open(generated) as check:
+                check.verify()
+            with Image.open(generated) as check:
+                if check.size != (width, height):
+                    raise RuntimeError("The native image runtime returned an unexpected image size.")
+        from core.native_media_backends import image_tuning_arguments
+        tuning = image_tuning_arguments(executable, architecture, width, height, cancel_event=cancel_event)
+        try:
+            execute([*command, *tuning])
+        except GGUFMediaCancelled:
+            raise
+        except (RuntimeError, OSError):
+            if not alternative and not tuning:
+                raise
+            _check_cancelled(cancel_event)
+            generated.unlink(missing_ok=True)
+            if recurrent_passes != 1:
+                receipt.unlink(missing_ok=True)
+            _notify(progress_callback, 0.04, "Optimized media path failed; retrying the verified original runtime")
+            if alternative:
+                from core.native_media_backends import original_command
+                executable = ensure_sd_cpp_runtime(progress_callback=progress_callback, cancel_event=cancel_event)
+                command = original_command(command, executable)
+            execute(command)
         _check_cancelled(cancel_event)
         if recurrent_passes != 1:
             depth = recurrent_depth_native_media.read_execution(receipt, architecture, recurrent_passes)
-        if not generated.is_file() or generated.stat().st_size == 0:
-            raise RuntimeError("The native image runtime exited without producing an image.")
-        with Image.open(generated) as image:
-            image.verify()
         with Image.open(generated) as image:
             image.load()
             if image.size != (width, height):
