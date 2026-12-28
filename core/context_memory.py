@@ -48,6 +48,28 @@ def is_studio_status(turn):
         or "weights are not currently loaded" in text or "Click '⬇️ Download" in text)
 
 
+# Model lifecycle state already appears in the toolbar or media generation card.
+# Keep actionable warnings, failures, cancellation and user-requested results.
+_ROUTINE_STUDIO_PREFIXES = (
+    "✓ **Download Complete**:", "⚡ **Loaded**:", "⚡ **Audio Loaded**:",
+    "⚡ **Media Ready**:", "⚡ **Connected**:", "⏏ **Model Unloaded**:",
+    "⬇️ **HuggingFace Downloader**:",
+    "Temporarily pausing text to make RAM available for media; conversation history is retained.",
+    "Text model restored; continuing with the same conversation.",
+    "NPU acceleration off.", "NPU acceleration requested.", "NPU runtime detection:",
+)
+
+
+def is_routine_studio_status(turn):
+    """Hide routine UI-only lifecycle chatter without removing archived data."""
+    if not is_studio_status(turn):
+        return False
+    text = turn.get("content")
+    if not isinstance(text, str):
+        return False
+    return text.startswith(_ROUTINE_STUDIO_PREFIXES)
+
+
 class ContextOverflow(RuntimeError):
     """Protected or unverified text still fills the available working window."""
 

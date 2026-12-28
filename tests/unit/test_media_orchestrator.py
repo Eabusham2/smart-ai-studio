@@ -344,14 +344,14 @@ def test_generate_defaults_and_explicit_override_reach_real_dispatch(env):
     assert a.media_engine.calls==["second-repo","tested-image","second-repo"]
 
 
-def test_media_pause_and_restore_notices_are_ui_only(env):
+def test_media_pause_and_restore_are_silent_in_chat(env):
     c, a, _, _ = env
     notices = []
     a._append_ai_message = lambda message, **kwargs: notices.append((message, kwargs))
     c._room = lambda needed: not a.engine.is_model_loaded
     assert c.call('media_generate', {'kind': 'image', 'prompt': 'test'})['status'] == 'success'
-    assert len(notices) == 2
-    assert all(flags.get('studio_status') is True for _, flags in notices)
+    assert notices == []
+    assert a.engine.is_model_loaded and a.engine.unloads == 1
 
 def test_completed_image_delivered_before_failed_text_restore(env):
     c, a, _, _ = env

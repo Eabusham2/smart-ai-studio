@@ -264,3 +264,19 @@ def test_studio_status_not_context_or_learning_but_visible_in_archive(tmp_path):
     class Controller:
         def prepare_chat_prompt(self,messages): return messages
     assert structured_server_prompt(Controller(),"Next",a) == [system,user,answer,{"role":"user","content":"Next"}]
+
+
+def test_routine_studio_chatter_hidden_without_hiding_actionable_notices():
+    from core.context_memory import is_routine_studio_status, is_studio_status
+    for message in ("Temporarily pausing text to make RAM available for media; conversation history is retained.",
+                    "Text model restored; continuing with the same conversation.",
+                    "⚡ **Loaded**: Bonsai is ready.", "✓ **Download Complete**: model",
+                    "⏏ **Model Unloaded**: model", "⬇️ **HuggingFace Downloader**: preparing"):
+        row = {"role":"assistant", "content":message, "studio_status":True}
+        assert is_routine_studio_status(row) and is_studio_status(row)
+        assert not is_routine_studio_status({"role":"user","content":message})
+    for message in ("Text restore failed: allocator error", "⚠️ **Load failed**: broken",
+                    "⚠️ **Download Failed** for model", "Usage: /learn <topic>",
+                    "Model download cancelled. Completed cache files were kept for retry.",
+                    "Generated image: foo.png"):
+        assert not is_routine_studio_status({"role":"assistant","content":message,"studio_status":True})

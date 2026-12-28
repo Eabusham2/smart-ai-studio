@@ -647,7 +647,6 @@ class MediaController:
                         checkpoint = backend.run_on_mlx_owner(snapshot_mlx_adapters)
                         if checkpoint is not None and scoped_checkpoint is None:
                             engine.lora_adapter_path = str(checkpoint)
-                    self._notify("Temporarily pausing text to make RAM available for media; conversation history is retained.")
                     watchdog = getattr(self.app, "watchdog", None)
                     if watchdog is not None:
                         self.app._memory_watchdog_epoch = getattr(self.app, "_memory_watchdog_epoch", 0) + 1
@@ -721,7 +720,6 @@ class MediaController:
                             resumed.run_on_mlx_owner(verify_restored_adapters)
                             if scoped_checkpoint is None:
                                 resumed.adapter_path = original_adapter
-                        self._notify("Text model restored; continuing with the same conversation.")
                     except Exception as exc:
                         try:
                             engine.unload_model()

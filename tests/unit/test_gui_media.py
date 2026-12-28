@@ -346,3 +346,30 @@ def test_live_latent_projection_uses_real_input_and_temporal_samples():
     assert strip.getpixel((0,0))[0] > strip.getpixel((0,0))[1]
     assert strip.getpixel((5,0))[1] > strip.getpixel((5,0))[2]
     assert strip.getpixel((10,0))[2] > strip.getpixel((10,0))[0]
+
+
+def test_routine_notices_never_append_and_old_notices_do_not_render(tk_root):
+    from types import SimpleNamespace
+    from app_gui import SmartAIChatbotApp
+    app = SmartAIChatbotApp.__new__(SmartAIChatbotApp)
+    pause = "Temporarily pausing text to make RAM available for media; conversation history is retained."
+    restore = "Text model restored; continuing with the same conversation."
+    # No widget or archive state needed for a routine lifecycle notification.
+    app._append_ai_message(pause, studio_status=True)
+    app._append_ai_message(restore, studio_status=True)
+    app.active_tab_id = "text"
+    app.settings = SimpleNamespace(learning_implementation="legacy")
+    app.chat_stream = tk.Text(tk_root)
+    rows = [{"role":"user","content":"make a picture"},
+            {"role":"assistant","content":pause,"studio_status":True},
+            {"role":"assistant","content":restore},  # legacy
+            {"role":"assistant","content":"Text restore failed: error","studio_status":True},
+            {"role":"assistant","content":"ordinary reply"}]
+    app.chat_history = {"text": rows.copy()}
+    app._append_rendered_user_turn = Mock()
+    app._append_rendered_ai_turn = Mock()
+    app._scroll_chat_to_bottom = Mock()
+    app._render_tab_transcript()
+    assert [call.args[0] for call in app._append_rendered_ai_turn.call_args_list] == [
+        "Text restore failed: error", "ordinary reply"]
+    assert app.chat_history["text"] == rows

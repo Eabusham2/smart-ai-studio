@@ -4573,6 +4573,7 @@ class SmartAIChatbotApp:
 
     def _render_tab_transcript(self, end=None, *, start=None):
         from core.chat_paging import transcript_page
+        from core.context_memory import is_routine_studio_status
         history = self.chat_history[self.active_tab_id]
         if getattr(self.settings, "learning_implementation", "legacy") == "legacy":
             from types import SimpleNamespace
@@ -4595,8 +4596,8 @@ class SmartAIChatbotApp:
         else:
             self.chat_stream.configure(state="normal")
             for item in page.turns:
-                if item.get("media_context_only") or item.get("tool_context_only"):
-                    continue  # Actual model perception/results are context, not another user bubble.
+                if item.get("media_context_only") or item.get("tool_context_only") or is_routine_studio_status(item):
+                    continue  # Perception, tool data and routine lifecycle notices are not chat bubbles.
                 if isinstance(item.get("tool_exchange"), dict):
                     exchange = item["tool_exchange"]
                     display = exchange.get("display") or {}
@@ -5188,6 +5189,10 @@ class SmartAIChatbotApp:
         tok_per_sec: float = 0.0,
         *, studio_status: bool = False,
     ):
+        from core.context_memory import is_routine_studio_status
+        if studio_status and is_routine_studio_status(
+                {"role": "assistant", "content": text, "studio_status": True}):
+            return  # Toolbar/generation card already displays real lifecycle state.
         from core.gui_thinking import reasoning_segments, render_segments, transcript_payload
         segments = reasoning_segments(text)
         if thinking_text:
