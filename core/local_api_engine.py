@@ -6,14 +6,14 @@ the selected model's chat template and never enter the Studio conversation DB.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from copy import deepcopy
+from copy import copy, deepcopy
 import inspect
 import json
 import math
 from pathlib import Path
 import threading
 
-from core.local_api import DEFAULT_API_MEMORY_LIMIT_GB, validate_memory_limit
+from core.local_api import DEFAULT_API_MEMORY_LIMIT_GB, validate_concurrency, validate_memory_limit
 from core.local_api_memory import RequestMemoryLimit
 
 
@@ -30,11 +30,12 @@ class FormattedPrompt(str):
 
 class LoadedModelAdapter:
     def __init__(self, engine, *, selected_model=None, busy=None, pro_defaults=None,
-                 memory_limit_defaults=None, owned_processes_provider=None):
+                 memory_limit_defaults=None, owned_processes_provider=None, max_concurrent_agents=1):
         self.engine = engine
         self.selected_model = selected_model or (lambda: {})
         self.busy = busy or (lambda: "")
-        self._request_lock = threading.Lock()
+        self.max_concurrent_agents = validate_concurrency(max_concurrent_agents)
+        self._request_lock = threading.BoundedSemaphore(self.max_concurrent_agents)
         self._last_learning = {"status": "not_run"}
         self.pro_defaults = dict(pro_defaults or {})
         self.memory_limit_defaults = {"enabled": False, "limit_gb": DEFAULT_API_MEMORY_LIMIT_GB,
@@ -48,14 +49,20 @@ class LoadedModelAdapter:
         info = self.selected_model() or {}
         if info.get("model_type", "text") != "text":
             return None
+        backend = getattr(self.engine, "active_backend", None)
+        controller_runtime = getattr(getattr(self.engine, "controller_backend", None), "runtime", None)
+        if backend == "controller" and controller_runtime in {"eagle4", "qwen4_server"}:
+            backend = controller_runtime
         return {
             "id": "smart-ai-studio",
             "name": getattr(self.engine, "active_model_name", None) or info.get("name", "Loaded model"),
-            "backend": getattr(self.engine, "active_backend", None),
+            "backend": backend,
             "capabilities": self._capabilities(),
         }
 
     def _learning_mode(self):
+        if getattr(getattr(self.engine, "controller_backend", None), "runtime", None) in {"eagle4", "qwen4_server"}:
+            return "off"
         service = getattr(self.engine, "awake_consolidator", None)
         return getattr(service, "learning_implementation",
                        getattr(getattr(self.engine, "settings", None), "learning_implementation", "off"))
@@ -63,7 +70,7 @@ class LoadedModelAdapter:
     def _learning_ready(self, backend):
         service = getattr(self.engine, "awake_consolidator", None)
         check = getattr(service, "_real_training_ready", None)
-        if getattr(backend, "runtime", None) == "tensorfold_mlx":
+        if getattr(backend, "runtime", None) in {"tensorfold_mlx", "eagle4", "qwen4_server", "npu_text"}:
             return False
         try:
             return bool(getattr(service, "engine", None) is backend and callable(check) and check())
@@ -114,11 +121,9 @@ class LoadedModelAdapter:
         # The two built-in Bonsai 2.5 presets share the publisher's Qwen3.8
         # sampling recommendations; these override generic llama.cpp defaults.
         if info.get("bonsai25_mtp"):
-            defaults.update(temperature=1.0 if thinking else .7, top_p=.95 if thinking else .8)
-            defaults.update({k: v for k, v in {
-                "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0,
-                "presence_penalty": 0.0 if thinking else 1.5, "frequency_penalty": 0.0,
-            }.items() if k in supported})
+            from core.bonsai_sampling import publisher_defaults
+            defaults.update({key: value for key, value in publisher_defaults(thinking).items()
+                             if key in {"temperature", "top_p"} or key in supported})
         return defaults
 
     def _learn_completed_reply(self, backend, request, raw, starts_thinking, cancel_event):
@@ -232,10 +237,16 @@ class LoadedModelAdapter:
             plan = getattr(backend, "_plan", None)
             active["speculative_mode"] = getattr(plan, "active_mode", "none")
             active["max_draft_tokens"] = getattr(plan, "max_draft_tokens", None)
+        runtime = getattr(backend, "runtime", None)
+        eagle4 = runtime == "eagle4"
+        server_single_stream = runtime in {"eagle4", "qwen4_server"}
+        if eagle4:
+            active["speculative_mode"] = "eagle4"
         defaults = self._sampling_defaults(backend, sampling)
-        inference_only = getattr(backend, "runtime", None) == "tensorfold_mlx"
+        inference_only = getattr(backend, "runtime", None) in {"tensorfold_mlx", "eagle4", "qwen4_server", "npu_text"}
         return {
             "stateless": True, "client_owned_history": True, "client_owned_tools": True,
+            "max_concurrent_agents": self.max_concurrent_agents,
             "context_limit": self._context_limit(backend),
             "sampling_options": ["temperature", "top_p", *sorted(sampling)],
             "sampling_defaults": defaults,
@@ -246,7 +257,7 @@ class LoadedModelAdapter:
             "learning_last_result": dict(self._last_learning),
             "learning_mode_switch_requires_reload": not inference_only,
             "memory_limit": {"supported": True, "defaults": dict(self.memory_limit_defaults)},
-            "pro": {"supported": True, "defaults": self._pro_config({}),
+            "pro": {"supported": not server_single_stream, "defaults": self._pro_config({}),
                     "routing": ["auto", "fixed"], "max_branches": 64,
                     "max_best_work_passes": 999, "last_result": dict(self._last_pro)},
             "enable_thinking_supported": thinking,
@@ -287,6 +298,13 @@ class LoadedModelAdapter:
     def _validate_execution(self, backend, request):
         from core.local_api import APIError
         native, mlx, sampling, thinking, speedups = self._runtime_options(backend)
+        runtime = getattr(backend, "runtime", None)
+        if runtime in {"eagle4", "qwen4_server"} and request.pro.get("enabled"):
+            raise APIError(400, "The selected server supports single-stream generation only.",
+                           code="unsupported_option")
+        if runtime == "qwen4_server" and request.tools and request.tool_choice != "none":
+            raise APIError(400, "This Qwen4 server path does not accept API tool schemas.",
+                           code="unsupported_option")
         unsupported = set(request.sampling) - sampling
         # A standard client may transmit zero-valued neutral penalties.
         unsupported -= {key for key in ("frequency_penalty", "presence_penalty")
@@ -335,7 +353,7 @@ class LoadedModelAdapter:
             previous_mode = self._learning_mode()
             requested = getattr(request, "learning_mode", None)
             if (requested not in (None, "off")
-                    and getattr(self._backend(), "runtime", None) == "tensorfold_mlx"):
+                    and getattr(self._backend(), "runtime", None) in {"tensorfold_mlx", "eagle4", "qwen4_server", "npu_text"}):
                 raise APIError(400, "The loaded runtime is inference-only.", code="unsupported_option")
             if requested not in (None, "off", previous_mode):
                 switch = getattr(self.engine, "set_learning_implementation", None)
@@ -443,6 +461,20 @@ class LoadedModelAdapter:
         for tool in tools:
             for key in ("original_type", "format", "namespace", "original_name"):
                 tool.pop(key, None)
+        if getattr(backend, "runtime", None) == "npu_text":
+            try:
+                prompt = backend.format_messages(messages, tools=tools)
+                return backend.wrap_prompt(prompt, max_tokens=request.max_tokens)
+            except Exception as error:
+                raise APIError(400, "The NPU export rejected this request: " + str(error),
+                               code="chat_template_error") from error
+        if getattr(backend, "runtime", None) == "qwen4_server":
+            try:
+                prompt = backend.format_messages(messages, enable_thinking=request.enable_thinking)
+                return backend.wrap_prompt(prompt, max_tokens=request.max_tokens)
+            except Exception as error:
+                raise APIError(400, "The Qwen4 server rejected this request: " + str(error),
+                               code="chat_template_error") from error
         tokenizer = getattr(backend, "tokenizer", None)
         processor = getattr(backend, "processor", None)
         candidates = [tokenizer, getattr(processor, "tokenizer", None), processor]
@@ -478,6 +510,8 @@ class LoadedModelAdapter:
                            code="chat_template_unavailable")
         if not isinstance(prompt, str) or not prompt:
             raise APIError(400, "The selected model produced an empty chat template.", code="chat_template_error")
+        if getattr(backend, "runtime", None) == "eagle4":
+            return backend.wrap_prompt(prompt, max_tokens=request.max_tokens)
         return FormattedPrompt(prompt, request.max_tokens)
 
     @staticmethod
@@ -502,7 +536,7 @@ class LoadedModelAdapter:
     @staticmethod
     def _finish_reason(backend, completion, maximum):
         from core.generation_metrics import valid_count
-        if getattr(backend, "runtime", None) == "tensorfold_mlx":
+        if getattr(backend, "runtime", None) in {"tensorfold_mlx", "eagle4", "qwen4_server", "npu_text"}:
             generation = getattr(backend, "last_generation", {}) or {}
             stop = generation.get("stop_type")
             if generation.get("status") == "completed" and stop in {"stop", "length"}:
@@ -534,6 +568,35 @@ class LoadedModelAdapter:
             return count
 
     def generate(self, request, cancel_event):
+        from core.generation_sessions import slots_for
+        from core.memory_watchdog import track_context
+        slots = slots_for(self.engine)
+        if self.max_concurrent_agents == 1 and slots.limit is None:
+            with track_context(self.engine, cancel_event):
+                yield from self._generate(request, cancel_event)
+            return
+        # Pro can replace a backend. A learning-mode switch reloads weights.
+        exclusive = (self.max_concurrent_agents == 1 or request.pro.get("enabled")
+                     or request.learning_mode not in (None, "off", self._learning_mode()))
+        pending = []
+        with slots.decoder(self.engine, cancel_event, exclusive) as engine:
+            if engine is self.engine:
+                yield from self._generate(request, cancel_event)
+                return
+            # Never swap backend pointers, memory caps or caches on the resident
+            # engine while another stream is live. Keep the original trainer,
+            # but commit an eligible reply only when all readers have drained.
+            adapter = copy(self)
+            adapter.engine = engine
+            adapter._learning_ready = lambda _: self._learning_ready(self._backend())
+            adapter._learn_completed_reply = lambda _, req, text, thought, event: pending.append((text, thought))
+            yield from adapter._generate(request, cancel_event)
+            self._last_pro, self._last_learning = adapter._last_pro, adapter._last_learning
+        if pending and not cancel_event.is_set():
+            with slots.decoder(self.engine, cancel_event, exclusive=True), self._lease(request, cancel_event) as (backend, event):
+                self._learn_completed_reply(backend, request, *pending[0], event)
+
+    def _generate(self, request, cancel_event):
         from core.generation_metrics import RequestMetrics, observe_generations, valid_count
         from core.local_api import APIError, GenerationChunk
         with self._lease(request, cancel_event) as (backend, cancel_event):

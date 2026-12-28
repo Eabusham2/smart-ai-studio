@@ -79,6 +79,14 @@ def _retry_kind(error):
         "background writer channel closed", "hf_transfer", "hf-transfer",
     )):
         return "http"
+    # Xet's Windows transport can surface a bare socket reset with no Xet
+    # exception wrapper (WinError 10054). Try the ordinary HTTPS transport once;
+    # if it is already selected, retain HTTP partials and retry normally.
+    if any(isinstance(item, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError))
+           or getattr(item, "winerror", None) in {10053, 10054}
+           for item in chain):
+        disabled = os.environ.get("HF_HUB_DISABLE_XET", "").upper() in {"1", "ON", "YES", "TRUE"}
+        return "retry" if disabled else "http"
     if any(type(item).__name__ in {
         "ConnectionError", "ConnectError", "ConnectTimeout", "ReadTimeout", "TimeoutError",
         "RemoteProtocolError", "ChunkedEncodingError", "ReadError",

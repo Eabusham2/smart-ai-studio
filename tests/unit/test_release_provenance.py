@@ -79,6 +79,8 @@ def package_fixture(root, *, split_linux=True):
             'setup_smoke': 'passed', 'bonsai_native_smoke': 'passed',
             'macos_archive_signature': 'passed',
             'bundled_native_verified': 'not_applicable' if target.startswith('Windows') else 'passed',
+            'recurrent_depth_workers_verified': 'passed',
+            'recurrent_media_worker_verified': 'passed',
             'files': files,
         }))
     mac = file_record(root / 'SmartAI-macOS-arm64-portable.zip')
@@ -130,10 +132,22 @@ const context = {repo: {owner: 'test-owner', repo: 'test-repo'}, sha: p.sha,
 const calls = [];
 let moved = false;
 const github = {
-  paginate: async (method, args) => { calls.push(['assets', args]); return p.assets; },
+  paginate: async (method, args) => {
+    if (args.release_id === undefined) {
+      calls.push(['releases', args]);
+      return [{id: 41, tag_name: 'v0.0.1', draft: false}, {id: 42, tag_name: p.tag, draft: true}];
+    }
+    calls.push(['assets', args]);
+    return p.assets;
+  },
   rest: {
     repos: {
-      getReleaseByTag: async args => { calls.push(['release', args]); return {data: {id: 42}}; },
+      getReleaseByTag: async args => {
+        calls.push(['release', args]);
+        if (p.fault === 'draft_release') { const error = new Error('Not Found'); error.status = 404; throw error; }
+        return {data: {id: 42}};
+      },
+      listReleases: function () {},
       listReleaseAssets: function () {},
       deleteReleaseAsset: async args => {
         calls.push(['delete', args]);
@@ -241,10 +255,83 @@ def test_release_rejects_installer_zip_without_execute_permission(tmp_path):
 def test_pipeline_bundles_native_artifacts_and_uploads_only_verified_allowlist():
     source = WORKFLOW.read_text(encoding='utf-8')
     package = source.split('\n  package:\n', 1)[1].split('\n  build-and-release:\n', 1)[0]
-    assert 'needs: [preflight, native-build, reuse-native]' in package
+    assert 'needs: [preflight, native-build, reuse-native, recurrent-build, recurrent-media-build, package-cuda-build]' in package
     assert 'SMARTAI_NATIVE_RUNTIME_DIR:' in package
     assert 'run-id: ${{ needs.preflight.outputs.verified_run_id || github.run_id }}' in package
     assert source.index('- name: Build one Mac installer') < source.index('- name: Upload only the verified download set') < source.index('- name: ' + STEP_NAME)
     assert 'build_bonsai2_bundled_zip.py' not in source and 'build_macos_noadmin_portable.py' not in source
-    assert "for item in rows:" in source and "str(Path('dist') / item['name'])" in source
+    assert "ThreadPoolExecutor(max_workers=3)" in source and "str(Path('dist') / item['name'])" in source
+    assert "draft.get('draft')" in source and "existing.get('digest')" in source
     assert 'cancel-in-progress: false' in source
+
+
+def test_new_version_draft_is_found_and_published_at_the_packaged_commit(tmp_path):
+    result = run_release_gate(tmp_path, tag='v9.9.9', fault='draft_release')
+    assert result['error'] is None
+    publish = next(args for method, args in result['calls'] if method == 'publish')
+    assert publish['release_id'] == 42
+    assert publish['target_commitish'] == SHA and publish['draft'] is False
+
+
+def test_windows_large_cuda_portable_has_verified_split_download(tmp_path):
+    from tools.build_release_package import split_large
+    from tools.portable_download import write_windows_downloader
+    from tools.render_release_notes import render_notes
+    root = tmp_path / 'dist'
+    package_fixture(root)
+    archive = root / 'SmartAI-Windows-x86_64-portable.zip'
+    rows = split_large(archive, limit=10)
+    helper = write_windows_downloader(archive.with_name(archive.name + '.parts.json'), root,
+                                      repository='Eabusham2/smart-ai-studio', tag='v2.3.10')
+    receipt = root / 'SmartAI-Windows-x86_64.receipt.json'
+    content = json.loads(receipt.read_text())
+    content['files'] = [row for row in content['files'] if row['name'] != archive.name]
+    content['files'] += [file_record(path) for path in [*rows, helper]]
+    receipt.write_text(json.dumps(content))
+    names = {row['name'] for row in verify(root, SHA, include_installer=True)}
+    assert helper.name in names and archive.name not in names
+    assert 'Get-FileHash' in helper.read_text()
+    notes = render_notes('Eabusham2/smart-ai-studio', SHA, 'v2.3.10', Path('docs/releases'), root)
+    assert 'Download-SmartAI-Windows.ps1' in notes
+
+def test_verified_optional_incremental_assets_do_not_replace_full_installers(tmp_path):
+    from tools.build_incremental_packages import emit_incremental_assets
+    root=tmp_path/'dist'
+    package_fixture(root,split_linux=False)
+    target='Windows-x86_64'
+    for kind in ('portable','Setup'):
+        path=root/f'SmartAI-{target}-{kind}.zip'
+        with zipfile.ZipFile(path,'w') as z:
+            z.writestr('SmartAI-Windows/app.py',b'new')
+    receipt=root/f'SmartAI-{target}.receipt.json'
+    value=json.loads(receipt.read_text())
+    value['files']=[file_record(root/row['name']) for row in value['files']]
+    receipt.write_text(json.dumps(value))
+    emit_incremental_assets(root,target,SHA)
+    result=verify(root,SHA,include_installer=True)
+    names={row['name'] for row in result}
+    assert f'SmartAI-{target}-portable.zip' in names
+    assert f'SmartAI-{target}-portable.inventory.json.gz' in names
+    (root/f'SmartAI-{target}-portable.zip').unlink()
+    with pytest.raises(RuntimeError,match='missing'):
+        verify(root,SHA,include_installer=True)
+
+
+def test_setup_split_artifact_can_be_verified_with_its_own_downloader(tmp_path):
+    from tools.build_release_package import split_large
+    from tools.portable_download import write_linux_downloader
+    root=tmp_path/'dist'
+    package_fixture(root)
+    target='Linux-x86_64'
+    archive=root/f'SmartAI-{target}-Setup.zip'
+    parts=split_large(archive,limit=10)
+    helper=write_linux_downloader(archive.with_name(archive.name+'.parts.json'),root,repository='Eabusham2/smart-ai-studio',tag='v2.3.10')
+    assert helper.name=='Download-SmartAI-Linux-Setup.sh'
+    receipt=root/f'SmartAI-{target}.receipt.json'
+    value=json.loads(receipt.read_text())
+    value['files']=[row for row in value['files'] if row['name']!=archive.name]+[file_record(path) for path in [*parts,helper]]
+    receipt.write_text(json.dumps(value))
+    names={item['name'] for item in verify(root,SHA,include_installer=True)}
+    assert helper.name in names
+    assert archive.name+'.part000' in names
+    assert 'Download-SmartAI-Linux.sh' in names

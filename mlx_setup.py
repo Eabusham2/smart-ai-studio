@@ -14,6 +14,11 @@ import platform
 import subprocess
 import sys
 import tempfile
+from accelerator_runtime import gui_child_options
+
+
+def _run(*args, **kwargs):
+    return subprocess.run(*args, **gui_child_options(kwargs))
 
 MLX_VERSION = "0.32.5"
 MLX_LM_VERSION = "0.31.3"
@@ -32,7 +37,7 @@ def _version_tuple(value):
 
 def _nvidia_devices():
     try:
-        result = subprocess.run(
+        result = _run(
             ["nvidia-smi", "--query-gpu=compute_cap,driver_version",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=8, check=False,
@@ -109,7 +114,7 @@ def installed_backends(python):
         " except m.PackageNotFoundError: pass\n"
         "print(json.dumps(r))\n"
     )
-    result = subprocess.run([str(python), "-c", script], check=True,
+    result = _run([str(python), "-c", script], check=True,
                             capture_output=True, text=True, timeout=30)
     return json.loads(result.stdout.strip())
 
@@ -156,7 +161,7 @@ print(json.dumps({"status": "ready", "backend": backend, "device": str(mx.defaul
                   "model_loaded": False}))
 """
     root = str(Path(__file__).resolve().parent)
-    result = subprocess.run([str(python), "-c", script, backend, json.dumps(expected), root],
+    result = _run([str(python), "-c", script, backend, json.dumps(expected), root],
                             capture_output=True, text=True, timeout=90)
     if result.returncode:
         raise RuntimeError(f"Native MLX {backend} probe failed: {result.stderr.strip() or result.stdout.strip()}")
@@ -184,14 +189,14 @@ def install(python=sys.executable, requested="auto", *, check_only=False):
         # Download the replacement before removing a working backend. All MLX
         # backends install the same native-library paths, so they cannot coexist.
         with tempfile.TemporaryDirectory(prefix="smartai-mlx-") as temporary:
-            subprocess.run([*pip, "download", "--only-binary=:all:", "--no-deps",
+            _run([*pip, "download", "--only-binary=:all:", "--no-deps",
                             "--dest", temporary, f"{BACKENDS[selected]}=={MLX_VERSION}"], check=True)
             wheels = list(Path(temporary).glob("*.whl"))
             if len(wheels) != 1:
                 raise RuntimeError("Expected exactly one official MLX backend wheel.")
-            subprocess.run([*pip, "uninstall", "-y", *conflicts], check=True)
-            subprocess.run([*pip, "install", "--force-reinstall", "--no-deps", str(wheels[0])], check=True)
-    subprocess.run([*pip, "install", "--prefer-binary",
+            _run([*pip, "uninstall", "-y", *conflicts], check=True)
+            _run([*pip, "install", "--force-reinstall", "--no-deps", str(wheels[0])], check=True)
+    _run([*pip, "install", "--prefer-binary",
                     "--only-binary=mlx,mlx-cpu,mlx-cuda-12,mlx-cuda-13",
                     *wanted], check=True)
     return probe(python, selected)

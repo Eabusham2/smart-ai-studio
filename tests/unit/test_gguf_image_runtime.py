@@ -62,6 +62,7 @@ p.add_argument('-p'); p.add_argument('-n'); p.add_argument('--steps'); p.add_arg
 p.add_argument('--cfg-scale'); p.add_argument('--sampling-method'); p.add_argument('--scheduler')
 p.add_argument('--flow-shift'); p.add_argument('--auto-fit')
 p.add_argument('--sigmas'); p.add_argument('--lora-model-dir'); p.add_argument('--lora-apply-mode')
+p.add_argument('--preview'); p.add_argument('--preview-path'); p.add_argument('--preview-interval')
 a = p.parse_args()
 assert os.environ['HF_HUB_OFFLINE'] == os.environ['TRANSFORMERS_OFFLINE'] == '1'
 for file in (a.diffusion_model, a.llm, a.vae):
@@ -74,7 +75,15 @@ if a.sigmas:
     assert (Path(a.lora_model_dir) / 'turbo.safetensors').read_bytes()
     assert '<lora:turbo.safetensors:1>' in a.p
 print('  |################| 9/9 - 55.00MB/s', flush=True)
-print('  |====>           | 1/4 - 1.00it/s', flush=True)
+if a.preview:
+    assert a.preview == 'proj' and a.preview_interval == '1'
+    import time
+    Image.new('RGB', (16,16), (90,20,10)).save(a.preview_path)
+    print('  |====>           | 1/4 - 1.00it/s', flush=True)
+    time.sleep(0.2)
+    Image.new('RGB', (16,16), (10,90,20)).save(a.preview_path)
+else:
+    print('  |====>           | 1/4 - 1.00it/s', flush=True)
 print('  |================| 4/4 - 1.00it/s', flush=True)
 behavior = os.environ.get('SMARTAI_TEST_NATIVE_OUTPUT', 'valid')
 if behavior == 'missing':
@@ -314,3 +323,51 @@ def test_auto_backend_rejects_old_or_incomplete_sdk(tmp_path, monkeypatch):
     assert builder._vulkan_sdk_available()
     (tmp_path / "Lib/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake").unlink()
     assert not builder._vulkan_sdk_available()
+
+
+def test_cuda_cutlass_gitlink_is_pinned_and_only_materialized_for_cuda(tmp_path, monkeypatch):
+    requests = []
+    destinations = []
+    monkeypatch.setattr(builder, "_download_source", lambda url, path, sha: requests.append((url, sha)))
+    monkeypatch.setattr(builder, "_extract_source", lambda archive, path: destinations.append(path))
+    source = tmp_path / "source"
+    builder._materialize_media_sources(tmp_path, source, "vulkan")
+    assert destinations == [source, source / "ggml"]
+    candidates = runtime.media_source_archives("cuda")
+    assert candidates[:-1] == runtime.SOURCE_ARCHIVES
+    assert candidates[-1] == runtime.CUTLASS_SOURCE_ARCHIVE
+    assert runtime.CUTLASS_COMMIT in candidates[-1][1]
+    requests.clear()
+    destinations.clear()
+    builder._materialize_media_sources(tmp_path, source, "cuda")
+    assert destinations == [source, source / "ggml", source / "thirdparty" / "cutlass"]
+    assert requests[-1] == candidates[-1][1:]
+
+
+def test_cuda_receipt_requires_pinned_cutlass_source(tmp_path):
+    executable = "sd-cli.exe" if os.name == "nt" else "sd-cli"
+    (tmp_path / executable).write_bytes(b"small native bundle fixture")
+    receipt = {"schema": 1, "source_commit": runtime.SD_CPP_COMMIT, "ggml_commit": runtime.GGML_COMMIT,
+               "source_archives": [list(item) for item in runtime.SOURCE_ARCHIVES],
+               "platform": runtime.platform.system(), "machine": runtime._machine(),
+               "backend": "cuda", "native_probe": "compiled",
+               "files": {executable: runtime._sha256(tmp_path / executable)}}
+    path = tmp_path / runtime.RECEIPT_NAME
+    path.write_text(json.dumps(receipt))
+    with pytest.raises(RuntimeError, match="does not match"):
+        runtime.validate_runtime_bundle(tmp_path)
+    receipt["source_archives"] = [list(item) for item in runtime.media_source_archives("cuda")]
+    path.write_text(json.dumps(receipt))
+    assert runtime.validate_runtime_bundle(tmp_path)[0] == tmp_path / executable
+
+
+def test_native_live_preview_delivers_two_distinct_sampling_snapshots(selected, native_fixture, tmp_path):
+    selected["gguf_architecture"]="qwen_image"
+    preview = []
+    dest = tmp_path / "live.png"
+    result = runtime.generate_gguf_image(selected, "test", dest, width=128, height=64,
+        steps=4, preview_callback=preview.append)
+    assert result["status"] == "success" and dest.is_file()
+    assert [item["image"].getpixel((0,0)) for item in preview] == [(90,20,10),(10,90,20)]
+    assert all("latent projection" in item["label"] for item in preview)
+    assert native_fixture[0][native_fixture[0].index("--preview-interval")+1] == "1"

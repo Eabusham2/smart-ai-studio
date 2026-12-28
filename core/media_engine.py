@@ -1,12 +1,13 @@
 """Real lazy image/video generation backend for Smart AI Studio.
 
-Selected media presets never enter the text Pro engine. This backend loads a
-Diffusers-compatible pipeline only for the active generation request, writes a real
-artifact, then releases it so 16 GB systems do not keep multiple media models resident.
+Selected media presets keep their own generation pipelines. A selected Pro
+tool may carry its routed depth budget into those pipelines. Models load only
+for the active request and release afterward so media weights do not accumulate.
 """
 from __future__ import annotations
 
 import gc
+from contextlib import ExitStack
 import importlib.util
 import inspect
 import json
@@ -78,11 +79,8 @@ class MediaGenerationEngine:
     @staticmethod
     def _torch_device():
         import torch
-        if torch.cuda.is_available():
-            return "cuda"
-        if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-            return "mps"
-        return "cpu"
+        from accelerator_runtime import torch_device
+        return torch_device(torch)
 
     def unload_model(self) -> None:
         self.active_pipeline = None
@@ -90,10 +88,8 @@ class MediaGenerationEngine:
         gc.collect()
         try:
             import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            from core.training_memory import clear_available_mps_cache
-            clear_available_mps_cache(torch)
+            from accelerator_runtime import clear_torch_caches
+            clear_torch_caches(torch)
         except Exception:
             pass
 
@@ -220,7 +216,7 @@ class MediaGenerationEngine:
         source, index_path = self._source(info, progress_callback, cancel_event)
         index = self._pipeline_index(index_path)
         device = self._torch_device()
-        dtype_name = info.get("diffusers_dtype", "float16") if device in ("cuda", "mps") else "float32"
+        dtype_name = info.get("diffusers_dtype", "float16") if device in ("cuda", "xpu", "mps") else "float32"
         dtype = getattr(torch, dtype_name)
         kwargs = {"torch_dtype": dtype, "low_cpu_mem_usage": True, "use_safetensors": True}
         if Path(source).is_dir():
@@ -250,8 +246,13 @@ class MediaGenerationEngine:
 
         # CUDA can genuinely offload model components. MPS shares unified RAM, so
         # moving the pipeline to MPS is simpler and avoids duplicate CPU/GPU copies.
-        if device == "cuda" and hasattr(pipe, "enable_model_cpu_offload"):
-            pipe.enable_model_cpu_offload()
+        if device in {"cuda", "xpu"} and hasattr(pipe, "enable_model_cpu_offload"):
+            # Explicit placement keeps each component on the same accelerator
+            # during its forward while leaving room for the next component.
+            if device == "xpu":
+                pipe.enable_model_cpu_offload(device=device)
+            else:
+                pipe.enable_model_cpu_offload()
         else:
             pipe.to(device)
 
@@ -279,6 +280,21 @@ class MediaGenerationEngine:
             kwargs["callback_on_step_end"] = callback
         return pipe(**kwargs)
 
+    def _call_recurrent_pipeline(self, pipe, kwargs, callback, passes, cancel_event):
+        from core.recurrent_depth import UnsupportedRecurrenceError
+        from core.recurrent_depth_media import media_depth_scope
+        from core.media_depth_policy import unsupported_media_report, validated_media_report
+        with ExitStack() as stack:
+            try:
+                receipt = stack.enter_context(media_depth_scope(
+                    pipe, passes, cancelled=cancel_event.is_set if cancel_event is not None else None))
+            except UnsupportedRecurrenceError as error:
+                # Capability refusal precedes inference. A failure in an
+                # installed recurrent graph never retries ordinary generation.
+                receipt = unsupported_media_report(error, passes)
+            result = self._call_pipeline(pipe, kwargs, callback)
+        return result, validated_media_report(receipt, passes)
+
     @staticmethod
     def _preview(path, kind, callback):
         if callback is None:
@@ -299,14 +315,26 @@ class MediaGenerationEngine:
             pass
 
     def _finish_output(self, temporary, output_path, kind, repo_id, backend,
-                       progress_callback, preview_callback, cancel_event):
+                       progress_callback, preview_callback, cancel_event, *, recurrent_depth=None):
         details = validate_media_file(temporary, kind)
         self._check_cancelled(cancel_event)
         os.replace(temporary, output_path)
-        self._preview(output_path, kind, preview_callback)
-        if progress_callback:
-            progress_callback(1.0, f"{kind.title()} complete")
-        return {"status": "success", "path": output_path, "repo_id": repo_id, "backend": backend, **details}
+        result = {"status": "success", "path": output_path, "repo_id": repo_id, "backend": backend, **details}
+        # The validated, atomically published file is already complete.
+        # A final preview/progress notification (including late cancellation)
+        # cannot turn that successful artifact into a failed generation.
+        try:
+            self._preview(output_path, kind, preview_callback)
+            if progress_callback:
+                progress_callback(1.0, f"{kind.title()} complete")
+        except Exception:
+            import logging
+            logging.getLogger(__name__).debug("Final media UI notification did not complete", exc_info=True)
+        if recurrent_depth is not None:
+            from core.media_depth_policy import record_media_execution
+            result["recurrent_depth"] = recurrent_depth
+            record_media_execution(recurrent_depth, kind=kind)
+        return result
 
     def _generator(self, model_info):
         import torch
@@ -322,6 +350,8 @@ class MediaGenerationEngine:
         preview_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         cancel_event=None,
         image_path: Optional[str] = None,
+        recurrent_passes: Optional[int] = None,
+        reference_images: Optional[list[str]] = None,
     ) -> Dict[str, Any]:
         repo_id = str(model_info.get("repo_id") or "").strip()
         if not repo_id:
@@ -332,8 +362,12 @@ class MediaGenerationEngine:
 
         output_path = os.path.abspath(output_path or f"image_{uuid.uuid4().hex}.png")
         temporary = str(Path(output_path).with_name(f".smartai-{uuid.uuid4().hex}{Path(output_path).suffix}"))
+        depth_receipt_path = None
 
         try:
+            from core.media_depth_policy import resolve_media_passes, validated_media_report
+            depth_passes = resolve_media_passes(recurrent_passes)
+            depth_options = {"recurrent_passes": depth_passes} if depth_passes > 1 else {}
             model_info = self._model_info(model_info)
             if Path(output_path).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
                 raise ValueError("Generated images must be saved as PNG, JPEG, or WebP.")
@@ -343,12 +377,15 @@ class MediaGenerationEngine:
             if progress_callback:
                 progress_callback(0.03, "Preparing image pipeline")
             backend_hint = str(model_info.get("image_backend") or "diffusers").lower()
-            if image_path and not model_info.get("supports_image_edit"):
-                raise ValueError("Select a Qwen image preset that supports editing to use an attached image.")
-            if image_path:
-                from PIL import Image
-                with Image.open(image_path) as reference:
-                    reference.verify()
+            if image_path and reference_images is not None:
+                raise ValueError("Specify image_path or reference_images, not both.")
+            references = list(reference_images or ([image_path] if image_path else []))
+            if references:
+                from core.media_inputs import reference_media_capabilities, validate_image_references
+                count = reference_media_capabilities({**model_info, "model_type": "image"}).get("image", 0)
+                if not count:
+                    raise ValueError("Selected image pipeline does not support reference images.")
+                validate_image_references(references, count)
             if backend_hint == "gguf":
                 from core.media_assets import ensure_media_model_assets
                 from core.gguf_image_runtime import generate_gguf_image
@@ -356,21 +393,26 @@ class MediaGenerationEngine:
                 result = generate_gguf_image(
                     model_info, prompt, temporary, steps=steps,
                     width=int(model_info.get("width", 1024)), height=int(model_info.get("height", 1024)),
-                    seed=int(model_info.get("seed", 42)), reference_images=[image_path] if image_path else None,
+                    seed=int(model_info.get("seed", 42)), reference_images=references or None,
                     progress_callback=progress_callback, preview_callback=preview_callback, cancel_event=cancel_event,
+                    **depth_options,
                 )
                 if result.get("status") != "success":
                     return result
+                depth = validated_media_report(result.get("recurrent_depth"), depth_passes) if depth_options else None
                 return self._finish_output(temporary, output_path, "image", repo_id, "gguf",
-                                           progress_callback, preview_callback, cancel_event)
+                                           progress_callback, preview_callback, cancel_event, recurrent_depth=depth)
             if backend_hint == "bonsai_mlx":
                 from core.bonsai_image_runtime import generate_bonsai_image
                 result = generate_bonsai_image(model_info, prompt, temporary, steps=steps,
-                                              progress_callback=progress_callback, cancel_event=cancel_event)
+                                              progress_callback=progress_callback, cancel_event=cancel_event,
+                                              **({"image_path": references[0]} if references else {}),
+                                              **({"preview_callback": preview_callback} if preview_callback is not None else {}), **depth_options)
                 if result.get("status") != "success":
                     return result
+                depth = validated_media_report(result.get("recurrent_depth"), depth_passes) if depth_options else None
                 return self._finish_output(temporary, output_path, "image", repo_id, "bonsai_mlx",
-                                           progress_callback, preview_callback, cancel_event)
+                                           progress_callback, preview_callback, cancel_event, recurrent_depth=depth)
             if backend_hint == "mflux":
                 if importlib.util.find_spec("mflux") is None:
                     return {
@@ -390,6 +432,8 @@ class MediaGenerationEngine:
                     "--seed", str(int(model_info.get("seed", 42))),
                     "--output", temporary,
                 ]
+                if references:
+                    cmd.extend(["--image-path", references[0]])
                 for key, flag in (("width", "--width"), ("height", "--height"), ("guidance_scale", "--guidance")):
                     if model_info.get(key) is not None:
                         cmd.extend([flag, str(model_info[key])])
@@ -413,6 +457,10 @@ class MediaGenerationEngine:
                     cmd.extend(["--lora-paths", lora_files[-1], "--lora-scales", "1.0"])
                 if progress_callback:
                     progress_callback(0.12, "Rendering image")
+                if depth_options:
+                    from core.recurrent_depth_media import media_depth_command
+                    depth_receipt_path = temporary + ".depth.json"
+                    cmd = media_depth_command(cmd, depth_passes, depth_receipt_path)
                 from core.hf_transfer import hf_subprocess_command
                 process = subprocess.Popen(hf_subprocess_command(cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 with self._process_lock:
@@ -444,8 +492,12 @@ class MediaGenerationEngine:
                         "error": (stderr or stdout or "mflux generation failed").strip(),
                         "repo_id": repo_id,
                     }
+                depth = None
+                if depth_options:
+                    from core.recurrent_depth_media import read_media_depth_receipt
+                    depth = validated_media_report(read_media_depth_receipt(depth_receipt_path, depth_passes), depth_passes)
                 return self._finish_output(temporary, output_path, "image", repo_id, "mflux",
-                                           progress_callback, preview_callback, cancel_event)
+                                           progress_callback, preview_callback, cancel_event, recurrent_depth=depth)
 
             if backend_hint != "diffusers":
                 raise ValueError(f"Unsupported image runtime: {backend_hint}.")
@@ -458,6 +510,15 @@ class MediaGenerationEngine:
                 if progress_callback:
                     frac = min(0.95, 0.12 + 0.80 * ((int(step) + 1) / max(1, steps)))
                     progress_callback(frac, f"Denoising {int(step) + 1}/{max(1, steps)}")
+                if preview_callback is not None and callback_kwargs.get("latents") is not None:
+                    try:
+                        from core.media_live_preview import latent_image
+                        preview = latent_image(callback_kwargs["latents"], width=int(model_info.get("width") or 1024),
+                                               height=int(model_info.get("height") or 1024))
+                        if preview is not None:
+                            preview_callback({"kind":"image", "image":preview, "label":"Live latent projection (not final pixels)"})
+                    except Exception:
+                        self._check_cancelled(cancel_event)
                 return callback_kwargs
 
             call_kwargs = {
@@ -468,16 +529,31 @@ class MediaGenerationEngine:
             for key in ("guidance_scale", "width", "height"):
                 if model_info.get(key) is not None:
                     call_kwargs[key] = model_info[key]
-            result = self._call_pipeline(pipe, call_kwargs, _step_callback)
+            if references:
+                if "image" not in inspect.signature(pipe.__call__).parameters:
+                    raise ValueError("Loaded image pipeline does not expose image conditioning.")
+                from PIL import Image
+                images = []
+                for path in references:
+                    with Image.open(path) as image:
+                        images.append(image.convert("RGB"))
+                call_kwargs["image"] = images if len(images) > 1 else images[0]
+            depth = None
+            if depth_options:
+                result, depth = self._call_recurrent_pipeline(pipe, call_kwargs, _step_callback, depth_passes, cancel_event)
+            else:
+                result = self._call_pipeline(pipe, call_kwargs, _step_callback)
             images = getattr(result, "images", None)
             if images is None or len(images) == 0:
                 return {"status": "error", "error": "Image pipeline returned no image."}
             images[0].save(temporary)
             return self._finish_output(temporary, output_path, "image", repo_id, "diffusers",
-                                       progress_callback, preview_callback, cancel_event)
+                                       progress_callback, preview_callback, cancel_event, recurrent_depth=depth)
         except Exception as exc:
             return {"status": "error", "error": str(exc), "repo_id": repo_id}
         finally:
+            if depth_receipt_path is not None:
+                Path(depth_receipt_path).unlink(missing_ok=True)
             Path(temporary).unlink(missing_ok=True)
             self.unload_model()
 
@@ -490,6 +566,8 @@ class MediaGenerationEngine:
         progress_callback: Optional[Callable[[float, str], None]] = None,
         preview_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         cancel_event=None,
+        recurrent_passes: Optional[int] = None,
+        image_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         repo_id = str(model_info.get("repo_id") or "").strip()
         if not repo_id:
@@ -502,6 +580,9 @@ class MediaGenerationEngine:
         temporary = str(Path(output_path).with_name(f".smartai-{uuid.uuid4().hex}.mp4"))
 
         try:
+            from core.media_depth_policy import resolve_media_passes, validated_media_report
+            depth_passes = resolve_media_passes(recurrent_passes)
+            depth_options = {"recurrent_passes": depth_passes} if depth_passes > 1 else {}
             model_info = self._model_info(model_info)
             if Path(output_path).suffix.lower() != ".mp4":
                 raise ValueError("Generated videos must be saved as MP4.")
@@ -511,6 +592,12 @@ class MediaGenerationEngine:
             if progress_callback:
                 progress_callback(0.03, "Preparing video pipeline")
             backend = str(model_info.get("video_backend") or "diffusers")
+            if image_path:
+                from core.media_inputs import reference_media_capabilities, validate_image_references
+                if not reference_media_capabilities({**model_info, "model_type": "video"}).get("image"):
+                    raise ValueError("Selected video pipeline does not support reference images.")
+                validate_image_references([image_path], 1)
+                model_info["image_path"] = str(Path(image_path).resolve())
             if backend in {"wan_gguf", "ltx_mlx", "minimax_mlx"}:
                 from core.media_assets import ensure_media_model_assets, validate_media_platform
                 validate_media_platform(model_info)
@@ -525,11 +612,13 @@ class MediaGenerationEngine:
                 result = generate_native_video(
                     model_info, prompt, temporary, frames=int(frames),
                     progress_callback=progress_callback, preview_callback=preview_callback, cancel_event=cancel_event,
+                    **depth_options,
                 )
                 if result.get("status") != "success":
                     return result
+                depth = validated_media_report(result.get("recurrent_depth"), depth_passes) if depth_options else None
                 return self._finish_output(temporary, output_path, "video", repo_id, backend,
-                                           progress_callback, preview_callback, cancel_event)
+                                           progress_callback, preview_callback, cancel_event, recurrent_depth=depth)
             if backend != "diffusers":
                 raise ValueError(f"Unsupported video runtime: {backend}.")
             from diffusers.utils import export_to_video
@@ -542,6 +631,15 @@ class MediaGenerationEngine:
                 if progress_callback:
                     frac = min(0.92, 0.12 + 0.75 * ((int(step) + 1) / max(1, steps)))
                     progress_callback(frac, f"Generating video {int(step) + 1}/{max(1, steps)}")
+                if preview_callback is not None and callback_kwargs.get("latents") is not None:
+                    try:
+                        from core.media_live_preview import latent_image
+                        layout = "btchw" if "CogVideo" in type(_pipe).__name__ else "bcthw" if "Wan" in type(_pipe).__name__ else None
+                        preview = latent_image(callback_kwargs["latents"], video_layout=layout) if layout else None
+                        if preview is not None:
+                            preview_callback({"kind":"video", "image":preview, "label":"Live temporal latent projection (not decoded video)"})
+                    except Exception:
+                        self._check_cancelled(cancel_event)
                 return callback_kwargs
 
             call_kwargs = {
@@ -553,7 +651,11 @@ class MediaGenerationEngine:
             for key in ("guidance_scale", "width", "height"):
                 if model_info.get(key) is not None:
                     call_kwargs[key] = model_info[key]
-            result = self._call_pipeline(pipe, call_kwargs, _step_callback)
+            depth = None
+            if depth_options:
+                result, depth = self._call_recurrent_pipeline(pipe, call_kwargs, _step_callback, depth_passes, cancel_event)
+            else:
+                result = self._call_pipeline(pipe, call_kwargs, _step_callback)
             frame_sets = getattr(result, "frames", None)
             if frame_sets is None or len(frame_sets) == 0:
                 return {"status": "error", "error": "Video pipeline returned no frames."}
@@ -568,7 +670,7 @@ class MediaGenerationEngine:
                 progress_callback(0.95, "Encoding video")
             export_to_video(frames_out, temporary, fps=int(model_info.get("fps", 16)))
             return self._finish_output(temporary, output_path, "video", repo_id, "diffusers",
-                                       progress_callback, preview_callback, cancel_event)
+                                       progress_callback, preview_callback, cancel_event, recurrent_depth=depth)
         except Exception as exc:
             return {"status": "error", "error": str(exc), "repo_id": repo_id}
         finally:

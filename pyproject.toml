@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "smart-ai-studio"
-version = "2.0.0"
+version = "2.3.11"
 description = "Autonomous 1.58-Bit Local AI Desktop Studio with Real-Time Streaming, ChatGPT-Style Canvas, RLVR Sandbox, and EWC Sleep Consolidation"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -86,6 +86,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+npu-intel = [
+    "openvino-genai==2026.5.1.0; python_version >= '3.11' and ((sys_platform == 'win32' and platform_machine == 'AMD64') or (sys_platform == 'linux' and platform_machine == 'x86_64'))",
+]
+
 dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",

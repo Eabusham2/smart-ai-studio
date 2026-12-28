@@ -1,9 +1,9 @@
 """Activate awake learning while preserving the historical Pro chat path.
 
 The rich GUI streams through ProReasoningEngine.stream_solve(). The existing entropy
-router remains authoritative: easy N=1 prompts keep real-time streaming at the tuned
-T=0.65 single-pass temperature, while N>1 prompts delegate to the historical solve()
-Pro path with the calibrated convex ladder.
+router remains authoritative: N=1 prompts keep real-time streaming with the selected
+model's publisher policy for Bonsai 2.5, or the historical T=0.65 policy for other
+models. N>1 prompts preserve the historical solve() Pro search ladder.
 
 Chat has one total Context budget (prompt/history + generated tokens), not a separate
 output-token allowance. At the Gemini-designed 80% context watermark, old completed
@@ -299,6 +299,8 @@ def _prepare_legacy_archive(engine, prompt, archive, cancel_event=None):
 def prepare_awake_request(engine, prompt, history, cancel_event=None):
     """Prepare the bounded text before a caller copies or routes the visible archive."""
     if getattr(engine, "_best_work_inference_read_only", False):
+        return prompt, history
+    if getattr(getattr(engine, "controller_backend", None), "runtime", None) in {"eagle4", "qwen4_server"}:
         return prompt, history
     if isinstance(history, ActiveChatHistory):
         history = history.archive
@@ -719,15 +721,24 @@ def install_awake_auto_learning(cls) -> None:
         self,
         prompt: str,
         history: Optional[List[Dict[str, str]]] = None,
-        temperature: float = 0.75,
-        top_p: float = 0.92,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
         cancel_event: Optional[Any] = None,
         progress_callback=None,
         decision_callback=None,
     ):
         from core.lossless_speed_control import cancel_before_request
+        from core.bonsai_sampling import desktop_defaults, desktop_single_sampling
+        requested_temperature, requested_top_p = temperature, top_p
+        temperature = .75 if temperature is None else temperature
+        top_p = .92 if top_p is None else top_p
         if cancel_before_request(self, cancel_event):
             self._last_stream_pro_meta = None
+            return
+        if getattr(getattr(self, "controller_backend", None), "runtime", None) in {"eagle4", "qwen4_server"}:
+            self._last_stream_pro_meta = None
+            yield from original_stream_solve(self, prompt, history=history, temperature=temperature,
+                                             top_p=top_p, cancel_event=cancel_event)
             return
         try:
             prompt, history = prepare_awake_request(self, prompt, history, cancel_event)
@@ -775,15 +786,22 @@ def install_awake_auto_learning(cls) -> None:
         if int(branch_count) <= 1 and not refine_single:
             previous_max = getattr(self.settings, "max_new_tokens", None)
             self.settings.max_new_tokens = int(remaining)
+            profile = desktop_defaults(self, formatted)
+            if profile is not None:
+                if requested_temperature is not None:
+                    profile["temperature"] = requested_temperature
+                if requested_top_p is not None:
+                    profile["top_p"] = requested_top_p
             try:
-                yield from original_stream_solve(
-                    self,
-                    prompt,
-                    history=history,
-                    temperature=CHAT_N1_TEMPERATURE,
-                    top_p=top_p,
-                    cancel_event=cancel_event,
-                )
+                with desktop_single_sampling(profile):
+                    yield from original_stream_solve(
+                        self,
+                        prompt,
+                        history=history,
+                        temperature=profile["temperature"] if profile is not None else CHAT_N1_TEMPERATURE,
+                        top_p=profile["top_p"] if profile is not None else top_p,
+                        cancel_event=cancel_event,
+                    )
             finally:
                 self.settings.max_new_tokens = previous_max
             return
@@ -848,6 +866,20 @@ def install_awake_auto_learning(cls) -> None:
         temperature: Optional[float] = None,
         progress_callback=None,
     ):
+        if getattr(getattr(self, "controller_backend", None), "runtime", None) in {"eagle4", "qwen4_server"}:
+            if test_cases or force_branch_count not in (None, 1):
+                raise ValueError("The selected server supports single-stream generation only.")
+            stream = original_stream_solve(
+                self, prompt, history=history,
+                temperature=CHAT_N1_TEMPERATURE if temperature is None else temperature,
+                cancel_event=cancel_event,
+            )
+            response = "".join(piece[0] if isinstance(piece, tuple) else piece for piece in stream)
+            if cancel_event is not None and cancel_event.is_set():
+                return "", {"cancelled": True, "verified": False, "branch_count": 0, "raw_branches": []}
+            runtime = self.controller_backend.runtime
+            return response, {"verified": False, "branch_count": 1,
+                              "mode": "EAGLE-4 server" if runtime == "eagle4" else "Qwen4 server"}
         if not getattr(self, "_awake_stream_history_prepared", False):
             try:
                 prompt, history = prepare_awake_request(self, prompt, history, cancel_event)

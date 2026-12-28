@@ -30,8 +30,10 @@ _PATH_FIELDS = (
     ("speculative_server_path", "Native server executable", "file"),
     ("draft_model_path", "Compatible draft / head file", "file"),
     ("speculative_runtime_receipt_path", "Runtime receipt (optional)", "file"),
+    ("eagle4_gguf_server_path", "EAGLE-4 GGUF server executable", "file"),
+    ("eagle4_gguf_draft_path", "EAGLE-4 GGUF draft file", "file"),
 )
-_MODES = ("none", "auto", "lookup", "mtp", "dflash2")
+_MODES = ("none", "auto", "lookup", "mtp", "dflash2", "eagle4_gguf")
 
 
 def options_from_variables(variables, *, base=None):
@@ -39,6 +41,7 @@ def options_from_variables(variables, *, base=None):
     selected = {key: bool(variables[key].get()) for key, _ in _BOOLEAN_FIELDS}
     selected.update({key: str(variables[key].get()).strip() or None for key, _, _ in _PATH_FIELDS})
     selected["speculative_mode"] = str(variables["speculative_mode"].get())
+    selected["bonsai_kv_precision"] = str(variables["bonsai_kv_precision"].get())
     raw_count = str(variables["max_draft_tokens"].get()).strip()
     if raw_count:
         if not raw_count.isascii() or not raw_count.isdecimal():
@@ -189,6 +192,7 @@ def install_gui_lossless_speedups(module=None) -> None:
         variables = {key: tk.BooleanVar(value=selected[key]) for key, _ in _BOOLEAN_FIELDS}
         variables.update({key: tk.StringVar(value=selected[key] or "") for key, _, _ in _PATH_FIELDS})
         variables["speculative_mode"] = tk.StringVar(value=selected["speculative_mode"])
+        variables["bonsai_kv_precision"] = tk.StringVar(value=selected["bonsai_kv_precision"])
         count = selected["max_draft_tokens"]
         variables["max_draft_tokens"] = tk.StringVar(value="" if count is None else str(count))
         variables["native_branch_count"] = tk.StringVar(value=str(selected.get("native_branch_count", 1)))
@@ -237,6 +241,8 @@ def install_gui_lossless_speedups(module=None) -> None:
               "Choose none to turn MTP off. Lookup and DFlash2 remain available for their older matching targets.")
         label("While MLX MTP is active, prompt-state reuse and shared branch prefill pause; tokenizer memoization "
               "remains available. Native server/receipt/draft fields below are for the older patched GGUF path.")
+        label("For local eagle4_gguf, select a supported Qwen3.8-27B GGUF target and set the two EAGLE-4 fields below "
+              "to its matching EAGLE-4 draft and a trusted EAGLE-4-capable llama-server. No runtime receipt is needed.")
         mode_row = tk.Frame(content, bg=self.C["bg_hud"])
         mode_row.pack(fill="x", pady=(0, 8))
         mode_label = tk.Label(mode_row, text="Drafting mode", font=font, bg=self.C["bg_hud"], fg=self.C["text_main"])
@@ -245,6 +251,15 @@ def install_gui_lossless_speedups(module=None) -> None:
         mode.configure(**button_style(self))
         mode.pack(side="left")
         themed.extend(((mode_row, "frame"), (mode_label, "label"), (mode, "button")))
+        kv_row = tk.Frame(content, bg=self.C["bg_hud"])
+        kv_row.pack(fill="x", pady=(0, 8))
+        kv_label = tk.Label(kv_row, text="Bonsai GGUF KV cache precision", font=font, bg=self.C["bg_hud"], fg=self.C["text_main"])
+        kv_label.pack(side="left", padx=(0, 10))
+        kv_menu = tk.OptionMenu(kv_row, variables["bonsai_kv_precision"], "f16", "q8_0")
+        kv_menu.configure(**button_style(self))
+        kv_menu.pack(side="left")
+        themed.extend(((kv_row, "frame"), (kv_label, "label"), (kv_menu, "button")))
+        label("FP16 (f16) is the default. Q8 (q8_0) reduces the target and MTP draft KV cache memory at the same context capacity, but can affect speed or output and requires compatible Flash Attention. Reload Bonsai GGUF to apply; other runtimes are unchanged.")
         for field in _PATH_FIELDS[1:]:
             path_row(*field)
         try:
@@ -287,7 +302,18 @@ def install_gui_lossless_speedups(module=None) -> None:
         label("Native branches applies only to the native text server. The same branch count is used with drafting "
               "off or on; automatic model-entropy routing is unavailable there.")
         label("Save applies supported prompt options when the runtime is idle. Reload the model to apply native "
-              "mode, server, draft, receipt or draft-count changes. Saving does not load or run a model.")
+              "mode, server, draft, receipt, draft-count or KV precision changes. Saving does not load or run a model.")
+
+        label("EAGLE-4 server connection", bold_text=True)
+        label("As an alternative to local GGUF, select the separate EAGLE-4 server model for text inference. "
+              "Saving the connection does not install weights or switch models.")
+        def configure_eagle4():
+            from core.gui_eagle4 import open_eagle4_settings
+            open_eagle4_settings(self, mod.APP_PREFS_FILE, tk=tk)
+        eagle = self._speedups_eagle4_button = tk.Button(content, text="Configure EAGLE-4 server…",
+                                                         command=configure_eagle4, **button_style(self))
+        eagle.pack(anchor="w", pady=(0, 8))
+        themed.append((eagle, "button"))
 
         self._speedups_dialog_status = tk.Label(footer, text="", font=font, bg=self.C["bg_hud"],
                                                 fg=self.C["text_muted"], anchor="w", justify="left", wraplength=680)

@@ -18,6 +18,58 @@ from pathlib import Path
 from uuid import uuid4
 
 
+_LEGACY_STUDIO_PREFIXES = (
+    "✓ **Download Complete**:", "⚡ **Loaded**:", "⚡ **Audio Loaded**:",
+    "⚡ **Media Ready**:", "⚡ **Connected**:", "⏏ **Model Unloaded**:",
+    "⬇️ **HuggingFace Downloader**:", "⚠️ **Download Failed** for ",
+    "⚠️ **Load failed**:", "⚠️ **Unload incomplete**:",
+    "✓ **Hugging Face Custom Model Fetched**:", "🧩 **Custom Model Imported**:",
+    "➖ **Removed model entry**:", "Model setup cancelled.", "Model download cancelled.",
+    "Model import cancelled.", "NPU acceleration off.", "NPU acceleration requested.",
+    "⚠️ **Model switch stopped**:", "💾 **Chat History Exported**:",
+    "Temporarily pausing text to make RAM available for media; conversation history is retained.",
+    "Text model restored; continuing with the same conversation.",
+    "Text restore failed. The saved adapter is retained for recovery:",
+    "NPU unavailable for the exact Bonsai GGUF/MTP checkpoint; retaining native MTP.",
+)
+
+
+def is_studio_status(turn):
+    """UI-only notices, including precisely labeled legacy desktop entries.
+
+    Never drop user messages or actual system instructions based on their text.
+    """
+    if turn.get("role") != "assistant":
+        return False
+    if turn.get("studio_status") is True:
+        return True
+    text = turn.get("content")
+    return isinstance(text, str) and (text.startswith(_LEGACY_STUDIO_PREFIXES)
+        or "weights are not currently loaded" in text or "Click '⬇️ Download" in text)
+
+
+# Model lifecycle state already appears in the toolbar or media generation card.
+# Keep actionable warnings, failures, cancellation and user-requested results.
+_ROUTINE_STUDIO_PREFIXES = (
+    "✓ **Download Complete**:", "⚡ **Loaded**:", "⚡ **Audio Loaded**:",
+    "⚡ **Media Ready**:", "⚡ **Connected**:", "⏏ **Model Unloaded**:",
+    "⬇️ **HuggingFace Downloader**:",
+    "Temporarily pausing text to make RAM available for media; conversation history is retained.",
+    "Text model restored; continuing with the same conversation.",
+    "NPU acceleration off.", "NPU acceleration requested.", "NPU runtime detection:",
+)
+
+
+def is_routine_studio_status(turn):
+    """Hide routine UI-only lifecycle chatter without removing archived data."""
+    if not is_studio_status(turn):
+        return False
+    text = turn.get("content")
+    if not isinstance(text, str):
+        return False
+    return text.startswith(_ROUTINE_STUDIO_PREFIXES)
+
+
 class ContextOverflow(RuntimeError):
     """Protected or unverified text still fills the available working window."""
 
@@ -114,13 +166,37 @@ class ChatArchive(Sequence):
         return all(a == b for a, b in zip_longest(self, other, fillvalue=object()))
 
     def append(self, turn):
+        return self.append_many((turn,))[0]
+
+    def append_many(self, turns):
+        """Commit associated messages atomically."""
+        records = [(self.tab, uuid4().hex, json.dumps(turn, ensure_ascii=False)) for turn in turns]
         with self._lock, closing(sqlite3.connect(self.path)) as db, db:
+            db.executemany("INSERT INTO chat_archive(tab,turn_id,message) VALUES (?,?,?)", records)
+        return [row[1] for row in records]
+
+    def complete_tool_exchange(self, turn_id, assistant, result):
+        """Finalize a saved pending call without resurrecting a cleared chat."""
+        with self._lock, closing(sqlite3.connect(self.path)) as db, db:
+            updated = db.execute("UPDATE chat_archive SET message=? WHERE tab=? AND turn_id=?",
+                                 (json.dumps(assistant, ensure_ascii=False), self.tab, turn_id))
+            if updated.rowcount != 1:
+                return False
             db.execute("INSERT INTO chat_archive(tab,turn_id,message) VALUES (?,?,?)",
-                       (self.tab, uuid4().hex, json.dumps(turn, ensure_ascii=False)))
+                       (self.tab, uuid4().hex, json.dumps(result, ensure_ascii=False)))
+            self._projection = None
+            return True
 
     def clear(self):
         with self._lock, closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM chat_archive WHERE tab=?", (self.tab,))
+            db.execute("UPDATE chat_epochs SET epoch=epoch+1 WHERE tab=?", (self.tab,))
+            self._projection = None
+
+    def clear_conversation(self):
+        """Clear all turns in this conversation except its system prompts."""
+        with self._lock, closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM chat_archive WHERE tab=? AND json_extract(message,'$.role') IS NOT 'system'", (self.tab,))
             db.execute("UPDATE chat_epochs SET epoch=epoch+1 WHERE tab=?", (self.tab,))
             self._projection = None
 
@@ -282,7 +358,7 @@ class LegacyChatArchive(ChatArchive):
                                      (self.tab, model_key, parent)).fetchone()
             if row:
                 retired = set(json.loads(row[0]))
-        return [turn for turn in self if turn.turn_id not in retired], retired, state
+        return [turn for turn in self if turn.turn_id not in retired and not is_studio_status(turn)], retired, state
 
     def record_legacy_update(self, backend, previous, retired, learned):
         """Bind retirement IDs to the actual newly published learned generation."""
@@ -361,7 +437,7 @@ def working_history(history, session_id=""):
     GUI turns already carry per-session IDs. Tool-round additions in that case
     are ephemeral and are deliberately never eligible for retirement.
     """
-    history = list(history or ())
+    history = [turn for turn in (history or ()) if not is_studio_status(turn)]
     if any(isinstance(turn, TranscriptTurn) for turn in history):
         return history
     digest = hashlib.sha256(str(session_id).encode("utf-8") + b"\x00")
@@ -379,8 +455,11 @@ def working_history(history, session_id=""):
 
 def ordinary_turn(turn):
     text = turn.get("content")
-    return (isinstance(turn, TranscriptTurn) and isinstance(text, str) and bool(text.strip())
+    return (not is_studio_status(turn) and isinstance(turn, TranscriptTurn) and isinstance(text, str) and bool(text.strip())
             and not turn.get("tool_calls") and not turn.get("function_call")
+            and not turn.get("tool_exchange") and not turn.get("tool_context_only")
+            and not turn.get("media") and not turn.get("media_context_only")
+            and not turn.get("interrupted")
             and "<tool_call>" not in text and "<media_call>" not in text
             and not text.startswith(("Actual tool result (", "Local media tool result (")))
 
@@ -390,6 +469,8 @@ def _ordinary_exchanges(history):
     pending = []
     reply = None
     for index, turn in enumerate(history):
+        if is_studio_status(turn):
+            continue
         role = turn.get("role")
         if reply is not None:
             if role not in {"assistant", "tool", "function"}:

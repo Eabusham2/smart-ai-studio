@@ -192,6 +192,10 @@ class ProReasoningEngine:
         Supports multi-engine execution (MLX, GGUF, BitNet, PyTorch) across presets and custom models.
         """
         with self._model_lock:
+            if (model_info or {}).get("qwen4_server") is True:
+                return self._load_qwen4_server(model_name, model_info)
+            if (model_info or {}).get("eagle4_server") is True:
+                return self._load_eagle4_server(model_name, model_info)
             unloaded = self.unload_model()  # Strictly unload previous model first
             if isinstance(unloaded, dict) and unloaded.get("status") == "error":
                 # Retain a Strata owner whose verified processes could not yet be
@@ -240,10 +244,12 @@ class ProReasoningEngine:
                             use_mlx = backend == "mlx" or (backend != "gguf" and apple)
                         selected_preset = bonsai_model_info(crack=preset_id == "model_2", is_apple_silicon=use_mlx)
                         target_path = model_path or info.get("model_path") or info.get("path") or info.get("repo_id") or selected_preset["repo_id"]
-                        info = {**preset, **selected_preset, **info}
+                        from core.hf_downloader import merge_model_artifact_selection
+                        info = merge_model_artifact_selection(merge_model_artifact_selection(preset, selected_preset), info)
                     else:
                         target_path = model_path or info.get("model_path") or info.get("path") or preset.get("default_repo_id", self.settings.mlx_model_path)
-                        info = {**preset, **info}
+                        from core.hf_downloader import merge_model_artifact_selection
+                        info = merge_model_artifact_selection(preset, info)
                     mmproj_path = preset.get("mmproj")
                     if info.get("input_modalities"):
                         self.active_input_modalities = {
@@ -304,6 +310,19 @@ class ProReasoningEngine:
                 if target_backend == "auto":
                     target_backend = resolved_backend
 
+            # Only the owner's explicit Studio preference can select or start
+            # cafe-llama.cpp. Never trust executable paths in downloaded model metadata.
+            cafe_options = getattr(self, "lossless_speed_options", {})
+            cafe_requested = (cafe_options.get("enabled", True)
+                              and cafe_options.get("speculative_mode") == "eagle4_gguf")
+            if cafe_requested and (target_backend != "gguf" or info.get("bonsai25_mtp")):
+                if target_backend == "mlx":
+                    from core.eagle4_native_mlx import native_mlx_status
+                    reason = native_mlx_status(info)["message"]
+                else:
+                    reason = "Local EAGLE-4 requires a supported Qwen3.8-27B GGUF, not this model."
+                return {"status": "error", "model": model_name, "backend": target_backend, "error": reason}
+
             # Select the compute runtime for the same MLX checkpoint.
             if target_backend == "mlx" and portable_mlx:
                 from core.cross_platform_mlx import select_mlx_runtime
@@ -319,7 +338,7 @@ class ProReasoningEngine:
 
             # The original CUDA text loader owned the model and tokenizer directly.
             # The managed controller supplies PEFT, scope switching and CPU/MPS placement.
-            direct_torch = target_backend in ("torch", "cuda", "cpu", "mps")
+            direct_torch = target_backend in ("torch", "cuda", "xpu", "cpu", "mps")
             requested_backend = target_backend
             direct_cuda = target_backend in ("torch", "cuda") and getattr(self, "device", None) == "cuda"
             original_cuda = False
@@ -342,7 +361,7 @@ class ProReasoningEngine:
             # not as an unfiltered lookup of a repository's default branch.
             pinned = bool(info.get("repo_revision") or info.get("source_revision"))
             exact_manifest = pinned and bool(info.get("download_required_files"))
-            if (self.settings.auto_download or exact_manifest) and controller_runtime != "strata":
+            if not cafe_requested and (self.settings.auto_download or exact_manifest) and controller_runtime != "strata":
                 from core.hf_downloader import resolve_cached_model_path
                 lookup = dict(info)
                 if not lookup.get("repo_id"):
@@ -403,7 +422,10 @@ class ProReasoningEngine:
 
                 # 0. Architecture-specific controller adapter (VLM/audio-language/etc.)
                 if target_backend == "controller":
-                    if controller_runtime == "tensorfold_mlx":
+                    if controller_runtime == "npu_text":
+                        from core.engines.npu_engine import NPUTextBackend
+                        controller_cls = NPUTextBackend
+                    elif controller_runtime == "tensorfold_mlx":
                         from core.engines.tensorfold_mlx_engine import TensorFoldMLXBackend
                         controller_cls = TensorFoldMLXBackend
                     else:
@@ -413,6 +435,8 @@ class ProReasoningEngine:
                         model_info=info,
                     )
                     loading_backend = self.controller_backend
+                    if controller_runtime == "npu_text":
+                        self.controller_backend.enabled = bool(getattr(self.settings, "npu_acceleration", False))
                     if direct_torch:
                         self.controller_backend.direct_torch_generation = True
                         self.controller_backend.direct_cuda = direct_cuda
@@ -424,7 +448,7 @@ class ProReasoningEngine:
                         getattr(self, "_context_budget_tokens", 0) or info.get("default_context") or 32768
                     )
                     load_options = {}
-                    if controller_runtime in {"strata", "tensorfold_mlx"}:
+                    if controller_runtime in {"strata", "tensorfold_mlx", "npu_text"}:
                         self.controller_backend.speed_memory_limit_gb = getattr(self, "speed_memory_limit_gb", None)
 
                         def load_progress(message):
@@ -453,7 +477,7 @@ class ProReasoningEngine:
                             "memory_placement": dict(getattr(self.controller_backend, "memory_placement", {}) or {}),
                             **migration_details(loaded=True),
                         }
-                    if controller_runtime in {"strata", "tensorfold_mlx"}:
+                    if controller_runtime in {"strata", "tensorfold_mlx", "npu_text"}:
                         load_error = ("Strata could not prepare the selected model." if controller_runtime == "strata"
                                       else "The selected native runtime could not prepare the model.")
                         return {
@@ -506,8 +530,13 @@ class ProReasoningEngine:
 
                 # 2. GGUF / Llama.cpp Cross-Platform
                 if target_backend == "gguf":
-                    target_path, resolved_mmproj = resolve_gguf_artifacts(target_path, info)
-                    mmproj_path = resolved_mmproj or mmproj_path
+                    if cafe_requested:
+                        # No repository or directory resolver may fetch or substitute weights.
+                        # CafeEagle4Backend validates the exact file the user selected instead.
+                        mmproj_path = mmproj_path or info.get("mmproj_file") or info.get("mmproj_path")
+                    else:
+                        target_path, resolved_mmproj = resolve_gguf_artifacts(target_path, info)
+                        mmproj_path = resolved_mmproj or mmproj_path
                     self.active_model_path = target_path
                     gguf_cls = (
                         PrismGGUFReasoningBackend
@@ -517,7 +546,16 @@ class ProReasoningEngine:
                     speed_options = getattr(self, "lossless_speed_options", {})
                     native_options = {}
                     server_path = info.get("speculative_server_path") or speed_options.get("speculative_server_path")
-                    if server_path and not info.get("bonsai25_mtp"):
+                    if cafe_requested:
+                        from core.engines.cafe_eagle4 import CafeEagle4Backend
+                        gguf_cls = CafeEagle4Backend
+                        self.active_input_modalities = {"text"}
+                        server_path = cafe_options.get("eagle4_gguf_server_path")
+                        native_options = {
+                            "server_path": server_path, "draft_model_path": cafe_options.get("eagle4_gguf_draft_path"),
+                            "max_draft_tokens": cafe_options.get("max_draft_tokens"),
+                        }
+                    elif server_path and not info.get("bonsai25_mtp"):
                         from core.bundled_native import resolve_runtime_selection
                         from core.engines.prism_speculative_engine import PrismSpeculativeReasoningBackend
                         server_path, receipt_path = resolve_runtime_selection(
@@ -547,6 +585,9 @@ class ProReasoningEngine:
                             "mode": speed_options.get("speculative_mode", "auto")
                             if speed_options.get("enabled", True) else "none",
                             "max_draft_tokens": speed_options.get("max_draft_tokens"),
+                            "kv_cache_precision": speed_options.get("bonsai_kv_precision", "f16"),
+                            "auto_profile_enabled": getattr(self, "auto_speed_enabled", True),
+                            "prompt_reuse": speed_options.get("enabled", True) and speed_options.get("prompt_reuse", True),
                         }
                     self.gguf_backend = gguf_cls(
                         model_path=target_path,
@@ -656,7 +697,7 @@ class ProReasoningEngine:
                 return {"status": "error", "unloaded": False, "model": old_model,
                         "backend": getattr(controller, "runtime", "transformers"), "error": str(exc)}
             self.controller_backend = None
-        if getattr(controller, "runtime", None) in {"strata", "tensorfold_mlx"}:
+        if getattr(controller, "runtime", None) in {"strata", "tensorfold_mlx", "npu_text"}:
             try:
                 controller.unload_model()
             except Exception as exc:
@@ -760,8 +801,8 @@ class ProReasoningEngine:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 torch.cuda.ipc_collect()
-            from core.training_memory import clear_available_mps_cache
-            clear_available_mps_cache(torch)
+            from accelerator_runtime import clear_torch_caches
+            clear_torch_caches(torch)
         except Exception:
             pass
 
@@ -777,9 +818,102 @@ class ProReasoningEngine:
         self.active_input_modalities = {"text"}
         return {"status": "unloaded", "previous_model": old_model}
 
+    def _load_qwen4_server(self, model_name, model_info):
+        """Connect only the explicit catalog preset, without touching the old model on failure."""
+        from config.qwen4_models import QWEN4_PRESETS
+        from core.engines.qwen4_server_engine import Qwen4ServerConfig, Qwen4ServerReasoningBackend
+
+        failure = {"status": "error", "model": model_name, "backend": "qwen4_server"}
+        connection = model_info.get("qwen4_connection")
+        preset = QWEN4_PRESETS.get(model_info.get("key"))
+        if (not preset or not isinstance(connection, Qwen4ServerConfig)
+                or any(getattr(connection, field) != preset[field]
+                       for field in ("checkpoint_filename", "model_id", "projector_filename"))
+                or getattr(connection, "lora_filename", "") != preset.get("lora_filename", "")):
+            return {**failure, "error": "Configure this Qwen4 preset with its matching loopback server."}
+        cancel = getattr(self, "_model_load_cancelled", None)
+        speed_cancel = getattr(self, "_speed_cancel_event", None)
+
+        def cancelled():
+            return (callable(cancel) and cancel()) or (speed_cancel is not None and speed_cancel.is_set())
+
+        if cancelled():
+            return {"status": "cancelled"}
+        remote = Qwen4ServerReasoningBackend(connection)
+        context = getattr(self, "_context_budget_tokens", None)
+        loaded = remote.load_model(cancelled=cancelled, context_tokens=context or None)
+        if cancelled() or not loaded:
+            remote.unload_model()
+            if cancelled():
+                return {"status": "cancelled"}
+            return {**failure, "error": remote.last_error or "Could not verify the Qwen4 server."}
+        try:
+            result = self.unload_model()
+        except BaseException:
+            remote.unload_model()
+            raise
+        if not isinstance(result, dict) or result.get("status") != "unloaded":
+            remote.unload_model()
+            return {**failure, "error": "The current model did not safely unload."}
+        if cancelled():
+            remote.unload_model()
+            return {"status": "cancelled"}
+        self.controller_backend, self.active_backend = remote, "controller"
+        self.active_model_name, self.active_model_path = model_name, "qwen4://server"
+        self.active_input_modalities = {"text", "image"} if remote.supports_media_input("image") else {"text"}
+        return {"status": "loaded", "model": model_name, "backend": "qwen4_server",
+                "path": self.active_model_path, "trainable": False}
+
+    def _load_eagle4_server(self, model_name, model_info):
+        """Verify the explicitly selected endpoint before touching the current model."""
+        from core.eagle4_config import Eagle4Config
+        from core.engines.eagle4_engine import Eagle4ReasoningBackend
+
+        error = {"status": "error", "model": model_name, "backend": "eagle4"}
+        config = model_info.get("eagle4_config")
+        if not isinstance(config, Eagle4Config):
+            return {**error, "error": "Configure the EAGLE-4 server in Speedups first."}
+        cancel = getattr(self, "_model_load_cancelled", None)
+        speed_cancel = getattr(self, "_speed_cancel_event", None)
+
+        def cancelled():
+            return (callable(cancel) and cancel()) or (speed_cancel is not None and speed_cancel.is_set())
+
+        if cancelled():
+            return {"status": "cancelled"}
+        backend = Eagle4ReasoningBackend(config)
+        context = getattr(self, "_context_budget_tokens", None)
+        loaded = backend.load_model(cancelled=cancelled, context_tokens=context or None)
+        if cancelled():
+            backend.unload_model()
+            return {"status": "cancelled"}
+        if not loaded:
+            backend.unload_model()
+            return {**error, "error": backend.last_error or "Cannot verify the EAGLE-4 server."}
+        try:
+            unloaded = self.unload_model()
+        except BaseException:
+            backend.unload_model()
+            raise
+        if isinstance(unloaded, dict) and unloaded.get("status") == "error":
+            backend.unload_model()
+            return {**unloaded, "requested_model": model_name}
+        if cancelled():
+            backend.unload_model()
+            return {"status": "cancelled"}
+        self.controller_backend = backend
+        self.active_backend = "controller"
+        self.active_model_name = model_name
+        self.active_model_path = "eagle4://server"
+        self.active_input_modalities = {"text"}
+        return {"status": "loaded", "model": model_name, "backend": "eagle4",
+                "path": self.active_model_path}
+
     def calculate_token_entropy(self, prompt: str) -> float:
         """Evaluates model next-token Shannon entropy across supported backends."""
         if self.controller_backend and getattr(self.controller_backend, "is_loaded", False):
+            if getattr(self.controller_backend, "runtime", None) in {"eagle4", "qwen4_server"}:
+                raise RuntimeError("The selected server does not expose model entropy.")
             if getattr(self.controller_backend, "runtime", None) == "tensorfold_mlx":
                 raise RuntimeError("This runtime does not expose model entropy. Select an explicit thinking branch count.")
             try:
@@ -804,7 +938,7 @@ class ProReasoningEngine:
         try:
             import torch
             inputs = self.tokenizer(prompt, return_tensors="pt")
-            if self.device in ("cuda", "mps") and hasattr(inputs, "to"):
+            if self.device in ("cuda", "xpu", "mps") and hasattr(inputs, "to"):
                 inputs = inputs.to(self.device)
 
             with torch.no_grad():
@@ -816,6 +950,11 @@ class ProReasoningEngine:
 
     def _format_prompt_with_history(self, prompt: str, history: Optional[List[Dict[str, str]]] = None) -> str:
         """Packs previous conversational turns within context window with dynamic RAM pressure scaling."""
+        from core.context_memory import is_studio_status
+        controller = getattr(self, "controller_backend", None)
+        if getattr(controller, "runtime", None) in {"eagle4", "qwen4_server"}:
+            from core.full_context_hardening import structured_server_prompt
+            return structured_server_prompt(controller, prompt, history)
         max_context_tokens = get_auto_context_window_size()
 
         # Real-time memory pressure guard for context window:
@@ -848,6 +987,8 @@ class ProReasoningEngine:
             try:
                 msgs = []
                 for turn in (history or []):
+                    if is_studio_status(turn):
+                        continue
                     r = turn.get("role", "user")
                     c = turn.get("content", "").strip()
                     if c and "weights are not" not in c and "Click '⬇️" not in c:
@@ -864,6 +1005,8 @@ class ProReasoningEngine:
         retained_turns = []
         curr_chars = 0
         for item in reversed(history[:-1]):
+            if is_studio_status(item):
+                continue
             role = item.get("role", "user")
             content = item.get("content", "").strip()
             # Prevent poisoning model with previous warning messages
@@ -978,6 +1121,41 @@ class ProReasoningEngine:
             result["score"] = max(0.0, min(100.0, float(score)))
         return result
 
+    def _review_recurrently(self, backend, path, kind, prompt, passes):
+        from types import SimpleNamespace
+        from core.inference_fork import inference_cycle
+        from core.media_depth_policy import (
+            current_media_cancellation, record_media_execution, validated_media_report,
+        )
+        cancelled = current_media_cancellation()
+        event = SimpleNamespace(is_set=cancelled) if cancelled is not None else None
+        runtime = str(getattr(backend, "runtime", "") or "").lower()
+        native = backend is not None and (backend is getattr(self, "gguf_backend", None)
+                  or backend is getattr(self, "bitnet_backend", None)
+                  or runtime in {"gguf", "prism_gguf", "prism_speculative", "bitnet", "strata"})
+        with inference_cycle(self, cancel_event=event):
+            if native:
+                from core.recurrent_depth import recurrent_depth_scope
+                from core.recurrent_depth_native import native_media_review_request
+                evidence = {}
+                with (native_media_review_request(),
+                      recurrent_depth_scope(self, passes, cancelled=cancelled, report=evidence) as target):
+                    hook = getattr(target, "review_media_input", None)
+                    if not callable(hook):
+                        return {"perception_available": False,
+                                "reason": "The selected native recurrent runtime has no media inspection entry point."}
+                    result = hook(path=path, kind=kind, prompt=prompt)
+                if not isinstance(result, dict) or not result.get("perception_available"):
+                    raise RuntimeError("The selected native model did not confirm direct media perception")
+                result = {**result, "recurrent_depth": evidence}
+            else:
+                from core.recurrent_depth_review import review_python_media
+                result = review_python_media(self, backend, path, kind, prompt, passes, cancelled=cancelled)
+        evidence = validated_media_report(result.get("recurrent_depth"), passes)
+        result["recurrent_depth"] = evidence
+        record_media_execution(evidence, kind=kind + "-review")
+        return result
+
     def review_media_input(self, path: str, kind: str, prompt: str = "") -> Dict[str, Any]:
         """Delegate perception to the loaded controller itself, never a proxy grader."""
         kind = str(kind or "").lower()
@@ -996,6 +1174,11 @@ class ProReasoningEngine:
             backend = self.mlx_backend
         elif self.active_backend in ("torch", "cuda"):
             backend = self.model
+
+        from core.media_depth_policy import current_media_passes
+        passes = current_media_passes()
+        if passes > 1:
+            return self._review_recurrently(backend, path, kind, prompt, passes)
 
         hook = getattr(backend, "review_media_input", None) if backend is not None else None
         if callable(hook):
@@ -1026,14 +1209,15 @@ class ProReasoningEngine:
         from core.lossless_speed_control import cancel_before_request
         if cancel_before_request(self, cancel_event):
             return
-        if (getattr(self.controller_backend, "runtime", None) in {"strata", "tensorfold_mlx"}
+        if (getattr(self.controller_backend, "runtime", None) in {"strata", "tensorfold_mlx", "npu_text"}
                 and not getattr(self.controller_backend, "is_loaded", False)):
-            name = "Strata" if self.controller_backend.runtime == "strata" else "TensorFold"
+            name = {"strata": "Strata", "tensorfold_mlx": "TensorFold", "npu_text": "vendor NPU export"}[self.controller_backend.runtime]
             raise RuntimeError(f"Load the {name} model before generating text.")
         if (getattr(self.gguf_backend, "runtime", None) == "prism_speculative"
                 and not getattr(self.gguf_backend, "is_loaded", False)):
             raise RuntimeError("Load the selected native runtime before generating text.")
         formatted_prompt = self._format_prompt_with_history(prompt, history)
+        from core.bonsai_sampling import scoped_sampling_kwargs
 
         def _boundary_options(owner):
             import inspect
@@ -1049,7 +1233,10 @@ class ProReasoningEngine:
         # 0. Specialized controller streaming
         if self.controller_backend and getattr(self.controller_backend, "is_loaded", False):
             has_yielded = False
-            is_sidecar = getattr(self.controller_backend, "runtime", None) in {"strata", "tensorfold_mlx"}
+            runtime = getattr(self.controller_backend, "runtime", None)
+            if runtime in {"eagle4", "qwen4_server"}:
+                self.controller_backend.context_budget_tokens = getattr(self, "_context_budget_tokens", None)
+            is_sidecar = runtime in {"strata", "tensorfold_mlx", "eagle4", "qwen4_server", "npu_text"}
             cancel_options = {"cancelled": cancel_event.is_set} if is_sidecar and cancel_event is not None else {}
             stream = self.controller_backend.stream_generate_tokens(
                 prompt=formatted_prompt,
@@ -1077,7 +1264,8 @@ class ProReasoningEngine:
             has_yielded = False
             stream = self.mlx_backend.stream_generate_tokens(
                 prompt=formatted_prompt, max_tokens=self.settings.max_new_tokens,
-                temperature=temperature, top_p=top_p
+                temperature=temperature, top_p=top_p,
+                **scoped_sampling_kwargs(self.mlx_backend),
             )
             try:
                 for token in stream:
@@ -1103,6 +1291,7 @@ class ProReasoningEngine:
                 top_p=top_p,
                 **cancel_options,
                 **_boundary_options(self.gguf_backend),
+                **scoped_sampling_kwargs(self.gguf_backend),
             )
             try:
                 for token in stream:
@@ -1141,7 +1330,7 @@ class ProReasoningEngine:
         if self.model is not None and self.tokenizer is not None:
             from core.transformers_stream import stream_transformers
             inputs = self.tokenizer(formatted_prompt, return_tensors="pt")
-            if self.device in ("cuda", "mps") and hasattr(inputs, "to"):
+            if self.device in ("cuda", "xpu", "mps") and hasattr(inputs, "to"):
                 inputs = inputs.to(self.device)
             options = {"max_new_tokens": self.settings.max_new_tokens,
                        "num_return_sequences": 1, "do_sample": True,
@@ -1174,12 +1363,13 @@ class ProReasoningEngine:
         from core.lossless_speed_control import cancel_before_request
         if cancel_before_request(self, cancel_event):
             return []
-        if (getattr(self.controller_backend, "runtime", None) in {"strata", "tensorfold_mlx"}
+        if (getattr(self.controller_backend, "runtime", None) in {"strata", "tensorfold_mlx", "npu_text"}
                 and not getattr(self.controller_backend, "is_loaded", False)):
-            name = "Strata" if self.controller_backend.runtime == "strata" else "TensorFold"
+            name = {"strata": "Strata", "tensorfold_mlx": "TensorFold", "npu_text": "vendor NPU export"}[self.controller_backend.runtime]
             raise RuntimeError(f"Load the {name} model before generating text.")
         formatted_prompt = self._format_prompt_with_history(prompt, history)
         ladder = temperatures if temperatures is not None else get_ladder_temperatures(branch_count)
+        from core.bonsai_sampling import scoped_sampling_kwargs, scoped_top_p
 
         def _progress_kwargs(backend):
             if progress_callback is None:
@@ -1222,7 +1412,7 @@ class ProReasoningEngine:
 
         # 0. Architecture-specific controller inference
         if self.controller_backend and getattr(self.controller_backend, "is_loaded", False):
-            is_sidecar = getattr(self.controller_backend, "runtime", None) in {"strata", "tensorfold_mlx"}
+            is_sidecar = getattr(self.controller_backend, "runtime", None) in {"strata", "tensorfold_mlx", "npu_text"}
             cancel_options = _cancel_kwargs(self.controller_backend)
             branches = self.controller_backend.generate_branches(
                 prompt=formatted_prompt,
@@ -1246,7 +1436,8 @@ class ProReasoningEngine:
                 branch_count=branch_count,
                 max_tokens=self.settings.max_new_tokens,
                 temperature=ladder if len(ladder) == branch_count else self.settings.search_temperature,
-                top_p=self.settings.search_top_p,
+                top_p=scoped_top_p(self.mlx_backend, self.settings.search_top_p),
+                **scoped_sampling_kwargs(self.mlx_backend),
                 **_progress_kwargs(self.mlx_backend),
                 **_tool_stop_kwargs(self.mlx_backend),
                 **_cancel_kwargs(self.mlx_backend),
@@ -1265,7 +1456,8 @@ class ProReasoningEngine:
                 branch_count=branch_count,
                 max_tokens=self.settings.max_new_tokens,
                 temperature=ladder if len(ladder) == branch_count else self.settings.search_temperature,
-                top_p=self.settings.search_top_p,
+                top_p=scoped_top_p(self.gguf_backend, self.settings.search_top_p),
+                **scoped_sampling_kwargs(self.gguf_backend),
                 **cancel_options,
                 **_progress_kwargs(self.gguf_backend),
                 **_tool_stop_kwargs(self.gguf_backend),
@@ -1297,7 +1489,7 @@ class ProReasoningEngine:
             try:
                 import torch
                 inputs = self.tokenizer(formatted_prompt, return_tensors="pt")
-                if self.device in ("cuda", "mps") and hasattr(inputs, "to"):
+                if self.device in ("cuda", "xpu", "mps") and hasattr(inputs, "to"):
                     inputs = inputs.to(self.device)
 
                 branches = []
@@ -1336,6 +1528,13 @@ class ProReasoningEngine:
                         progress_callback(b_idx + 1, branch_count, count, None)
                 return branches
             except Exception as e:
+                if getattr(self, "_best_work_inference_read_only", False):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return []
+                    if not getattr(self.settings, "use_mock", False):
+                        # A failed real Pro decoder is not a mock response.
+                        # Retain the ordinary-chat fallback outside this guard.
+                        raise
                 pass
 
         # 5. Fallback or Mock Generation
@@ -1445,7 +1644,7 @@ class ProReasoningEngine:
         temp_ladder = [temperature] if temperature is not None else get_ladder_temperatures(branch_count)
         winning_temp = temp_ladder[0]
         controller = self.controller_backend
-        is_sidecar = getattr(controller, "runtime", None) in {"strata", "tensorfold_mlx"}
+        is_sidecar = getattr(controller, "runtime", None) in {"strata", "tensorfold_mlx", "npu_text"}
         branch_options = {"cancel_event": cancel_event} if cancel_event is not None else {}
         if progress_callback is not None:
             branch_options['progress_callback'] = progress_callback
@@ -1466,7 +1665,17 @@ class ProReasoningEngine:
         best_work_selector = getattr(self, "_best_work_select_candidates", None)
         # Path 1: Instant Single-Pass Mode
         if branch_count == 1 and not has_tests and not callable(best_work_selector):
-            candidates = self.generate_parallel_branches(prompt, branch_count=1, history=history, temperatures=temp_ladder, **branch_options)
+            from core.bonsai_sampling import active_bonsai_owner, desktop_defaults, desktop_single_sampling
+            profile = (desktop_defaults(self, self._format_prompt_with_history(prompt, history))
+                       if active_bonsai_owner(self) is not None else None)
+            if profile is not None:
+                if temperature is not None:
+                    profile["temperature"] = temperature
+                temp_ladder = [profile["temperature"]]
+                winning_temp = temp_ladder[0]
+            with desktop_single_sampling(profile):
+                candidates = self.generate_parallel_branches(prompt, branch_count=1, history=history,
+                                                             temperatures=temp_ladder, **branch_options)
             if generation_cancelled():
                 return cancelled_result(candidates)
             if not candidates:
@@ -1500,25 +1709,44 @@ class ProReasoningEngine:
         if callable(best_work_selector):
             from core.generation_metrics import RequestMetrics, observe_generations
             from core.inference_fork import inference_cycle, inference_fork
+            from core.recurrent_depth import recurrent_depth_scope
             initial_work = RequestMetrics()
+            depth_report = {}
             # Share weights, isolate working context. This includes losing
             # originals as well as every revision and temporary judge call.
-            with inference_cycle(self, cancel_event=cancel_event), inference_fork(self):
-                with observe_generations(initial_work.update):
-                    candidates = self.generate_parallel_branches(
-                        prompt, branch_count=branch_count, history=history,
-                        temperatures=temp_ladder, **branch_options)
-                if generation_cancelled():
-                    return cancelled_result(candidates)
-                try:
+            # Freeze the routed B before the temperature policy appends its
+            # extra candidate. Revisions/merges still get B internal steps
+            # when their ordinary generation call requests just one candidate.
+            candidates = []
+            try:
+                with (inference_cycle(self, cancel_event=cancel_event),
+                      recurrent_depth_scope(self, branch_count,
+                          cancelled=cancel_event.is_set if cancel_event is not None else None,
+                          report=depth_report) as recurrent_backend,
+                      inference_fork(self)):
+                    if is_native and recurrent_backend is not None:
+                        native = recurrent_backend
+                        telemetry = native.get_speculative_telemetry
+                    elif is_sidecar and recurrent_backend is not None:
+                        controller = recurrent_backend
+                    with observe_generations(initial_work.update):
+                        candidates = self.generate_parallel_branches(
+                            prompt, branch_count=branch_count, history=history,
+                            temperatures=temp_ladder, **branch_options)
+                    if generation_cancelled():
+                        return cancelled_result(candidates)
                     candidates, selected_index, selection_metadata = best_work_selector(
                         prompt=prompt, history=history, candidates=candidates,
                         temperatures=temp_ladder, cancel_event=cancel_event,
                         generation_usage={key: initial_work.snapshot()[key] for key in ("invocations", "tokens")})
-                except InterruptedError:
-                    if cancel_event is None or not cancel_event.is_set():
-                        raise
-                    return cancelled_result(candidates)
+                    if is_native and recurrent_backend is not None:
+                        pro_telemetry = recurrent_backend.get_speculative_telemetry()
+                        telemetry = lambda: dict(pro_telemetry)
+            except InterruptedError:
+                if cancel_event is None or not cancel_event.is_set():
+                    raise
+                return cancelled_result(candidates)
+            selection_metadata["recurrent_depth"] = dict(depth_report)
         else:
             candidates = self.generate_parallel_branches(prompt, branch_count=branch_count, history=history, temperatures=temp_ladder, **branch_options)
         if generation_cancelled():

@@ -84,7 +84,29 @@ def install_gui_generation_cap(module=None) -> None:
                 backend.context_budget_tokens = selected
         return selected
 
+    def _show_server_context(self):
+        selected = getattr(self, "models_config", {}).get(getattr(self, "active_tab_id", None), {})
+        if selected.get("eagle4_server"):
+            name, runtime = "EAGLE-4", "eagle4"
+        elif selected.get("qwen4_server"):
+            name, runtime = "Qwen4", "qwen4_server"
+        else:
+            return False
+        engine = getattr(self, "engine", None)
+        backend = getattr(engine, "controller_backend", None)
+        limit = (getattr(backend, "n_ctx", None)
+                 if getattr(backend, "runtime", None) == runtime and getattr(backend, "is_loaded", False) else None)
+        verified = type(limit) is int and limit > 0
+        if getattr(self, "generation_cap_var", None) is not None:
+            self.generation_cap_var.set(str(limit) if verified else "Server")
+        message = (f"{name} connection limit: {limit:,} tokens." if verified
+                   else f"Connect to verify the {name} server's context limit.")
+        _set_reason(self, message + " Server-managed; this control does not change its limit or train weights.")
+        return True
+
     def _refresh_context_model_note(self) -> None:
+        if _show_server_context(self):
+            return
         context = _current_context(self)
         variable = getattr(self, "generation_cap_var", None)
         if variable is not None:
@@ -103,6 +125,8 @@ def install_gui_generation_cap(module=None) -> None:
             )
 
     def _apply_context(self, event=None):
+        if _show_server_context(self):
+            return "break" if event is not None else None
         from core.local_api_ui import api_serving
         if api_serving(self):
             self.generation_cap_var.set(str(_current_context(self)))
@@ -243,6 +267,8 @@ def install_gui_generation_cap(module=None) -> None:
     def set_generating_with_cap_reason(self, generating: bool):
         result = original_set_generating(self, generating)
         if not generating:
+            if _show_server_context(self):
+                return result
             if _strata_selected(self):
                 _refresh_context_model_note(self)
                 return result
@@ -279,7 +305,7 @@ def install_gui_generation_cap(module=None) -> None:
         result = original_process(self, full_msg, user_prompt, *args, **kwargs)
         if not owns_request():
             return result
-        backend = (None if getattr(getattr(engine, "controller_backend", None), "runtime", None) == "strata"
+        backend = (None if getattr(getattr(engine, "controller_backend", None), "runtime", None) in {"strata", "eagle4", "qwen4_server"}
                    else getattr(engine, "mlx_backend", None))
 
         try:

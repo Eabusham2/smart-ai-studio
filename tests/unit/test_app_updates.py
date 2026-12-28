@@ -350,3 +350,62 @@ class AppUpdateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class IncrementalUpdateTests(unittest.TestCase):
+    setUp = AppUpdateTests.setUp
+    fixture = AppUpdateTests.fixture
+    def incremental_fixture(self):
+        from core.package_delta import inventory, create_delta
+        import shutil
+        fixture=self.fixture()
+        old=fixture.install
+        # Create a realistically large unchanged native component and a small code change.
+        runtime=fixture.code/'runtime/python/bin/python3'
+        runtime.parent.mkdir(parents=True)
+        runtime.write_bytes(os.urandom(32000))
+        runtime.chmod(0o755)
+        (fixture.code/'bootstrap_runtime.py').write_text('# old bootstrap')
+        (fixture.code/'core').mkdir()
+        (fixture.code/'core/example.py').write_text('# old code')
+        target=Path(self.directory.name)/'new'
+        shutil.copytree(old,target,ignore=shutil.ignore_patterns('data'))
+        clean=Path(self.directory.name)/'base'
+        shutil.copytree(target,clean)
+        new_code=target/fixture.code_relative
+        (new_code/updates.BUILD_FILE).write_bytes(encoded(dict(fixture.old_build,commit=NEW)))
+        (new_code/'core/example.py').write_text('# new code')
+        full=io.BytesIO()
+        with zipfile.ZipFile(full,'w',zipfile.ZIP_DEFLATED) as z:
+            for path in target.rglob('*'):
+                if path.is_file():
+                    z.write(path,fixture.root_name+'/'+path.relative_to(target).as_posix())
+        fixture.archive_bytes=full.getvalue()
+        fixture.assets[:]=[a for a in fixture.assets if a['name']!=fixture.archive]
+        fixture.rows[:]=[a for a in fixture.rows if a['name']!=fixture.archive]
+        fixture.add_asset(fixture.archive,fixture.archive_bytes)
+        delta=Path(self.directory.name)/'incremental.zip'
+        create_delta(inventory(clean,fixture.target,fixture.kind,OLD),inventory(target,fixture.target,fixture.kind,NEW),target,delta)
+        name=f'SmartAI-{fixture.target}-{fixture.kind}-from-{OLD}.delta.zip'
+        fixture.add_asset(name,delta.read_bytes())
+        fixture.receipt['files']=list(fixture.rows)
+        fixture.receipt['incremental']=[{'base_commit':OLD,'package_kind':fixture.kind,'name':name}]
+        fixture.rewrite_receipt()
+        return fixture,name,runtime
+
+    def test_incremental_download_keeps_unchanged_runtime_without_fetching_full(self):
+        fixture,name,runtime=self.incremental_fixture()
+        release=fixture.client.check().release
+        self.assertEqual(release.total_bytes,len(fixture.responses[fixture.url(name)]))
+        prepared=fixture.client.prepare(release)
+        self.assertNotIn(fixture.url(fixture.archive),fixture.opened)
+        self.assertEqual((prepared.staged_root/fixture.code_relative/'runtime/python/bin/python3').read_bytes(),runtime.read_bytes())
+        self.assertEqual((fixture.code/'data/memory.db').read_bytes(),b'user memories')
+
+    def test_incremental_mismatch_falls_back_to_verified_full(self):
+        fixture,name,runtime=self.incremental_fixture()
+        release=fixture.client.check().release
+        runtime.write_bytes(b'modified')
+        prepared=fixture.client.prepare(release)
+        self.assertIn(fixture.url(fixture.archive),fixture.opened)
+        self.assertEqual((prepared.staged_root/fixture.code_relative/'core/example.py').read_text(),'# new code')
+        self.assertEqual(runtime.read_bytes(),b'modified')

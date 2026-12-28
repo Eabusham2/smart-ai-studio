@@ -4,6 +4,13 @@ Studio includes nine execution optimizations, with capability checks at the poin
 
 The tests use synthetic tokenizers, cache arrays, HTTP responses, process handles, tiny synthetic neural fixtures, and an integer-only C++ fixture. CI also checks the patched native server on Linux CPU and macOS Metal and launches the pinned Bonsai 2.5 publisher executable with `--help`. **These checks do not load pretrained model weights and do not establish measured target-model output parity or a speed gain on a particular GPU.** Unsupported configurations report incompatibility; throughput depends on workload, cache hits, memory, and draft acceptance.
 
+## Separate EAGLE-4 paths
+
+[EAGLE-4](eagle4-acceleration.md) adds an opt-in native `eagle4_gguf` mode and a
+separate SGLang server connection. Neither changes the nine controls below, their
+defaults, or existing MTP and DFlash2 model-pair checks. Each new path requires its
+own compatible engine and exact target/draft pair; neither is an MLX port.
+
 ## Bonsai 2.5 defaults
 
 The default main and CRACK presets are now [Bonsai 2.5 with MTP v2](bonsai25-models.md).

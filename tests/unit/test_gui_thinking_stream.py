@@ -414,7 +414,9 @@ def test_actual_gui_generation_pipeline_uses_incremental_renderer_and_keeps_reop
         assert "first thought" not in visible(app.chat_stream)
         turn = app.chat_history[app.active_tab_id][-1]
         assert turn["content"] == "Final answer."
-        assert turn["display_thoughts"] == [{"offset": 0, "text": "first thought"}]
+        assert turn["display_thoughts"][0]["offset"] == 0
+        assert turn["display_thoughts"][0]["text"] == "first thought"
+        assert turn["display_thoughts"][0]["duration_s"] >= 0
         app._show_transcript_page()
         restored = next(tid for tid, thought in app.thinking_cache.items() if thought == "first thought")
         app._on_toggle_thinking_dropdown(restored)
@@ -451,3 +453,53 @@ def test_failed_generation_finishes_reasoning_and_keeps_its_reopenable_toggle(tm
         assert "reasoning before failure" not in visible(app.chat_stream)
     finally:
         root.destroy()
+
+
+def test_worker_thought_duration_survives_archive_and_unknown_never_says_zero(tmp_path):
+    from core.gui_thinking import ThinkingTiming, completed_display_segments, thought_title, transcript_payload
+    from core.context_memory import ChatArchive
+    from core.chat_paging import transcript_page
+    timer=ThinkingTiming(True)
+    timer.feed("some", 2.0)
+    timer.feed(" thought</think>", 4.25)
+    timer.feed("Answer", 9.0)
+    timer.feed("", 9.0, final=True)
+    segments=completed_display_segments("some thought</think>Answer", starts_in_thought=True)
+    durations=timer.durations(segments)
+    assert durations == [4.25]
+    arc=ChatArchive(tmp_path / "time.sqlite", "tab")
+    arc.append(transcript_payload(segments, thought_durations=durations))
+    assert transcript_page(arc).turns[0]["display_thoughts"][0]["duration_s"] == 4.25
+    assert thought_title(None) == "Thought (time unavailable)"
+    assert thought_title(.02) == "Thought for <0.1s"
+    assert thought_title(4.25).startswith("Thought for 4.")
+
+
+def test_collapsed_thought_adds_no_blank_line_before_answer(ui):
+    app, stream, _scroll = ui
+    renderer = ThinkingStream(app)
+    renderer.feed("<think>hidden</think>Exact answer.", .1)
+    live = visible(stream)
+    assert live.endswith("\nExact answer.")
+    assert not live.endswith("\n\nExact answer.")
+    stream.delete("1.0", "end")
+    render_segments(app, [(True, "hidden"), (False, "Exact answer.")], existing_ids=renderer.ids)
+    assert visible(stream).endswith("\nExact answer.")
+    assert not visible(stream).endswith("\n\nExact answer.")
+
+
+def test_live_round_corrections_preserve_visible_plain_and_implicit_thought(ui):
+    from core.gui_thinking import reasoning_round_start, REASONING_ROUND_END
+    app, stream, _scroll = ui
+    renderer = ThinkingStream(app, starts_in_thought=True)
+    renderer.feed("")
+    renderer.feed(reasoning_round_start(True) + "Unmarked plain." + REASONING_ROUND_END, .1)
+    assert visible(stream) == "Unmarked plain."
+    assert not renderer.ids
+    renderer.feed("\nTool result.\n")
+    renderer.feed(reasoning_round_start(False) + "Implicit secret", .2)
+    renderer.feed("</think>Exact answer." + REASONING_ROUND_END, .3)
+    assert "Implicit secret" not in visible(stream)
+    assert "Unmarked plain.\nTool result.\n" in visible(stream)
+    assert visible(stream).endswith("Exact answer.")
+    assert len(renderer.ids) == 1

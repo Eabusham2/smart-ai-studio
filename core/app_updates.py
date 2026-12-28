@@ -59,9 +59,14 @@ class ReleaseUpdate:
     archive_name: str
     archive_sha256: str
     downloads: tuple[Download, ...]
+    incremental: Download | None = None
 
     @property
     def total_bytes(self) -> int:
+        return self.incremental.size if self.incremental else self.full_bytes
+
+    @property
+    def full_bytes(self) -> int:
         return sum(part.size for part in self.downloads)
 
 
@@ -304,9 +309,25 @@ class AppUpdater:
                     raise UpdateError("The release's split package is incomplete or inconsistent.")
                 downloads_list.append(_verified_download(by_name[name], row, tag))
             downloads, archive_hash = tuple(downloads_list), manifest["sha256"].lower()
+        incremental = None
+        # Optional verified patch. Older clients still see the full archive;
+        # an incompatible or missing patch never prevents a normal update.
+        options = receipt.get("incremental", [])
+        expected_delta = f"SmartAI-{target}-{kind}-from-{current.lower()}.delta.zip"
+        if isinstance(options, list):
+            matches = [row for row in options if isinstance(row, dict)
+                       and row.get("base_commit") == current.lower()
+                       and row.get("package_kind") == kind and row.get("name") == expected_delta]
+            if len(matches) == 1 and expected_delta in recorded and expected_delta in by_name:
+                try:
+                    candidate = _verified_download(by_name[expected_delta], recorded[expected_delta], tag)
+                    if candidate.size < sum(part.size for part in downloads):
+                        incremental = candidate
+                except UpdateError:
+                    pass
         update = ReleaseUpdate(tag, commit, "https://github.com/" + REPOSITORY + "/releases/tag/" + urllib.parse.quote(tag, safe=""),
-                               target, kind, archive_name, archive_hash, downloads)
-        if update.total_bytes > MAX_ARCHIVE_BYTES:
+                               target, kind, archive_name, archive_hash, downloads, incremental)
+        if update.full_bytes > MAX_ARCHIVE_BYTES:
             raise UpdateError("The update package exceeds the supported size.")
         return UpdateCheck("available", f"Update available: {tag} ({commit[:12]}).", update)
 
@@ -344,6 +365,49 @@ class AppUpdater:
             (staging / _STAGING_RECORD).write_text(json.dumps({
                 "repository": REPOSITORY, "commit": release.commit,
             }), encoding="utf-8")
+            if release.incremental is not None:
+                from core.package_delta import DeltaError, reconstruct
+                part = release.incremental
+                delta = staging / part.name
+                try:
+                    digest = hashlib.sha256()
+                    received = 0
+                    with self._open(part.url) as response, delta.open("xb") as output:
+                        while block := response.read(min(1024 * 1024, part.size - received + 1)):
+                            received += len(block)
+                            if received > part.size:
+                                raise UpdateError("Incremental download exceeded its verified size.")
+                            digest.update(block)
+                            output.write(block)
+                            progress("Downloading incremental update", received, part.size)
+                    if received != part.size or digest.hexdigest() != part.sha256:
+                        raise UpdateError("Incremental download failed SHA-256 verification.")
+                    progress("Reconstructing and verifying the complete app", received, part.size)
+                    root_name = self.install_root.name
+                    unpacked = staging / "unpacked"
+                    unpacked.mkdir()
+                    staged_root = reconstruct(delta, self.install_root, unpacked / root_name,
+                                              release.target, release.package_kind,
+                                              str(self.build["commit"]).lower(), release.commit)
+                    self._validate_staged(staged_root, release)
+                    if release.target.startswith("macOS-"):
+                        import subprocess
+                        subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(staged_root)],
+                                       check=True, capture_output=True, timeout=120)
+                    delta.unlink()
+                    progress("Update ready to install", received, part.size)
+                    return PreparedUpdate(release, staging, staged_root)
+                except (DeltaError, UpdateError, OSError, RuntimeError, ValueError) as exc:
+                    shutil.rmtree(staging / "unpacked", ignore_errors=True)
+                    delta.unlink(missing_ok=True)
+                    progress("Incremental update unavailable; downloading verified full package", 0, release.full_bytes)
+                except Exception:
+                    # A signature verifier failure must never install the delta.
+                    shutil.rmtree(staging / "unpacked", ignore_errors=True)
+                    delta.unlink(missing_ok=True)
+                    progress("Incremental verification failed; downloading full package", 0, release.full_bytes)
+            if shutil.disk_usage(parent).free < release.full_bytes + 128 * 1024**2:
+                raise UpdateError("There is not enough free space to download the full update.")
             archive = staging / release.archive_name
             full_hash = hashlib.sha256()
             completed = 0
@@ -361,32 +425,35 @@ class AppUpdater:
                             output.write(block)
                             digest.update(block)
                             full_hash.update(block)
-                            progress("Downloading update", completed + received, release.total_bytes)
+                            progress("Downloading update", completed + received, release.full_bytes)
                     if received != part.size or digest.hexdigest() != part.sha256:
                         raise UpdateError("The update download was incomplete or failed SHA-256 verification. Your installed app is unchanged.")
                     completed += received
             if full_hash.hexdigest() != release.archive_sha256:
                 raise UpdateError("The assembled update failed SHA-256 verification.")
-            progress("Verifying and unpacking update", completed, release.total_bytes)
+            progress("Verifying and unpacking update", completed, release.full_bytes)
             staged_root = extract_update(archive, staging / "unpacked", release.target)
-            new_code = staged_root / self.code_relative
-            identity = _read_build(new_code / BUILD_FILE)
-            for key, expected in (("repository", REPOSITORY), ("commit", release.commit), ("target", release.target), ("package_kind", release.package_kind)):
-                if identity.get(key) != expected:
-                    raise UpdateError("The downloaded app's build identity does not match the verified release.")
-            if identity.get("schema") != 1:
-                raise UpdateError("The downloaded app has unsupported build information.")
-            if not (new_code / "bootstrap_runtime.py").is_file():
-                raise UpdateError("The downloaded app has no supported launcher.")
-            runtime = new_code / ("runtime/python/python.exe" if release.target.startswith("Windows-") else "runtime/python/bin/python3")
-            if not runtime.is_file():
-                raise UpdateError("The downloaded app is missing its Python runtime.")
+            self._validate_staged(staged_root, release)
             archive.unlink()
-            progress("Update ready to install", completed, release.total_bytes)
+            progress("Update ready to install", completed, release.full_bytes)
             return PreparedUpdate(release, staging, staged_root)
         except Exception:
             shutil.rmtree(staging, ignore_errors=True)
             raise
+
+    def _validate_staged(self, staged_root: Path, release: ReleaseUpdate):
+        new_code = staged_root / self.code_relative
+        identity = _read_build(new_code / BUILD_FILE)
+        for key, expected in (("repository", REPOSITORY), ("commit", release.commit), ("target", release.target), ("package_kind", release.package_kind)):
+            if identity.get(key) != expected:
+                raise UpdateError("The downloaded app's build identity does not match the verified release.")
+        if identity.get("schema") != 1:
+            raise UpdateError("The downloaded app has unsupported build information.")
+        if not (new_code / "bootstrap_runtime.py").is_file():
+            raise UpdateError("The downloaded app has no supported launcher.")
+        runtime = new_code / ("runtime/python/python.exe" if release.target.startswith("Windows-") else "runtime/python/bin/python3")
+        if not runtime.is_file():
+            raise UpdateError("The downloaded app is missing its Python runtime.")
 
     def discard(self, prepared: PreparedUpdate) -> None:
         """Remove an abandoned download, never a live app or helper transaction."""

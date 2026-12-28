@@ -75,7 +75,7 @@ def test_verified_sidecar_is_loaded_and_passed_to_native_mtp_api(tmp_path, monke
     options = mtp.generation_kwargs()
     assert options["draft_model"]["target"] is target
     assert options["draft_kind"] == "mtp"
-    assert options["draft_block_size"] == 2
+    assert options["draft_block_size"] == 5
     mtp.configure(target, pack, info, mode="mtp", max_draft_tokens=3)
     assert mtp.generation_kwargs()["draft_block_size"] == 4
     assert mtp.telemetry()["speedup"] is None
@@ -141,7 +141,9 @@ def test_mlx_speed_configuration_ignores_saved_native_draft_path():
     assert result["speculation"]["mode"] == "mtp"
 
 
-def test_formatted_api_prompt_is_preserved_with_its_output_limit():
+def test_formatted_api_prompt_is_preserved_with_its_output_limit(monkeypatch):
+    # This model-free contract verifies prompt identity, not installed MLX stream initialization.
+    monkeypatch.setattr("core.mlx_thread_owner._bind_mlx_generation_streams", lambda: None)
     from core.mlx_engine import MLXReasoningBackend
     class Formatted(str):
         _smartai_formatted_chat = True
@@ -177,6 +179,7 @@ def test_native_target_verified_mtp_launch_preserves_selected_model_projector_an
     assert command[command.index("-m") + 1] == backend.model_path
     assert command[command.index("--mmproj") + 1] == backend.mmproj_path
     assert command[command.index("--spec-type") + 1] == "draft-mtp"
+    assert command[command.index("--spec-draft-n-max") + 1] == "4"
     assert command[command.index("-c") + 1] == "32768"
     assert command[command.index("-np") + 1] == "1"
     assert backend.get_speculative_telemetry()["runtime_contract"] == PUBLISHER_CONTRACT
@@ -225,6 +228,7 @@ def test_model_load_keeps_legacy_native_paths_out_of_bonsai25(tmp_path, monkeypa
     engine.settings = SimpleNamespace(use_mock=False, auto_download=False, learning_implementation="legacy")
     engine.lossless_speed_options = {
         "enabled": enabled, "speculative_mode": mode, "max_draft_tokens": 3,
+        "bonsai_kv_precision": "q8_0",
         "speculative_server_path": str(tmp_path / "old-server"),
         "draft_model_path": str(tmp_path / "old-dflash.gguf"),
         "speculative_runtime_receipt_path": str(tmp_path / "old-receipt.json"),
@@ -251,10 +255,12 @@ def test_model_load_keeps_legacy_native_paths_out_of_bonsai25(tmp_path, monkeypa
     if bonsai25:
         assert isinstance(backend, Bonsai25ReasoningBackend)
         assert backend._managed_server is True
+        assert backend.kv_cache_precision == "q8_0"
         assert backend.draft_model_path is None
         assert backend.runtime_receipt_path is None
     else:
         assert type(backend) is PrismSpeculativeReasoningBackend
+        assert not hasattr(backend, "kv_cache_precision")
         selected = resolved if included_runtime else engine.lossless_speed_options
         assert backend.server_path == selected["speculative_server_path"]
         assert backend.draft_model_path == engine.lossless_speed_options["draft_model_path"]
@@ -281,3 +287,202 @@ def test_snapshot_lookup_uses_exact_model_and_projector_revisions(monkeypatch, t
                       {"allow_patterns": selected, "required_files": selected}),
                      (info["mmproj_repo_id"], info["mmproj_repo_revision"],
                       {"allow_patterns": [info["mmproj_file"]], "required_files": [info["mmproj_file"]]})]
+
+
+@pytest.mark.parametrize("crack", [False, True])
+@pytest.mark.parametrize("apple", [False, True])
+def test_registry_overlay_preserves_each_bonsai_format_cache(tmp_path, monkeypatch, crack, apple):
+    from config.settings import MODEL_PRESETS
+    from core.hf_downloader import merge_model_artifact_selection, resolve_cached_model_path
+    from core.controller_runtime import resolve_gguf_artifacts
+    from core import hf_transfer
+    selected = bonsai_model_info(crack=crack, is_apple_silicon=apple)
+    preset = MODEL_PRESETS["model_2" if crack else "model_1"]
+    merged = merge_model_artifact_selection(preset, selected)
+    paths = {}
+    model = tmp_path / ("models--" + selected["repo_id"].replace("/", "--")) / "snapshots" / selected["repo_revision"]
+    model.mkdir(parents=True)
+    files = selected.get("download_required_files") or [selected["gguf_file"]]
+    for name in files:
+        target = model / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"fixture")
+    paths[selected["repo_id"]] = model
+    if not apple:
+        projector = tmp_path / ("models--" + selected["mmproj_repo_id"].replace("/", "--")) / "snapshots" / selected["mmproj_repo_revision"]
+        projector.mkdir(parents=True, exist_ok=True)
+        (projector / selected["mmproj_file"]).write_bytes(b"fixture")
+        paths[selected["mmproj_repo_id"]] = projector
+        assert not merged.get("download_required_files")
+    def snapshot(**kwargs):
+        assert kwargs["local_files_only"] is True
+        return str(paths[kwargs["repo_id"]])
+    monkeypatch.setattr(hf_transfer, "snapshot_download", snapshot)
+    assert resolve_cached_model_path(merged, explicit_path=selected["repo_id"]) == str(model)
+    if not apple:
+        weights, mmproj = resolve_gguf_artifacts(str(model), merged)
+        assert Path(weights) == model / selected["gguf_file"]
+        assert Path(mmproj) == projector / selected["mmproj_file"]
+        (projector / selected["mmproj_file"]).unlink()
+        with pytest.raises(RuntimeError, match="projector|missing required artifact files.*mmproj"):
+            resolve_gguf_artifacts(str(model), merged)
+
+
+def test_unexpected_worker_exit_reloads_up_to_three_times(tmp_path, monkeypatch):
+    backend = _native_backend(tmp_path, monkeypatch)
+    backend.is_loaded = True
+    backend._process = SimpleNamespace(poll=lambda: 19)
+    attempts = []
+
+    def restart(profile, cancelled, timeout):
+        attempts.append(dict(profile))
+        if len(attempts) < 3:
+            raise RuntimeError('fixture startup failed')
+        backend._process = SimpleNamespace(poll=lambda: None)
+        backend.is_loaded = True
+
+    monkeypatch.setattr(backend, '_restart_profile', restart)
+    backend.prepare_request()
+    assert len(attempts) == 3
+    assert backend.is_loaded and backend._process.poll() is None
+
+
+def test_unexpected_worker_exit_exhaustion_reports_actual_error(tmp_path, monkeypatch):
+    backend = _native_backend(tmp_path, monkeypatch)
+    backend.is_loaded = True
+    backend._process = SimpleNamespace(poll=lambda: 23)
+    attempts = []
+
+    def restart(*args):
+        attempts.append(1)
+        raise RuntimeError('fixture startup failed')
+
+    monkeypatch.setattr(backend, '_restart_profile', restart)
+    with pytest.raises(RuntimeError, match='3 automatic reload attempts.*fixture startup failed'):
+        backend.prepare_request()
+    assert len(attempts) == 3
+    assert not backend.is_loaded
+    with pytest.raises(RuntimeError, match='3 automatic reload attempts'):
+        backend.prepare_request()
+    assert len(attempts) == 3
+
+
+def test_intentional_unload_and_emergency_are_not_auto_reloaded(tmp_path, monkeypatch):
+    backend = _native_backend(tmp_path, monkeypatch)
+    monkeypatch.setattr(backend, '_restart_profile', lambda *args: pytest.fail('must not restart'))
+    with pytest.raises(RuntimeError, match='not running'):
+        backend.prepare_request()
+    backend.is_loaded = True
+    backend._process = SimpleNamespace(poll=lambda: 1)
+    backend._native_emergency_stop = True
+    with pytest.raises(RuntimeError, match='emergency'):
+        backend.prepare_request()
+
+
+def test_repeated_briefly_healthy_workers_share_three_attempt_budget(tmp_path, monkeypatch):
+    backend = _native_backend(tmp_path, monkeypatch)
+    backend.is_loaded = True
+    attempts = []
+    def restart(*args):
+        attempts.append(1)
+        backend._process = SimpleNamespace(poll=lambda: None)
+        backend.is_loaded = True
+    monkeypatch.setattr(backend, '_restart_profile', restart)
+    for _ in range(3):
+        backend._process = SimpleNamespace(poll=lambda: 7)
+        backend.prepare_request()
+    backend._process = SimpleNamespace(poll=lambda: 7)
+    with pytest.raises(RuntimeError, match='3 automatic reload attempts'):
+        backend.prepare_request()
+    assert len(attempts) == 3 and not backend.is_loaded
+
+
+def test_worker_recovery_cancel_is_not_retried(tmp_path, monkeypatch):
+    backend = _native_backend(tmp_path, monkeypatch)
+    backend.is_loaded = True
+    backend._process = SimpleNamespace(poll=lambda: 13)
+    attempts = []
+    def restart(*args):
+        attempts.append(1)
+        backend.cancel_generation()
+        raise RuntimeError('cancelled')
+    monkeypatch.setattr(backend, '_restart_profile', restart)
+    assert not backend.recover_dead_worker()
+    assert len(attempts) == 1
+
+
+def test_worker_crash_after_partial_output_is_not_replayed(tmp_path, monkeypatch):
+    from core.engines.prism_speculative_engine import PrismSpeculativeReasoningBackend
+    backend = _native_backend(tmp_path, monkeypatch)
+    backend.is_loaded = True
+    backend._process = SimpleNamespace(poll=lambda: None)
+    def stream(owner, *args, **kwargs):
+        yield 'partial content'
+        owner._process = SimpleNamespace(poll=lambda: 17)
+        raise RuntimeError('worker died')
+    monkeypatch.setattr(PrismSpeculativeReasoningBackend, 'stream_generate_tokens', stream)
+    monkeypatch.setattr(backend, '_restart_profile', lambda *a: pytest.fail('must not replay a partial answer'))
+    response = backend.stream_generate_tokens('prompt')
+    assert next(response) == 'partial content'
+    with pytest.raises(RuntimeError, match='worker died'):
+        next(response)
+
+
+def test_real_worker_exit_is_reloaded_and_health_proven(tmp_path, monkeypatch):
+    """Exercise actual process ownership, startup failures and loopback health."""
+    backend = _native_backend(tmp_path, monkeypatch)
+    backend.preflight()
+    launches = []
+    script = '''import http.server, sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(b'{"status":"ok"}')
+    def log_message(self, *args): pass
+http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()
+'''
+    def command(port):
+        launches.append(port)
+        if len(launches) in (2, 3):
+            return [sys.executable, '-c', 'raise SystemExit(31)']
+        return [sys.executable, '-c', script, str(port)]
+    monkeypatch.setattr(backend, '_build_command', command)
+    try:
+        backend._start_verified_server(lambda: False, startup_timeout=5)
+        initial = backend._process
+        initial.terminate()
+        initial.wait(timeout=5)
+        assert backend.worker_recovery_needed()
+        backend.prepare_request()
+        assert len(launches) == 4 and backend._process is not initial
+        assert backend._request('/health', timeout=2) == {'status': 'ok'}
+        assert len(backend.owned_process_ids()) == 1
+    finally:
+        backend.unload_model()
+    assert backend.owned_process_ids() == []
+
+def test_q8_requires_explicit_runtime_support(tmp_path, monkeypatch):
+    backend = _native_backend(tmp_path, monkeypatch)
+    backend.kv_cache_precision = "q8_0"
+    with pytest.raises(RuntimeError, match="does not support Q8"):
+        backend.preflight()
+    monkeypatch.setattr("core.engines.bonsai25_engine.subprocess.run", lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout="--spec-type draft-mtp --spec-draft-n-max --jinja --cache-type-k --cache-type-v --flash-attn q8_0 --spec-draft-type-k --spec-draft-type-v", stderr=""))
+    assert backend.preflight()["status"] == "ready"
+
+@pytest.mark.parametrize("server_variant", ["bin-win-sycl-compact-x64", "bin-win-sycl-x64", "bin-win-vulkan-x64", "bin-win-cuda-x64"])
+def test_gpu_native_weight_loading_applies_to_supported_bonsai_variants(tmp_path, monkeypatch, server_variant):
+    backend = _native_backend(tmp_path, monkeypatch)
+    backend.server_path = str(tmp_path / server_variant / "llama-server")
+    def probe(command, **kwargs):
+        return SimpleNamespace(returncode=0, stdout=(
+            "--spec-type draft-mtp --spec-draft-n-max --jinja --load-mode MODE\n- none: no special loading mode"
+            if command[-1] == "--help" else "SYCL0: Intel Arc GPU"), stderr="")
+    monkeypatch.setattr("core.engines.bonsai25_engine.subprocess.run", probe)
+    backend.preflight()
+    command = backend._build_command(9000)
+    assert command[command.index("--load-mode") + 1] == "none"
+    assert "--cache-type-k" in command and command[command.index("--cache-type-k") + 1] == "f16"
+    assert backend.get_speculative_telemetry()["weight_load_mode"] == "unmapped"

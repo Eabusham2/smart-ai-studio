@@ -116,7 +116,7 @@ def write_linux_downloader(manifest_path, output_dir, *, repository, tag,
     """
     manifest = json.loads(Path(manifest_path).read_text(encoding='utf-8'))
     archive = manifest.get('archive', '')
-    if not re.fullmatch(r'SmartAI-Linux-[A-Za-z0-9_]+-portable\.zip', archive):
+    if not re.fullmatch(r'SmartAI-Linux-[A-Za-z0-9_]+-(?:portable|Setup)\.zip', archive):
         raise ValueError('Unsafe or unsupported portable archive name')
     full_hash = manifest.get('sha256', '')
     if not re.fullmatch(r'[0-9a-f]{64}', full_hash):
@@ -153,7 +153,80 @@ def write_linux_downloader(manifest_path, output_dir, *, repository, tag,
     script = _SCRIPT
     for marker, value in replacements.items():
         script = script.replace(marker, value)
-    destination = Path(output_dir) / 'Download-SmartAI-Linux.sh'
+    destination = Path(output_dir) / ('Download-SmartAI-Linux-Setup.sh' if archive.endswith('-Setup.zip') else 'Download-SmartAI-Linux.sh')
+    if archive.endswith('-Setup.zip'):
+        script = script.replace('portable','Setup').replace('Portable','Setup').replace('Download-SmartAI-Linux.sh','Download-SmartAI-Linux-Setup.sh')
     destination.write_text(script, encoding='utf-8')
     destination.chmod(0o755)
+    return destination
+
+
+def write_windows_downloader(manifest_path, output_dir, *, repository, tag):
+    """Windows split-package helper; verifies every part and final ZIP."""
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    archive = manifest.get("archive", "")
+    if not re.fullmatch(r"SmartAI-Windows-x86_64-(?:portable|Setup)\.zip", archive):
+        raise ValueError("Unsafe Windows portable archive name")
+    checksum = manifest.get("sha256", "")
+    parts = manifest.get("parts")
+    if (not re.fullmatch(r"[0-9a-f]{64}", checksum)
+            or not isinstance(parts, list) or not 1 <= len(parts) <= 100):
+        raise ValueError("Invalid Windows portable manifest")
+    for index, item in enumerate(parts):
+        if (not isinstance(item, dict) or item.get("name") != f"{archive}.part{index:03d}"
+                or type(item.get("size")) is not int or item["size"] <= 0
+                or not re.fullmatch(r"[0-9a-f]{64}", item.get("sha256", ""))):
+            raise ValueError("Invalid Windows portable part")
+    if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+            or any(part in (".", "..") for part in repository.split("/"))
+            or not isinstance(tag, str) or not re.fullmatch(r"[A-Za-z0-9_.+-]+", tag)):
+        raise ValueError("Invalid release location")
+    base = f"https://github.com/{repository}/releases/download/{quote(tag, safe='')}"
+    metadata = json.dumps({"archive": archive, "sha256": checksum,
+                           "parts": [{key: part[key] for key in ("name", "size", "sha256")} for part in parts]},
+                          separators=(",", ":"))
+    script = r"""param([string]$OutputDir = $PSScriptRoot)
+$ErrorActionPreference = 'Stop'
+$base = '@@BASE@@'
+$manifest = '@@MANIFEST@@' | ConvertFrom-Json
+$root = [IO.Path]::GetFullPath($OutputDir)
+[IO.Directory]::CreateDirectory($root) | Out-Null
+$destination = Join-Path $root $manifest.archive
+if (Test-Path -LiteralPath $destination) {
+    if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $manifest.sha256) {
+        throw 'Existing ZIP has a different checksum; refusing to overwrite it.'
+    }
+    Write-Host "Verified existing ZIP: $destination"
+    exit 0
+}
+$stage = Join-Path $root ('.smartai-download-' + [guid]::NewGuid().ToString('N'))
+[IO.Directory]::CreateDirectory($stage) | Out-Null
+try {
+    $assembled = Join-Path $stage $manifest.archive
+    $archiveStream = [IO.File]::Open($assembled, 'CreateNew', 'Write', 'None')
+    try {
+        foreach ($part in $manifest.parts) {
+            $file = Join-Path $stage $part.name
+            Invoke-WebRequest -Uri "$base/$($part.name)" -OutFile $file -UseBasicParsing
+            if ((Get-Item -LiteralPath $file).Length -ne $part.size -or
+                (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $part.sha256) {
+                throw "Checksum mismatch: $($part.name)"
+            }
+            $partStream = [IO.File]::OpenRead($file)
+            try { $partStream.CopyTo($archiveStream) } finally { $partStream.Dispose() }
+            [IO.File]::Delete($file)
+        }
+    } finally { $archiveStream.Dispose() }
+    if ((Get-FileHash -LiteralPath $assembled -Algorithm SHA256).Hash -ne $manifest.sha256) {
+        throw 'Assembled ZIP checksum mismatch.'
+    }
+    [IO.File]::Move($assembled, $destination)
+    Write-Host "Verified ZIP: $destination"
+} finally {
+    [IO.Directory]::Delete($stage, $true)
+}
+"""
+    script = script.replace("@@BASE@@", base).replace("@@MANIFEST@@", metadata)
+    destination = Path(output_dir) / ("Download-SmartAI-Windows-Setup.ps1" if archive.endswith("-Setup.zip") else "Download-SmartAI-Windows.ps1")
+    destination.write_text(script, encoding="utf-8")
     return destination

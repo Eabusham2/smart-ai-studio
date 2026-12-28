@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 import sys
 
 from core.speculative_runtime import normalize_speculative_mode, sha256_file
+from config.bonsai_models import BONSAI25_DEFAULT_DRAFT_TOKENS
 
 
 class MLXMTP:
@@ -19,10 +20,13 @@ class MLXMTP:
     def __init__(self):
         self.head = None
         self.requested_mode = "auto"
-        self.max_draft_tokens = 1
+        self.max_draft_tokens = BONSAI25_DEFAULT_DRAFT_TOKENS
         self.reason = "MTP is not configured."
 
     def configure(self, model, source, info, *, mode="auto", max_draft_tokens=None):
+        if str(mode).strip().lower() in {"eagle4", "eagle-4", "eagle4_gguf"}:
+            from core.eagle4_native_mlx import native_mlx_status
+            raise ValueError(native_mlx_status(info)["message"])
         requested = normalize_speculative_mode(mode)
         if max_draft_tokens is not None and (
                 type(max_draft_tokens) is not int or not 1 <= max_draft_tokens <= 64):
@@ -76,9 +80,9 @@ class MLXMTP:
                 raise RuntimeError("The publisher MTP loader returned no draft head")
             self.head = head
         self.requested_mode = requested
-        # Prism's verified example uses block size 2: one proposed token plus
-        # the target bonus token. Larger depths are explicitly selectable.
-        self.max_draft_tokens = max_draft_tokens or 1
+        # Studio shares its default depth across compatible Bonsai 2.5 MTP paths.
+        # MLX uses depth + one target bonus token; explicit user depth wins.
+        self.max_draft_tokens = max_draft_tokens or BONSAI25_DEFAULT_DRAFT_TOKENS
         self.reason = "Publisher MTP head loaded; target verification is active. Speed and hardware parity are unmeasured."
         return self.telemetry()
 

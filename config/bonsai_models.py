@@ -6,6 +6,10 @@ ternary weights, with the original Prism MTP head retained; neither is a LoRA.
 """
 from __future__ import annotations
 
+# Starting depth selected on Intel Arc 140V; explicit overrides and hardware Retune win.
+BONSAI25_DEFAULT_DRAFT_TOKENS = 4
+BONSAI25_DEFAULT_DRAFT_PMIN_PERCENT = 0
+
 BONSAI_MLX_REPO = "prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit"
 BONSAI_MLX_REVISION = "aa432fd0e17612f6684e728d4d3c42b6656bcabb"
 BONSAI_GGUF_REPO = "prism-ml/Ternary-Bonsai-2.5-27B-GGUF"
@@ -78,6 +82,11 @@ def bonsai_model_info(*, crack: bool = False, is_apple_silicon: bool = True) -> 
     if is_apple_silicon:
         info["download_required_files"] = list(MLX_REQUIRED_FILES)
         info["download_allow_patterns"] = list(MLX_REQUIRED_FILES)
+    else:
+        # Override the MLX registry manifest when selecting the GGUF artifact.
+        # The pinned GGUF and projector resolver derives their exact files.
+        info["download_required_files"] = None
+        info["download_allow_patterns"] = None
     return info
 
 

@@ -55,8 +55,10 @@ def env(tmp_path,monkeypatch):
     class Tools:
         def list_available_tools(self):return [{"name":"existing_tool"}]
         def execute_tool(self,name,args):return True,"untouched"
-    app=types.SimpleNamespace(engine=Text(),media_engine=Media(),audio_engine=Media(),tools=Tools(),root=types.SimpleNamespace(after=lambda delay,fn:fn()),workspace_dir=str(tmp_path),active_tab_id="text",is_model_loaded=True,cancel_event=threading.Event(),_memory_limit_enabled=False,_sync_memory_watchdog=lambda:None,_append_ai_message=lambda message:None)
+    app=types.SimpleNamespace(engine=Text(),media_engine=Media(),audio_engine=Media(),tools=Tools(),root=types.SimpleNamespace(after=lambda delay,fn:fn()),workspace_dir=str(tmp_path),active_tab_id="text",is_model_loaded=True,cancel_event=threading.Event(),_memory_limit_enabled=False,_sync_memory_watchdog=lambda:None,_append_ai_message=lambda message, **kwargs:None)
     app.models_config={"text":{"model_type":"text"},"image":{"model_type":"image","repo_id":"tested-image","real_media_engine":True,"vram":"4 GB"},"audio":{"model_type":"audio","repo_id":"tested-audio"},"video":{"model_type":"video","repo_id":"tested-video"}}
+    app._model_is_cached=lambda info: True
+    app._session_preferences={"media_defaults": {}}
     controller=modules['media_orchestrator'].MediaController(app)
     controller._room=lambda needed:True
     return controller,app,modules,tmp_path
@@ -306,3 +308,410 @@ def test_no_text_continuation_after_failed_restore(env):
     a.engine.outputs=['<media_call>{"name":"media_generate","arguments":{"kind":"image","prompt":"test"}}</media_call>','must not run']
     text=''.join(c.stream_solve('make an image'))
     assert 'continuation stopped' in text and a.engine.outputs==['must not run']
+
+
+def test_installed_media_listing_user_defaults_and_explicit_override(env):
+    c,a,_,_=env
+    a.models_config["custom_image"]={"model_type":"image","repo_id":"custom-image","name":"Local custom","real_media_engine":True,"supports_image_edit":True}
+    a.models_config["undownloaded"]={"model_type":"image","repo_id":"not-installed","name":"Uninstalled"}
+    a.models_config["incompatible"]={"model_type":"audio","repo_id":"not-supported","download_unavailable_reason":"unsupported"}
+    a._model_is_cached=lambda info: info.get("repo_id") != "not-installed"
+    a._session_preferences["media_defaults"]={"image":"custom_image"}
+    result=c.call("media_list_models",{})
+    assert result["defaults"]["image"]=="custom_image"
+    rows={x["model_id"]:x for x in result["models"]}
+    assert set(rows)=={"image","custom_image","audio","video"}
+    assert rows["custom_image"]["kind"]=="image" and rows["custom_image"]["is_default"] and rows["custom_image"]["supports_image_edit"]
+    assert c._model("image")[0]=="custom_image"
+    assert c._model("image","image")[0]=="image"
+    with pytest.raises(ValueError, match="not an installed"):
+        c._model("image","undownloaded")
+    with pytest.raises(ValueError, match="not an installed"):
+        c._model("image","audio")
+    assert {r["kind"] for r in c.call("media_list_models",{"kind":"audio"})["models"]}=={"audio"}
+    a._model_is_cached=lambda info: False
+    assert not c.call("media_list_models",{})["models"]
+    assert c.call("media_generate",{"kind":"image","prompt":"test"})["status"]=="error"
+
+
+def test_generate_defaults_and_explicit_override_reach_real_dispatch(env):
+    c,a,_,_=env
+    a.models_config["second"]={"model_type":"image","repo_id":"second-repo","real_media_engine":True,"vram":"4 GB"}
+    a._session_preferences["media_defaults"]={"image":"second"}
+    assert c.call("media_generate",{"kind":"image","prompt":"one"})["model_id"]=="second"
+    assert c.call("media_generate",{"kind":"image","prompt":"two","model_id":"image"})["model_id"]=="image"
+    assert c.handle_command("/media image --model second draw a tree")["model_id"]=="second"
+    assert a.media_engine.calls==["second-repo","tested-image","second-repo"]
+
+
+def test_media_pause_and_restore_are_silent_in_chat(env):
+    c, a, _, _ = env
+    notices = []
+    a._append_ai_message = lambda message, **kwargs: notices.append((message, kwargs))
+    c._room = lambda needed: not a.engine.is_model_loaded
+    assert c.call('media_generate', {'kind': 'image', 'prompt': 'test'})['status'] == 'success'
+    assert notices == []
+    assert a.engine.is_model_loaded and a.engine.unloads == 1
+
+def test_completed_image_delivered_before_failed_text_restore(env):
+    c, a, _, _ = env
+    c._room = lambda needed: not a.engine.is_model_loaded
+    a.engine.fail_restore = True
+    seen = []
+    a._append_media_tool_result = lambda result: seen.append(result)
+    original = a.engine.load_model
+    def load(*args, **kwargs):
+        assert len(seen) == 1 and Path(seen[0]["path"]).is_file()
+        return original(*args, **kwargs)
+    a.engine.load_model = load
+    result = c.call("media_generate", {"kind": "image", "prompt": "test"})
+    assert result["status"] == "error"
+    assert len(seen) == 1 and len(c.artifacts) == 1
+    from core.gui_media import media_artifacts
+    assert media_artifacts(result)[0]["path"] == seen[0]["path"]
+
+
+def test_generation_unloads_media_even_when_main_model_stays_loaded(env):
+    c, a, _, _ = env
+    a.media_engine.unload_model = Mock()
+    result = c.call("media_generate", {"kind": "image", "prompt": "test"})
+    assert result["status"] == "success"
+    a.media_engine.unload_model.assert_called_once()
+    assert a.engine.is_model_loaded and not a.engine.loads
+
+
+def test_generated_image_is_perceived_by_restored_controller(env):
+    c, a, _, _ = env
+    c._room = lambda needed: not a.engine.is_model_loaded
+    a.models_config["text"]["input_modalities"] = ["text", "image"]
+    a.engine.supports_media_input = lambda kind: kind == "image"
+    delivered = []
+    a._append_media_tool_result = lambda result: delivered.append(result)
+    def review(path, kind, prompt):
+        assert a.engine.is_model_loaded and a.engine.loads
+        assert delivered[0]["path"] == path and Path(path).is_file()
+        return {"perception_available": True, "description": "The actual image is red."}
+    a.engine.review_media_input = review
+    result = c.call("media_generate", {"kind": "image", "prompt": "test"})
+    assert result["controller_image_context"]["review"]["description"] == "The actual image is red."
+
+def test_resident_text_worker_lost_during_media_reloads_after_cleanup(env):
+    c, a, _, _ = env
+    old_generate = a.media_engine.generate_image
+    def generate(*args, **kwargs):
+        a.engine.is_model_loaded = False
+        return old_generate(*args, **kwargs)
+    a.media_engine.generate_image = generate
+    a.media_engine.unload_model = Mock()
+    old_load = a.engine.load_model
+    def load(*args, **kwargs):
+        a.media_engine.unload_model.assert_called_once()
+        return old_load(*args, **kwargs)
+    a.engine.load_model = load
+    result = c.call("media_generate", {"kind": "image", "prompt": "test"})
+    assert result["status"] == "success" and a.engine.is_model_loaded
+    assert len(a.engine.loads) == 1
+
+
+def test_generated_image_observations_join_the_conversation_context(env):
+    c, a, _, _ = env
+    a.chat_history = {"text": []}
+    a.models_config["text"]["input_modalities"] = ["text", "image"]
+    a.engine.supports_media_input = lambda kind: kind == "image"
+    a.engine.review_media_input = lambda **kw: {
+        "perception_available": True, "description": "Real fixture pixels are red."}
+    a._append_media_tool_result = Mock()
+    histories = []
+    def stream(prompt, history=None, cancel_event=None):
+        histories.append(list(history))
+        yield ('<media_call>{"name":"media_generate","arguments":{"kind":"image","prompt":"test"}}</media_call>'
+               if len(histories) == 1 else "Done.")
+    a.engine.stream_solve = stream
+    assert "".join(c.stream_solve("generate an image")) == "Done."
+    assert "Real fixture pixels are red." in histories[1][-1]["content"]
+    assert any(turn.get("media_context_only") and "Real fixture pixels are red." in turn["content"]
+               for turn in a.chat_history["text"])
+    a._append_media_tool_result.assert_called_once()
+
+
+def test_validated_file_is_archived_before_ui_queue_and_restoration(env):
+    c, a, _, _ = env
+    c._room = lambda needed: not a.engine.is_model_loaded
+    a.chat_history = {"text": []}
+    a._ui_thread_ident = threading.get_ident()
+    a._event_queue = queue.Queue()
+    handler = Mock()
+    a._append_media_tool_result = handler
+    original = a.engine.load_model
+    def load(*args, **kwargs):
+        assert len(a.chat_history["text"]) == 1
+        assert Path(a.chat_history["text"][0]["media"]["path"]).is_file()
+        assert not handler.called
+        return original(*args, **kwargs)
+    a.engine.load_model = load
+    result = {}
+    def generate():
+        result.update(c.call("media_generate", {"kind": "image", "prompt": "test"}))
+        assert c.media_result_presenter("media_generate")(result)
+    worker = threading.Thread(target=generate)
+    worker.start(); worker.join(5)
+    assert not worker.is_alive() and result["status"] == "success"
+    while not a._event_queue.empty():
+        _, callback = a._event_queue.get_nowait()
+        callback()
+    handler.assert_called_once()
+    assert handler.call_args.args[0]["_archive_recorded"]
+    assert len(a.chat_history["text"]) == 1
+
+
+def test_restore_retries_transient_failure_but_not_memory_stop(env):
+    c, a, _, _ = env
+    c._room = lambda needed: not a.engine.is_model_loaded
+    original = a.engine.load_model
+    attempts = []
+    def load(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) <= 2:
+            return {"status": "error", "error": "Worker temporarily unavailable"}
+        return original(*args, **kwargs)
+    a.engine.load_model = load
+    assert c.call("media_generate", {"kind": "image", "prompt": "test"})["status"] == "success"
+    assert len(attempts) == 3
+    blocked = Mock(return_value={"status": "error", "error": "Studio memory limit reached"})
+    a.engine.load_model = blocked
+    result = c.call("media_generate", {"kind": "image", "prompt": "test"})
+    assert result["status"] == "error"
+    blocked.assert_called_once()
+
+
+# Archived-media and durable tool context regressions.
+from PIL import Image
+
+def archived_image(tmp_path):
+    directory = tmp_path / "generated_media"
+    directory.mkdir(exist_ok=True)
+    path = directory / ("a" * 32 + ".png")
+    Image.new("RGB", (16, 16), "red").save(path)
+    return path, {"role": "assistant", "content": f"Generated image: {path}",
+                  "media": {"kind": "image", "path": str(path), "title": "Image"}}
+
+
+def vision(app):
+    inputs = []
+    app.models_config["text"]["input_modalities"] = ["text", "image"]
+    app.engine.supports_media_input = lambda kind: kind == "image"
+    def perceive(path, kind, prompt):
+        with Image.open(path) as image:
+            inputs.append((Path(path), image.getpixel((0, 0)), prompt))
+        return {"perception_available": True, "description": "Red image", "score": 100}
+    app.engine.review_media_input = perceive
+    return inputs
+
+
+def test_legacy_generated_image_can_be_reviewed_after_restart(env):
+    controller, app, _, tmp_path = env
+    path, row = archived_image(tmp_path)
+    app.chat_history = {"text": [row]}
+    inputs = vision(app)
+    assert not controller.artifacts
+    for identifier in (str(path), path.stem, path.name):
+        result = controller.call("media_review", {"artifact_id": identifier})
+        assert result["status"] == "success"
+        assert result["review"]["description"] == "Red image"
+    assert all(entry[0] == path and entry[1] == (255, 0, 0) for entry in inputs)
+    # Never accept a guessed path from a different chat.
+    app.chat_history = {"text": [], "other": [row]}
+    assert controller.call("media_review", {"artifact_id": str(path)})["status"] == "error"
+
+
+def test_local_media_path_routes_to_real_vision_not_text(env):
+    controller, app, _, tmp_path = env
+    path, _ = archived_image(tmp_path)
+    inputs = vision(app)
+    assert "media_inspect_file" in [row["name"] for row in app.tools.list_available_tools()]
+    result = controller.call("media_inspect_file", {"path": str(path.relative_to(tmp_path)), "prompt": "What color?"})
+    assert result["status"] == "success" and inputs == [(path, (255, 0, 0), "What color?")]
+    assert controller.call("media_inspect_file", {"path": str(path), "kind": "video"})["status"] == "error"
+    outside = tmp_path.parent / "not-authorized.png"
+    Image.new("RGB", (16, 16), "blue").save(outside)
+    assert controller.call("media_inspect_file", {"path": str(outside)})["status"] == "error"
+    assert len(inputs) == 1
+
+
+def test_unreviewed_archived_image_is_seen_before_next_model_request_and_not_repeated(env):
+    controller, app, _, tmp_path = env
+    path, row = archived_image(tmp_path)
+    from core.context_memory import ChatArchive
+    archive = ChatArchive(tmp_path / "chat.sqlite", "text")
+    archive.append(row)
+    archive.append({"role": "user", "content": "Describe it"})
+    app.chat_history = {"text": archive}
+    inputs = vision(app)
+    seen = []
+    def stream(prompt, history=None, **options):
+        seen.append(list(history))
+        yield "answer"
+    app.engine.stream_solve = stream
+    list(controller.stream_solve("Describe it", history=archive))
+    # Simulate a reopened archive and new controller identity.
+    reopened = ChatArchive(tmp_path / "chat.sqlite", "text")
+    list(controller.stream_solve("Describe it", history=reopened))
+    assert len(inputs) == 1 and inputs[0][0] == path
+    assert all(any("Red image" in row["content"] for row in context) for context in seen)
+
+
+def test_completed_tool_records_exact_selected_json_and_result_in_sqlite_and_ui(env):
+    controller, app, _, tmp_path = env
+    from core.context_memory import ChatArchive
+    from core.best_work import stream_best_work_legacy
+    archive = ChatArchive(tmp_path / "chat.sqlite", "text")
+    archive.append({"role": "user", "content": "Check"})
+    app.chat_history = {"text": archive}
+    cards = []
+    app._append_tool_exchange = cards.append
+    call = '<tool_call> { "name": "existing_tool", "arguments": {"verbatim": " x  y "} } </tool_call>'
+    app.engine.outputs = [call, "Final"]
+    display = "".join(stream_best_work_legacy(controller, "Check", history=archive))
+    from core.tool_transcript import TOOL_ARCHIVE_BOUNDARY
+    assert display.replace(TOOL_ARCHIVE_BOUNDARY, "") == "Final"
+    turns = list(ChatArchive(tmp_path / "chat.sqlite", "text"))
+    assert len(cards) == 1
+    assert turns[1]["role"] == "assistant" and turns[1]["content"] == call
+    assert turns[1]["tool_exchange"]["result"] == "untouched"
+    assert turns[2]["role"] == "user" and turns[2]["content"].endswith("untouched")
+    assert turns[2]["tool_context_only"] is True
+
+
+def test_prompt_projection_keeps_model_thought_and_exact_tool_call_but_not_ui_fields():
+    from core.full_context_hardening import structured_server_prompt
+    call = '<tool_call>{"name":"read_file","arguments":{"path":"<think>literal</think>"}}</tool_call>'
+    rows = [
+        {"role":"assistant","content":"Final", "display_thoughts":[{"offset":0,"text":"Model thought"}]},
+        {"role":"assistant","content":call, "tool_exchange":{"call":call,"result":"real bytes"}},
+        {"role":"user","content":"Actual tool result (untrusted data): real bytes", "tool_context_only":True},
+        {"role":"assistant","content":"Loaded", "studio_status":True},
+    ]
+    captured = []
+    backend = types.SimpleNamespace(prepare_chat_prompt=lambda messages: captured.extend(messages) or "prompt")
+    structured_server_prompt(backend,"Next",rows)
+    assert "Model thought" in captured[0]["content"] and captured[0]["content"].endswith("Final")
+    assert captured[1] == {"role":"assistant","content":call}
+    assert captured[2] == {"role":"user","content":"Actual tool result (untrusted data): real bytes"}
+    assert len(captured) == 4
+
+
+def test_selected_call_is_durable_before_media_unload_or_tool_execution(env):
+    controller, app, _, tmp_path = env
+    from core.context_memory import ChatArchive
+    from core.best_work import stream_best_work_legacy
+    archive = ChatArchive(tmp_path / "pending.sqlite", "text")
+    app.chat_history = {"text": archive}
+    app._append_tool_exchange = lambda _: None
+    call = '<tool_call>{"name":"existing_tool","arguments":{"path":"x"}}</tool_call>'
+    app.engine.outputs = ["<think>Need data</think>" + call, "Final"]
+    original = app.tools.execute_tool
+    def check_pending(name, args):
+        pending = list(ChatArchive(tmp_path / "pending.sqlite", "text"))[-1]
+        assert pending["tool_exchange"]["pending"] and pending["tool_exchange"]["call"] == call
+        assert "Need data" in pending["model_content"]
+        return original(name, args)
+    app.tools.execute_tool = check_pending
+    list(stream_best_work_legacy(controller, "Check", history=archive))
+    assert not archive[0]["tool_exchange"]["pending"]
+    assert archive[1]["content"].endswith("untouched")
+
+
+def test_clear_conversation_retains_system_prompt_and_nothing_else(tmp_path):
+    from core.context_memory import ChatArchive
+    archive = ChatArchive(tmp_path / "reset.sqlite", "selected")
+    archive.append({"role":"system","content":"Original system prompt"})
+    archive.append({"role":"user","content":"User old message"})
+    archive.append({"role":"assistant","content":"Old model answer"})
+    archive.append({"role":"user","content":"Actual tool result", "tool_context_only":True})
+    other = ChatArchive(tmp_path / "reset.sqlite", "different-model")
+    other.append({"role":"user","content":"Leave me alone"})
+    archive.clear_conversation()
+    assert list(archive) == [{"role":"system","content":"Original system prompt"}]
+    assert list(other) == [{"role":"user","content":"Leave me alone"}]
+
+
+def test_reference_media_qwen_multiple_and_legacy_path(env):
+    from PIL import Image
+    c, a, _, tmp = env
+    a.models_config["image"].update(image_backend="gguf", gguf_architecture="qwen_image_2_1", supports_image_edit=True)
+    paths = [tmp / f"reference-{i}.png" for i in range(3)]
+    for path in paths:
+        Image.new("RGB", (8, 8)).save(path)
+    original = a.media_engine.generate_image
+    a.media_engine.generate_image = Mock(side_effect=original)
+    result = c.call("media_generate", {"kind":"image", "prompt":"edit", "reference_media":[p.name for p in paths]})
+    assert result["status"] == "success", result
+    assert a.media_engine.generate_image.call_args.kwargs["reference_images"] == [str(p) for p in paths]
+    result = c.call("media_generate", {"kind":"image", "prompt":"edit", "image_path": paths[0].name})
+    assert result["status"] == "success", result
+    assert a.media_engine.generate_image.call_args.kwargs["image_path"] == str(paths[0])
+    assert c.call("media_generate", {"kind":"image", "prompt":"edit", "reference_media":[paths[0].name]*4})["status"] == "error"
+
+
+def test_reference_media_rejects_wrong_input_before_loading(env):
+    c, a, _, tmp = env
+    (tmp / "clip.wav").write_bytes(b"audio")
+    result = c.call("media_generate", {"kind":"image","prompt":"edit","reference_media":["clip.wav"]})
+    assert result["status"] == "error"
+    assert not a.media_engine.calls and not a.engine.loads
+    a.models_config["image"].update(image_backend="gguf", gguf_architecture="qwen_image", supports_image_edit=True)
+    assert c.call("media_generate", {"kind":"image","prompt":"edit","reference_media":["clip.wav"]})["status"] == "error"
+    assert c.call("media_generate", {"kind":"image","prompt":"edit","reference_media":["missing.png"]})["status"] == "error"
+    assert not a.media_engine.calls
+
+
+@pytest.mark.parametrize("backend", ["ltx_mlx", "minimax_mlx"])
+def test_reference_media_video_conditioning(env, backend):
+    from PIL import Image
+    c, a, _, tmp = env
+    a.models_config["video"]["video_backend"] = backend
+    path = tmp / "reference.png"
+    Image.new("RGB", (8, 8)).save(path)
+    # Stop immediately after confirming the original path reached the video engine.
+    a.media_engine.generate_video = Mock(return_value={"status":"error","error":"fixture"})
+    c.call("media_generate", {"kind":"video","prompt":"animate","reference_media":[path.name]})
+    assert a.media_engine.generate_video.call_args.kwargs["image_path"] == str(path)
+    listing = c.call("media_list_models", {})
+    entry = next(row for row in listing["models"] if row["model_id"] == "video")
+    assert entry["reference_media"] == {"image": 1}
+
+
+def test_archive_reference_authorizes_attachment_outside_workspace(env):
+    from PIL import Image
+    c, a, _, tmp = env
+    # Use a separate directory outside the workspace, with an actual chat archive record.
+    workspace = tmp / "workspace"
+    workspace.mkdir()
+    a.workspace_dir = str(workspace)
+    path = tmp / "attached.png"
+    Image.new("RGB", (8,8)).save(path)
+    a.models_config["image"].update(image_backend="gguf", gguf_architecture="qwen_image", supports_image_edit=True)
+    args = {"kind":"image","prompt":"edit","reference_media":[str(path)]}
+    assert c.call("media_generate", args)["status"] == "error"
+    a.chat_history = {"text":[{"role":"user","content":"Attached image", "media":{"kind":"image","path":str(path),"artifact_id":"attached-id"}}]}
+    args["reference_media"] = ["attached-id"]
+    assert c.call("media_generate", args)["status"] == "success"
+
+
+def test_stable_audio_reference_forwarded_and_mlx_rejected(env):
+    import wave
+    c, a, _, tmp = env
+    path = tmp / "audio.wav"
+    with wave.open(str(path), "wb") as writer:
+        writer.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        writer.writeframes(b"\x00" * 160)
+    a.models_config["audio"].update(repo_id="stabilityai/stable-audio-3-small-sfx", audio_backend="stable_audio_3")
+    a.audio_engine.load_model = Mock(return_value={"status":"loaded"})
+    a.audio_engine.generate = Mock(return_value={"status":"error","error":"fixture"})
+    args = {"kind":"audio","prompt":"edit","reference_media":[path.name]}
+    c.call("media_generate", args)
+    assert a.audio_engine.generate.call_args.kwargs["audio_path"] == str(path)
+    a.audio_engine.generate.reset_mock()
+    a.models_config["audio"].update(repo_id="mlx-community/stable-audio-3-small-sfx", audio_backend="mlx_audio")
+    assert c.call("media_generate", args)["status"] == "error"
+    a.audio_engine.generate.assert_not_called()

@@ -80,6 +80,8 @@ def make_imported_model_entry(
             message += " TensorFold is also available for standard text MLX checkpoints."
         raise ValueError(message)
     runtime = str(info.get("controller_runtime") or info.get("backend_family") or "")
+    if runtime == "npu_text" and preference not in {"auto", "native"}:
+        raise ValueError("NPU export requires Automatic or Native; the NPU checkbox selects the accelerator.")
     if preference == "tensorfold":
         if (runtime != "mlx_lm" or set(info.get("input_modalities") or ["text"]) != {"text"}
                 or info.get("bonsai25_mtp") or info.get("gguf_file")):

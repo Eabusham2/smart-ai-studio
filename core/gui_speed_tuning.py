@@ -39,6 +39,16 @@ def format_speed_status(result: Any) -> str:
     selected = selected if isinstance(selected, dict) else {}
     rate = positive(selected.get("decode_tokens_per_second"))
     prefix = "Saved profile · " if result.get("cached") is True else ""
+    # Native Bonsai profiles may cover only the fully measured subset of flags.
+    # The saved message includes exact candidate coverage, retained across loads.
+    if any(str(key).startswith("bonsai_") for key in (result.get("settings") or {})):
+        if result.get("status") in {"improved", "baseline"}:
+            gain = positive(result.get("gain_pct"))
+            measured = f" · +{gain:.1f}% synthetic speed" if gain is not None and result.get("status") == "improved" else ""
+            if rate is not None:
+                measured += f" · {rate:.3g} tok/s decode"
+            return prefix + message + measured
+        return message
     if result.get("status") == "improved":
         gain = positive(result.get("gain_pct"))
         if gain is None:
@@ -115,7 +125,7 @@ def speed_busy_reason(app: Any) -> str:
         "_model_unload_in_progress", "_model_unload_pending", "_strata_unload_pending", "_native_unload_pending",
     )):
         return "Wait for model unloading to finish before tuning."
-    if getattr(app, "is_generating", False):
+    if getattr(app, "is_generating", False) or getattr(getattr(app, "agent_runtime", None), "busy", False):
         return "Finish the current chat or learning task before tuning."
     if getattr(getattr(app, "multimodal", None), "busy", False):
         return "Finish the current media task before tuning."
@@ -160,6 +170,9 @@ def install_gui_speed_tuning(module=None) -> None:
             float(getattr(self, "_memory_limit_gb", 0.0) or 0.0)
             if getattr(self, "_memory_limit_enabled", False) else None
         )
+        backend = getattr(self.engine, "gguf_backend", None)
+        if getattr(backend, "publisher_chat_template", False):
+            backend.speed_memory_limit_gb = self.engine.speed_memory_limit_gb
 
     def _save_preference(self) -> None:
         try:
@@ -279,6 +292,13 @@ def install_gui_speed_tuning(module=None) -> None:
                     self._speed_ui_running = False
                     self.auto_speed_var.set(True)
                     if isinstance(value, dict):
+                        if value.get("model_loaded") is False and getattr(self, "is_model_loaded", False):
+                            self.is_model_loaded = False
+                            self._sync_memory_watchdog(force_stop=True)
+                            self._update_model_action_buttons()
+                            self._update_input_lock_state()
+                            if hasattr(self, "lbl_model_status"):
+                                self.lbl_model_status.configure(text="○ Model unloaded during Retune", fg=self.C["accent_yellow"])
                         _status(self, format_speed_status(value))
                         if value.get("status") not in {"busy", "cancelled", "failed", "error"}:
                             _save_preference(self)
@@ -429,7 +449,10 @@ def install_gui_speed_tuning(module=None) -> None:
                 _status(self, "Speed tuning is running. Cancel it or wait before using the model.")
                 return None
             _sync_memory_limit(self)
-            return method(self, *args, **kwargs)
+            result = method(self, *args, **kwargs)
+            if method.__name__ in {"_on_memory_limit_toggle", "_on_memory_limit_entry_commit"}:
+                _sync_memory_limit(self)
+            return result
         return guarded
 
     # Guard direct handlers too, so keyboard shortcuts and already-open menus

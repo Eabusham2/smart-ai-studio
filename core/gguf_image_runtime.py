@@ -30,10 +30,23 @@ SOURCE_ARCHIVES = (
     ("ggml", f"https://codeload.github.com/leejet/ggml/zip/{GGML_COMMIT}",
      "f2fd29587016cd3525ca25e3f5233ba03c504b723558d89b12913e7956d14f68"),
 )
+# Exact gitlink in the pinned stable-diffusion.cpp tree; only CUDA builds need it.
+CUTLASS_COMMIT = "ad7b2f5e84fcfa124cb02b91d5bd26d238c0459e"
+CUTLASS_SOURCE_ARCHIVE = (
+    "cutlass", f"https://codeload.github.com/NVIDIA/cutlass/zip/{CUTLASS_COMMIT}",
+    "89a26ca817ba8a6cc6b55fc7cb4bccaa7db91fe6a4433c2a655f52b4686cdee4",
+)
+
+
+def media_source_archives(backend):
+    return SOURCE_ARCHIVES + (CUTLASS_SOURCE_ARCHIVE,) if backend == "cuda" else SOURCE_ARCHIVES
+
+
 RECEIPT_NAME = "smartai-gguf-media.json"
 _PROCESSES = {}
 _PROCESS_LOCK = threading.Lock()
 _PROBED = set()
+_ACCELERATOR_BY_EXECUTABLE = {}
 _STEP = re.compile(r"(?:step\s*[:=]?\s*|\|\s*)(\d+)\s*/\s*(\d+)", re.IGNORECASE)
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
@@ -85,7 +98,7 @@ def _stop_process(process):
         process.wait(timeout=3)
 
 
-def run_gguf_media_command(command, *, cancel_event=None, progress_callback=None,
+def run_gguf_media_command(command, *, cancel_event=None, progress_callback=None, preview_poll=None,
                            cwd=None, label="Native media generation", timeout=None):
     """Run an owned native process, including cancellable video encoding.
 
@@ -96,6 +109,9 @@ def run_gguf_media_command(command, *, cancel_event=None, progress_callback=None
     _check_cancelled(cancel_event)
     command = [str(value) for value in command]
     env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    if Path(command[0]).parent.name in {"gguf-media-cuda", "recurrent-media-cuda"}:
+        from accelerator_runtime import cuda_runtime_env
+        env = cuda_runtime_env(Path(__file__).resolve().parents[1], env)
     if Path(command[0]).name in {"sd-cli", "sd-cli.exe"}:
         # This pin expects a single library in this override, not a directory.
         # Its normal discovery already searches beside the bundled executable.
@@ -125,6 +141,8 @@ def run_gguf_media_command(command, *, cancel_event=None, progress_callback=None
     try:
         while process.poll() is None or reader.is_alive() or not messages.empty():
             _check_cancelled(cancel_event)
+            if preview_poll is not None:
+                preview_poll()
             if deadline is not None and time.monotonic() > deadline:
                 raise RuntimeError(f"{label} exceeded its time limit.")
             try:
@@ -144,6 +162,8 @@ def run_gguf_media_command(command, *, cancel_event=None, progress_callback=None
             elif line and any(word in line.lower() for word in ("loading", "encoding", "decoding", "backend", "offload")):
                 _notify(progress_callback, progress, line)
         code = process.wait()
+        if preview_poll is not None:
+            preview_poll()
         _check_cancelled(cancel_event)
         output = "\n".join(tail)
         if code:
@@ -189,9 +209,9 @@ def validate_runtime_bundle(directory):
         raise RuntimeError("The bundled GGUF media runtime is missing or incomplete. Reinstall the current Studio package.") from error
     if (receipt.get("schema") != 1 or receipt.get("source_commit") != SD_CPP_COMMIT or
             receipt.get("ggml_commit") != GGML_COMMIT or
-            receipt.get("source_archives") != [list(item) for item in SOURCE_ARCHIVES] or
+            receipt.get("source_archives") != [list(item) for item in media_source_archives(receipt.get("backend"))] or
             receipt.get("platform") != platform.system() or receipt.get("machine") != _machine() or
-            receipt.get("native_probe") != "passed"):
+            receipt.get("native_probe") not in ({"passed", "compiled"} if receipt.get("backend") == "cuda" else {"passed"})):
         raise RuntimeError("The bundled GGUF media runtime does not match this Studio build or platform.")
     files = receipt.get("files")
     executable_name = "sd-cli.exe" if os.name == "nt" else "sd-cli"
@@ -225,23 +245,70 @@ def probe_sd_cpp_runtime(executable, *, cancel_event=None):
             raise RuntimeError(f"The native media executable is missing required support: {flag}")
     devices = run_gguf_media_command([executable, "--list-devices"], cancel_event=cancel_event,
                                      label="Native media device probe", timeout=60)
-    if not re.search(r"^(?:CPU|Metal|Vulkan|CUDA)[^\r\n]*\t", devices, re.IGNORECASE | re.MULTILINE):
+    if not re.search(r"^(?:CPU|Metal|Vulkan|CUDA|HIP|SYCL)[^\r\n]*\t", devices, re.IGNORECASE | re.MULTILINE):
         raise RuntimeError("The native media runtime could not initialize a usable compute backend.")
     return devices.strip()
 
 
+def hardware_gpu_names(devices, *, backend=None):
+    """Distinguish a real GPU from a Vulkan software CPU implementation."""
+    names = []
+    for line in devices.splitlines():
+        first = line.split("\t", 1)[0].strip()
+        if (re.fullmatch(r"(?:Metal|Vulkan|CUDA|HIP|SYCL)[a-zA-Z0-9_+-]*", first, re.I)
+                and not re.search(r"llvmpipe|lavapipe|swiftshader|software rasterizer|\bCPU\b", line, re.I)):
+            if backend is None or first.lower().startswith(backend.lower()):
+                names.append(first.lower())
+    return names
+
+
+def has_hardware_gpu(devices):
+    return bool(hardware_gpu_names(devices))
+
+
+def native_backend_arguments(executable):
+    device = _ACCELERATOR_BY_EXECUTABLE.get(str(Path(executable).absolute()))
+    return ["--backend", device] if device else []
+
+
 def ensure_sd_cpp_runtime(*, progress_callback=None, cancel_event=None, force_probe=False):
     _check_cancelled(cancel_event)
-    directory = Path(os.getenv("SMARTAI_GGUF_MEDIA_DIR") or
-                     Path(__file__).resolve().parents[1] / "runtime" / "gguf-media")
-    executable, receipt = validate_runtime_bundle(directory)
-    key = (str(executable.absolute()), receipt["files"][executable.name])
-    if force_probe or key not in _PROBED:
-        _notify(progress_callback, 0.01, "Checking the bundled native image/video runtime")
-        devices = probe_sd_cpp_runtime(executable, cancel_event=cancel_event)
-        _PROBED.add(key)
-        _notify(progress_callback, 0.02, "Native media devices: " + devices)
-    return executable
+    default = Path(__file__).resolve().parents[1] / "runtime"
+    explicit = os.getenv("SMARTAI_GGUF_MEDIA_DIR")
+    directory = Path(explicit) if explicit else default / "gguf-media"
+    accelerator = default / "gguf-media-gpu"
+    from accelerator_runtime import native_gpu_candidates
+    cuda = default / "gguf-media-cuda"
+    candidates = [directory] if explicit else native_gpu_candidates(cuda, accelerator, directory)
+    gpu_candidates = {cuda, accelerator}
+    for root in candidates:
+        # Do not hide package tampering behind CPU fallback. A valid GPU build
+        # may nevertheless have no hardware driver on a particular machine.
+        executable, receipt = validate_runtime_bundle(root)
+        key = (str(executable.absolute()), receipt["files"][executable.name])
+        try:
+            if force_probe or key not in _PROBED:
+                _notify(progress_callback, 0.01, "Checking the bundled native image/video runtime")
+                devices = probe_sd_cpp_runtime(executable, cancel_event=cancel_event)
+                if root in gpu_candidates and not hardware_gpu_names(devices, backend="cuda" if root == cuda else "vulkan"):
+                    _notify(progress_callback, 0.02, "No compatible hardware GPU reported; using the verified CPU bundle.")
+                    continue
+                names = hardware_gpu_names(devices, backend="cuda" if root == cuda else "vulkan" if root == accelerator else None)
+                if names:
+                    _ACCELERATOR_BY_EXECUTABLE[str(executable.absolute())] = names[0]
+                else:
+                    _ACCELERATOR_BY_EXECUTABLE.pop(str(executable.absolute()), None)
+                _PROBED.add(key)
+                _notify(progress_callback, 0.02, "Native media devices: " + devices)
+        except GGUFMediaCancelled:
+            raise
+        except RuntimeError as error:
+            if root not in gpu_candidates:
+                raise
+            _notify(progress_callback, 0.02, "GPU device unavailable; using the verified CPU bundle: " + str(error))
+            continue
+        return executable
+    raise RuntimeError("No usable native media runtime.")
 
 
 ensure_gguf_media_runtime = ensure_sd_cpp_runtime
@@ -303,7 +370,7 @@ def _qwen_omni_turbo_sigmas(steps, width, height):
 
 def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=1024, height=1024,
                         seed=0, reference_images=None, progress_callback=None,
-                        preview_callback=None, cancel_event=None):
+                        preview_callback=None, cancel_event=None, recurrent_passes=1):
     """Generate and decode real pixels, then atomically publish the result."""
     from PIL import Image
 
@@ -329,7 +396,11 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
     if len(references) > 3:
         raise ValueError("Qwen Image Edit accepts up to three reference images here.")
     components = _image_components(model_info)
-    executable = ensure_sd_cpp_runtime(progress_callback=progress_callback, cancel_event=cancel_event)
+    if recurrent_passes != 1:
+        from core import recurrent_depth_native_media
+        executable = recurrent_depth_native_media.ensure_runtime(cancel_event)
+    else:
+        executable = ensure_sd_cpp_runtime(progress_callback=progress_callback, cancel_event=cancel_event)
     destination = Path(output_path).absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
     formats = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}
@@ -348,7 +419,7 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
                    "--sampling-method", "euler_a" if architecture == "qwen_image" else "euler",
                    "--scheduler", "beta" if architecture == "qwen_image" else "discrete",
                    "--auto-fit", "on",
-                   "-o", generated]
+                   "-o", generated, *native_backend_arguments(executable)]
         if qwen_21:
             command.extend(["--sigmas", ",".join(format(value, ".10g") for value in
                                                   _qwen_omni_turbo_sigmas(steps, width, height)),
@@ -366,11 +437,24 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
             with Image.open(source) as image:
                 image.convert("RGBA" if qwen_21 else "RGB").save(converted, format="PNG")
             command.extend(["-r", converted])
+        if recurrent_passes != 1:
+            command, receipt = recurrent_depth_native_media.configure(command, recurrent_passes, work)
+        preview_poll = None
+        if preview_callback is not None:
+            from core.media_live_preview import ImageSnapshot
+            snapshot = work / "sampling-preview.png"
+            # The pinned native CLI computes real latent projections, including
+            # Qwen 2.1 RGB/alpha; no second diffusion or full VAE pass.
+            command.extend(["--preview", "proj", "--preview-path", snapshot, "--preview-interval", "1"])
+            preview_poll = ImageSnapshot(snapshot, preview_callback).poll
         _notify(progress_callback, 0.03, "Loading the selected GGUF image components")
         run_gguf_media_command(command, cancel_event=cancel_event,
+                               **({"preview_poll": preview_poll} if preview_poll else {}),
                                progress_callback=lambda value, text: _notify(progress_callback, 0.04 + value * 0.91, text),
                                label="GGUF image generation", timeout=None)
         _check_cancelled(cancel_event)
+        if recurrent_passes != 1:
+            depth = recurrent_depth_native_media.read_execution(receipt, architecture, recurrent_passes)
         if not generated.is_file() or generated.stat().st_size == 0:
             raise RuntimeError("The native image runtime exited without producing an image.")
         with Image.open(generated) as image:
@@ -386,7 +470,8 @@ def generate_gguf_image(model_info, prompt, output_path, *, steps=None, width=10
         prepared.replace(destination)
     _notify(progress_callback, 0.99, "Generated image decoded successfully")
     return {"status": "success", "path": str(destination), "backend": "gguf",
-            "repo_id": model_info.get("repo_id"), "runtime_commit": SD_CPP_COMMIT}
+            "repo_id": model_info.get("repo_id"), "runtime_commit": SD_CPP_COMMIT,
+            **({"recurrent_depth": depth} if recurrent_passes != 1 else {})}
 
 
 def main():

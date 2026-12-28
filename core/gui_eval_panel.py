@@ -461,6 +461,12 @@ def install_gui_eval_panel(module=None) -> None:
         if info is None:
             messagebox.showinfo("Text Models Only", "The evaluation suite is available only for text models.")
             return
+        if info.get("eagle4_server"):
+            messagebox.showinfo("Inference Only", "EAGLE-4 server connections cannot run this training evaluation. Select a trainable model.")
+            return
+        if info.get("qwen4_server"):
+            messagebox.showinfo("Inference Only", "Qwen4 server connections cannot run this training evaluation. Select a trainable model.")
+            return
         if info.get("controller_runtime") == "strata":
             messagebox.showinfo("Inference Only", "This evaluation suite includes weight training. Select a trainable model; the Strata integration supports text inference.")
             return
@@ -603,6 +609,12 @@ def install_gui_eval_panel(module=None) -> None:
         info = _active_text_info(self)
         if info is None:
             messagebox.showinfo("Text Models Only", "Select a text model to use the evaluation suite.")
+            return
+        if info.get("eagle4_server"):
+            messagebox.showinfo("Inference Only", "EAGLE-4 server connections cannot run this training evaluation. Select a trainable model.")
+            return
+        if info.get("qwen4_server"):
+            messagebox.showinfo("Inference Only", "Qwen4 server connections cannot run this training evaluation. Select a trainable model.")
             return
         if info.get("controller_runtime") == "strata":
             messagebox.showinfo("Inference Only", "This evaluation suite includes weight training. Select a trainable model; the Strata integration supports text inference.")

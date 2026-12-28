@@ -89,3 +89,24 @@ def test_queued_context_callbacks_cannot_mutate_replacement_model(harness_app):
     assert app._live_context_snapshot is None
     assert app.total_tokens_used == 33
     assert app.lbl_context.cget("text") == "replacement model context"
+
+
+def test_idle_bonsai_recovery_failure_is_reported_without_false_loaded_state(work_app):
+    app = work_app
+    app.is_model_loaded = True
+    app.is_generating = False
+    reports = []
+    app._append_ai_message = lambda text, **kwargs: reports.append((text, kwargs))
+    def recover(cancelled):
+        backend.is_loaded = False
+        raise RuntimeError('3 automatic reload attempts failed: fixture exit')
+    backend = SimpleNamespace(worker_recovery_needed=lambda: True, recover_dead_worker=recover, is_loaded=True)
+    app.engine.gguf_backend = backend
+    app.engine.active_backend = 'gguf'
+    app._maybe_recover_bonsai_worker()
+    # The worker posts back to the UI event queue, never touches Tk itself.
+    _event, finish = app._event_queue.get(timeout=3)
+    finish()
+    assert not app.is_model_loaded
+    assert len(reports) == 1 and '3 automatic reload attempts' in reports[0][0]
+    assert reports[0][1]['studio_status'] is True

@@ -10,6 +10,19 @@ output-cap authority.
 """
 from __future__ import annotations
 
+from core.context_memory import is_studio_status
+from core.tool_transcript import project_model_turn
+
+
+def structured_server_prompt(controller, prompt, history):
+    # The server owns its chat template. Never guess or wrap this a second time.
+    messages = [project_model_turn(turn)
+                for turn in (history or []) if not is_studio_status(turn)]
+    if (not messages or messages[-1].get("role") != "user"
+            or messages[-1].get("content") != prompt):
+        messages.append({"role": "user", "content": prompt})
+    return controller.prepare_chat_prompt(messages)
+
 
 def install(cls) -> None:
     if getattr(cls, "_full_context_hardening_installed", False):
@@ -17,13 +30,18 @@ def install(cls) -> None:
 
     def full_history_prompt(self, prompt, history=None):
         controller = getattr(self, "controller_backend", None)
-        if getattr(controller, "runtime", None) == "strata":
+        if getattr(controller, "runtime", None) in {"eagle4", "qwen4_server"}:
+            return structured_server_prompt(controller, prompt, history)
+        if (getattr(controller, "runtime", None) == "strata"
+                or (getattr(controller, "runtime", None) == "prism_speculative"
+                    and getattr(controller, "recurrent_source_runtime", None) == "strata"
+                    and callable(getattr(controller, "prepare_chat_prompt", None)))):
             # Strata owns the chat template. Preserve the structured conversation
             # before the legacy native-only whitespace/warning filters below.
-            # GUI-only collapsible reasoning is persisted with a transcript,
-            # but is never a model/API field. Preserve all real message fields.
-            messages = [{key: value for key, value in turn.items() if key != "display_thoughts"}
-                        for turn in (history or [])]
+            # Collapsible UI metadata stays local; the model's own prior
+            # reasoning and real tool content remain in the prompt.
+            messages = [project_model_turn(turn)
+                        for turn in (history or []) if not is_studio_status(turn)]
             if (not messages or messages[-1].get("role") != "user"
                     or messages[-1].get("content") != prompt):
                 messages.append({"role": "user", "content": prompt})
@@ -32,11 +50,18 @@ def install(cls) -> None:
         owners = {"mlx": "mlx_backend", "controller": "controller_backend",
                   "gguf": "gguf_backend", "bitnet": "bitnet_backend"}
         selected = getattr(self, owners.get(getattr(self, "active_backend", None), "mlx_backend"), None)
+        if getattr(selected, "publisher_chat_template", False) is True:
+            # Native Bonsai must receive its actual publisher template, including
+            # structured history and generation marker. Template failure is a
+            # real request error, never an excuse to guess raw ChatML.
+            return structured_server_prompt(selected, prompt, history)
         tok = getattr(selected, "tokenizer", None) or getattr(self, "tokenizer", None)
         messages = []
         for turn in (history or []):
+            if is_studio_status(turn):
+                continue
             role = str(turn.get("role", "user"))
-            content = str(turn.get("content", "")).strip()
+            content = str(project_model_turn(turn).get("content", "")).strip()
             if not content:
                 continue
             # Preserve the old protection against feeding product warning UI text back

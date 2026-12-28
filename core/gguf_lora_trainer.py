@@ -177,18 +177,8 @@ class GGUFLoRATrainer(LegacyCompletionTrainer):
         from core.transformers_placement import transformers_memory_limits
 
         budgets = transformers_memory_limits(torch, self.memory_limit_gb)
-        xpu = getattr(torch, "xpu", None)
-        if include_xpu and not torch.cuda.is_available() and xpu is not None and xpu.is_available():
-            # The pre-PR QLoRA loader let Accelerate place weights on Intel
-            # accelerators. Measure each device before admitting a training graph.
-            for index in range(xpu.device_count()):
-                try:
-                    free, total = xpu.mem_get_info(index)
-                except (AttributeError, RuntimeError, OSError):
-                    continue
-                usable = int(free) - max(1024**3, int(total * 0.10))
-                if usable >= 256 * 1024**2:
-                    budgets[f"xpu:{index}"] = usable
+        # The shared placement planner already measures Intel devices and
+        # deducts unified-memory reservations from the host budget.
         return budgets
 
     def _training_placement(self, source, *, legacy=None, hybrid=False):
@@ -222,7 +212,7 @@ class GGUFLoRATrainer(LegacyCompletionTrainer):
         for device in sorted(budgets, key=lambda d: d == "cpu"):
             available = budgets[device]
             resident = available > weight_bytes * 2 + 512 * 1024**2
-            if device in {"cpu", "mps"} and resident and not (legacy and extended_nf4):
+            if resident and (not extended_nf4 or device in {"cpu", "mps"} and not legacy):
                 return device, "resident"
             if available > required:
                 try:
@@ -307,9 +297,8 @@ class GGUFLoRATrainer(LegacyCompletionTrainer):
         if device == "auto":
             budgets = self._training_budgets(torch, self._legacy_training or hybrid)
             # Accelerate accepts integer indices for accelerator memory caps.
-            limits = {int(d.split(":")[1]) if isinstance(d, str) and d.startswith("xpu:") else d: size
-                      for d, size in budgets.items()}
-            options.update(device_map="auto", max_memory={**limits, "cpu": 0})
+            from core.transformers_placement import accelerate_memory_limits
+            options.update(device_map="auto", max_memory=accelerate_memory_limits({**budgets, "cpu": 0}))
         if self.training_mode == "nf4":
             options["quantization_config"] = BitsAndBytesConfig(
                 load_in_4bit=True, bnb_4bit_compute_dtype=torch.bfloat16,

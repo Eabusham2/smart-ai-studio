@@ -88,8 +88,8 @@ class SleepConsolidationDaemon:
                 self.tokenizer = run_hf_operation(lambda: AutoTokenizer.from_pretrained(model_path))
                 self.base_model = run_hf_operation(lambda: AutoModelForCausalLM.from_pretrained(
                     model_path,
-                    torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float16,
-                    device_map=self.device if torch.cuda.is_available() else None,
+                    torch_dtype=torch.float32 if self.device == "cpu" else torch.bfloat16,
+                    device_map={"": self.device},
                     low_cpu_mem_usage=True,
                     trust_remote_code=True
                 ))
@@ -269,7 +269,7 @@ class SleepConsolidationDaemon:
             for item in interleaved_batch:
                 text = f"<|im_start|>user\n{item['prompt']}<|im_end|>\n<|im_start|>assistant\n{item['completion']}<|im_end|>"
                 inputs = self.tokenizer(text, return_tensors="pt", truncation=True, max_length=1024)
-                if self.device in ("cuda", "mps"):
+                if self.device in ("cuda", "xpu", "mps"):
                     inputs = {k: v.to(self.device) for k, v in inputs.items() if hasattr(v, "to")}
 
                 self.optimizer.zero_grad()

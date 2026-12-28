@@ -888,6 +888,7 @@ class MLXReasoningBackend(_base.MLXReasoningBackend):
         progress_callback=None,
         stop_at_tool_boundary: bool = False,
         cancelled=None,
+        *, desktop_sampling=None,
     ):
         """Generate Pro branches without silent quality-reducing fallbacks."""
         if not self.is_mlx_available or self.model is None or (callable(cancelled) and cancelled()):
@@ -929,6 +930,9 @@ class MLXReasoningBackend(_base.MLXReasoningBackend):
 
                 def create_vlm_branch():
                     prefill_kwargs = self._speed_vlm_prefill_kwargs()
+                    sampling = dict(desktop_sampling or {})
+                    if "repeat_penalty" in sampling:
+                        sampling["repetition_penalty"] = sampling.pop("repeat_penalty")
                     return vlm_stream_generate(
                         self.model,
                         self.processor,
@@ -941,6 +945,7 @@ class MLXReasoningBackend(_base.MLXReasoningBackend):
                         **prepared_inputs,
                         **self._vlm_reuse_kwargs(prepared_prompt, prefill_kwargs, branches=True),
                         **(self._mtp.generation_kwargs() if getattr(self, "_mtp", None) is not None else {}),
+                        **sampling,
                     )
 
                 try:
@@ -991,7 +996,16 @@ class MLXReasoningBackend(_base.MLXReasoningBackend):
         )
 
         def _one(temp_value: float) -> str:
-            sampler = make_sampler(temp=float(temp_value), top_p=top_p)
+            sampling = dict(desktop_sampling or {})
+            sampler = make_sampler(temp=float(temp_value), top_p=top_p,
+                                   **{key: sampling[key] for key in ("top_k", "min_p") if key in sampling})
+            processors = []
+            penalties = {key: sampling[key] for key in ("frequency_penalty", "presence_penalty") if key in sampling}
+            if "repeat_penalty" in sampling:
+                penalties["repetition_penalty"] = sampling["repeat_penalty"]
+            if penalties:
+                from mlx_lm.sample_utils import make_logits_processors
+                processors = make_logits_processors(**penalties)
 
             def create_branch():
                 prefill_step_size = self._speed_prefill_size()
@@ -1000,7 +1014,8 @@ class MLXReasoningBackend(_base.MLXReasoningBackend):
                     self.model, self.tokenizer, prompt=branch_prompt,
                     max_tokens=effective_max, sampler=sampler,
                     prefill_step_size=int(prefill_step_size),
-                    prompt_cache=self.kv_cache_manager.get_cache())
+                    prompt_cache=self.kv_cache_manager.get_cache(),
+                    **({"logits_processors": processors} if processors else {}))
             pieces = []
             boundary = ToolBoundaryStopper() if stop_at_tool_boundary else None
             response = None
@@ -1079,11 +1094,12 @@ class MLXReasoningBackend(_base.MLXReasoningBackend):
 
     def stream_generate_tokens(self, prompt: str, max_tokens: int = 512,
                                temperature: float = 0.75, top_p: float = 0.92,
-                               *, api_sampling=None, api_speedups=None):
+                               *, api_sampling=None, api_speedups=None, desktop_sampling=None):
         # The public wrapper already runs under the MLX owner/runtime lock.
         # Do not persist caller settings or load another model/draft here.
         if not getattr(prompt, "_smartai_api_request", False):
-            yield from self._stream_generate_tokens_impl(prompt, max_tokens, temperature, top_p)
+            options = {"api_sampling": desktop_sampling} if desktop_sampling is not None else {}
+            yield from self._stream_generate_tokens_impl(prompt, max_tokens, temperature, top_p, **options)
             return
         saved = self._lossless_speedups
         overrides = api_speedups or {}

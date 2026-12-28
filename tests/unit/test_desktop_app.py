@@ -8,6 +8,7 @@ import os
 import tempfile
 import tkinter as tk
 import unittest
+from unittest.mock import patch
 
 from app_gui import SmartAIChatbotApp
 from config.settings import Settings
@@ -37,6 +38,9 @@ class TestDesktopAppGUI(unittest.TestCase):
             self.skipTest("Graphical display or Tkinter window server not available in this environment")
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self.temp_dir.name, "test_gui_memory.db")
+        prefs_patch = patch("app_gui.APP_PREFS_FILE", os.path.join(self.temp_dir.name, "preferences.json"))
+        prefs_patch.start()
+        self.addCleanup(prefs_patch.stop)
         self.settings = Settings(
             database_path=self.db_path,
             device="cpu",

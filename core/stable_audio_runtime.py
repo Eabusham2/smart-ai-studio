@@ -79,20 +79,33 @@ def _nvidia_cuda_version():
 def _torch_index():
     """Choose an official wheel family using the requested/working app device."""
     requested = os.getenv("SMARTAI_AUDIO_DEVICE", "auto").lower()
-    if requested not in {"auto", "cpu", "cuda", "mps"}:
-        raise ValueError("SMARTAI_AUDIO_DEVICE must be auto, cpu, cuda, or mps.")
+    if requested not in {"auto", "cpu", "cuda", "xpu", "mps"}:
+        raise ValueError("SMARTAI_AUDIO_DEVICE must be auto, cpu, cuda, xpu, or mps.")
     if sys.platform == "darwin":
-        if requested == "cuda":
-            raise RuntimeError("CUDA audio requires Windows or Linux; it is unavailable on macOS.")
+        if requested in {"cuda", "xpu"}:
+            raise RuntimeError(f"{requested.upper()} audio requires a compatible Windows or Linux GPU.")
         return "pypi"  # The official macOS wheel contains CPU and MPS support.
     if requested == "mps":
         raise RuntimeError("MPS audio requires macOS.")
     if requested == "cpu":
         return "cpu"
+    if requested == "xpu":
+        return "xpu"
+    if requested == "auto":
+        try:
+            import torch
+            if getattr(torch, "xpu", None) and torch.xpu.is_available() and not torch.cuda.is_available():
+                return "xpu"
+        except (ImportError, OSError, RuntimeError):
+            pass
     available, cuda_version = False, ""
     try:
         import torch
         available = torch.cuda.is_available()
+        if available and getattr(getattr(torch, "version", None), "hip", None):
+            if sys.platform.startswith("linux"):
+                return "rocm6.3"
+            raise RuntimeError("The pinned Stable Audio Torch runtime has no supported Windows ROCm wheel.")
         cuda_version = str(getattr(getattr(torch, "version", None), "cuda", "") or "")
     except ImportError:
         pass
@@ -184,7 +197,7 @@ def _stop_process(process):
         process.wait(timeout=3)
 
 
-def _run_command(command, *, env, label, cancel_event=None, progress_callback=None, timeout=1800):
+def _run_command(command, *, env, label, cancel_event=None, progress_callback=None, preview_callback=None, timeout=1800):
     _check_cancelled(cancel_event)
     options = ({"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) |
                 getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt"
@@ -217,6 +230,9 @@ def _run_command(command, *, env, label, cancel_event=None, progress_callback=No
                 try:
                     event = json.loads(line[len(_EVENT_PREFIX):])
                     _notify(progress_callback, event["value"], event["message"])
+                    if preview_callback is not None and isinstance(event.get("samples"), list):
+                        preview_callback({"kind":"audio", "samples":event["samples"],
+                                          "label":event.get("preview_label", "Audio amplitude")})
                 except (ValueError, TypeError, KeyError):
                     tail.append(line)
             else:
@@ -332,6 +348,10 @@ def ensure_stable_audio_runtime(*, cancel_event=None, progress_callback=None, fo
 
 
 def _check_torch_build(torch, torch_index):
+    if torch_index == "rocm6.3" and not getattr(torch.version, "hip", None):
+        raise RuntimeError("The private audio Torch wheel does not match the selected ROCm backend.")
+    if torch_index == "xpu" and not getattr(torch.version, "xpu", None):
+        raise RuntimeError("The private audio Torch wheel does not match the selected xpu backend.")
     expected = {"cpu": None, "cu118": "11.8", "cu126": "12.6", "cu128": "12.8"}
     if torch_index in expected and torch.version.cuda != expected[torch_index]:
         raise RuntimeError(f"The private audio Torch wheel does not match the selected {torch_index} backend.")
@@ -362,15 +382,18 @@ def _native_components(cpu_probe=False, torch_index=None):
 
 
 def _device(torch, requested="auto", torch_index=None):
-    if requested not in {"auto", "cpu", "cuda", "mps"}:
-        raise ValueError("SMARTAI_AUDIO_DEVICE must be auto, cpu, cuda, or mps.")
-    if requested == "auto" and str(torch_index).startswith("cu"):
+    if requested not in {"auto", "cpu", "cuda", "xpu", "mps"}:
+        raise ValueError("SMARTAI_AUDIO_DEVICE must be auto, cpu, cuda, xpu, or mps.")
+    if requested == "auto" and str(torch_index).startswith(("cu", "rocm")):
         requested = "cuda"
+    if torch_index == "xpu" and requested == "auto":
+        requested = "xpu"
     cuda = torch.cuda.is_available()
+    xpu = bool(getattr(torch, "xpu", None) and torch.xpu.is_available())
     mps = bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
-    if requested == "cuda" and not cuda or requested == "mps" and not mps:
+    if requested == "cuda" and not cuda or requested == "mps" and not mps or requested == "xpu" and not xpu:
         raise RuntimeError(f"The explicitly selected audio device {requested} is unavailable.")
-    return ("cuda" if cuda else "mps" if mps else "cpu") if requested == "auto" else requested
+    return ("cuda" if cuda else "xpu" if xpu else "mps" if mps else "cpu") if requested == "auto" else requested
 
 
 def _native_probe(cpu_probe=False, torch_index=None):
@@ -394,8 +417,19 @@ def _local_audio_config(root):
     return config
 
 
-def _event(value, message):
-    print(_EVENT_PREFIX + json.dumps({"value": value, "message": message}), flush=True)
+def _event(value, message, samples=None, preview_label=None):
+    event = {"value": value, "message": message}
+    if samples is not None:
+        event.update(samples=samples, preview_label=preview_label)
+    print(_EVENT_PREFIX + json.dumps(event), flush=True)
+
+
+def _amplitude_bins(values):
+    import numpy as np
+    values = np.asarray(values, dtype=float).reshape(-1)
+    if not len(values) or not np.isfinite(values).all():
+        return []
+    return [round(float(np.abs(part).max()), 5) for part in np.array_split(values, min(96, len(values)))]
 
 
 def _probe_mlx_audio():
@@ -429,6 +463,9 @@ def _mlx_audio_worker(request, root):
                     or result.sample_rate != model.sample_rate or not np.isfinite(samples).all()):
                 raise RuntimeError("MLX Stable Audio returned an invalid stereo waveform.")
             writer.writeframes((np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
+            if request.get("previews"):
+                _event(0.85, "Generated audio samples", _amplitude_bins(np.abs(samples).max(axis=1)),
+                       "Actual decoded audio waveform")
 
 
 def _native_worker(request):
@@ -443,7 +480,7 @@ def _native_worker(request):
     torch, StableAudioModel, load_diffusion_cond = _native_components(torch_index=request.get("torch_index"))
     config = _local_audio_config(root)
     device = _device(torch, request["device"], request.get("torch_index"))
-    half = device == "cuda"
+    half = device in {"cuda", "xpu"}
     _event(0.2, f"Loading the selected Stable Audio model and local text conditioner on {device.upper()}")
     model = load_diffusion_cond(config, str(root / "model.safetensors"), device=device, model_half=half)
     model.use_lora, model.lora_names = False, []
@@ -453,10 +490,31 @@ def _native_worker(request):
     count = request["steps"]
     def step_progress(state):
         step = min(count, int(state["i"]) + 1)
-        _event(0.35 + 0.5 * step / count, f"Generating audio: denoising step {step}/{count}")
+        value, label = 0.35 + 0.5 * step / count, f"Generating audio: denoising step {step}/{count}"
+        latent = state.get("denoised")
+        if request.get("previews") and latent is not None:
+            try:
+                # Publisher sampler supplies the current predicted clean latent.
+                amplitude = latent.detach().float().abs().mean(dim=1)[0].cpu().numpy()
+                bins = _amplitude_bins(amplitude)
+                if bins:
+                    _event(value, label, bins, "Live denoising latent amplitude (not decoded audio)")
+                    return
+            except Exception:
+                pass  # Optional preview never aborts successful audio sampling.
+        _event(value, label)
     _event(0.35, "Generating the waveform from the selected model")
+    conditioning = {}
+    if request.get("audio_path"):
+        import soundfile as sf
+        samples, rate = sf.read(request["audio_path"], dtype="float32", always_2d=True)
+        if not len(samples) or samples.shape[1] not in (1, 2):
+            raise ValueError("Reference audio must contain mono or stereo samples.")
+        conditioning = {"init_audio": (rate, torch.from_numpy(samples.T.copy())),
+                        "init_noise_level": 0.5}
     audio = engine.generate(prompt=request["prompt"], duration=request["duration"], steps=count,
-                            cfg_scale=request["cfg_scale"], seed=request["seed"], callback=step_progress)
+                            cfg_scale=request["cfg_scale"], seed=request["seed"], callback=step_progress,
+                            **conditioning)
     import numpy as np
     import soundfile as sf
     samples = audio.detach().float().cpu().numpy()
@@ -535,11 +593,13 @@ def inspect_waveform(path):
 
 
 def generate_stable_audio(prepared, prompt, output_path, *, duration=10.0, steps=8, cfg_scale=1.0,
-                          progress_callback=None, preview_callback=None, cancel_event=None):
+                          progress_callback=None, preview_callback=None, cancel_event=None, recurrent_passes=1, audio_path=None):
     backend = "mlx_audio_isolated" if prepared.get("repo_id") in MLX_MODEL_REPOS else "stable_audio_3_isolated"
     try:
         from core.hf_transfer import hf_subprocess_command
         _check_cancelled(cancel_event)
+        if audio_path and backend != "stable_audio_3_isolated":
+            raise ValueError("The MLX Stable Audio adapter does not accept reference audio.")
         duration, steps, cfg_scale = float(duration), int(steps), float(cfg_scale)
         if not math.isfinite(duration) or not 0 < duration <= 120:
             raise ValueError("Stable Audio Small supports a duration above zero and at most 120 seconds.")
@@ -553,13 +613,21 @@ def generate_stable_audio(prepared, prompt, output_path, *, duration=10.0, steps
             temporary = Path(job) / "generated.wav"
             request = {**prepared, "prompt": str(prompt), "duration": duration, "steps": steps,
                        "cfg_scale": cfg_scale, "device": os.getenv("SMARTAI_AUDIO_DEVICE", "auto").lower(),
-                       "output_path": str(temporary)}
+                       "output_path": str(temporary), "previews": preview_callback is not None,
+                       **({"audio_path": str(Path(audio_path).resolve())} if audio_path else {})}
+            if recurrent_passes != 1:
+                from core.recurrent_depth_media import configure_media_worker
+                configure_media_worker(request, recurrent_passes, job)
             request_path = Path(job) / "request.json"
             request_path.write_text(json.dumps(request), encoding="utf-8")
             command = [prepared["python"], "-I", str(Path(__file__).resolve()), "--worker", str(request_path)]
             _run_command(hf_subprocess_command(command), env=_child_env(offline=True), label="Stable Audio generation",
-                         progress_callback=progress_callback, cancel_event=cancel_event, timeout=6 * 60 * 60)
+                         progress_callback=progress_callback, cancel_event=cancel_event, timeout=6 * 60 * 60,
+                         **({"preview_callback": preview_callback} if preview_callback is not None else {}))
             _check_cancelled(cancel_event)
+            if recurrent_passes != 1:
+                from core.recurrent_depth_media import read_media_depth_receipt
+                report = read_media_depth_receipt(request["depth_receipt"], recurrent_passes)
             preview = inspect_waveform(temporary)
             if abs(preview["duration_seconds"] - duration) > max(0.05, duration * 0.01):
                 raise RuntimeError("The generated WAV does not have the requested audio duration.")
@@ -571,8 +639,13 @@ def generate_stable_audio(prepared, prompt, output_path, *, duration=10.0, steps
             _check_cancelled(cancel_event)
             os.replace(temporary, destination)
         _notify(progress_callback, 1.0, "Audio complete")
-        return {"status": "success", "path": str(destination), "backend": backend}
+        return {"status": "success", "path": str(destination), "backend": backend,
+                **({"recurrent_depth": report} if recurrent_passes != 1 else {})}
     except Exception as error:
+        if recurrent_passes != 1:
+            from core.recurrent_depth import UnsupportedRecurrenceError
+            if isinstance(error, UnsupportedRecurrenceError):
+                raise
         cancelled = isinstance(error, StableAudioCancelled) or (cancel_event is not None and cancel_event.is_set())
         return {"status": "cancelled" if cancelled else "error", "error": str(error), "backend": backend}
 
@@ -585,7 +658,7 @@ def main():
     parser.add_argument("--cpu-probe", action="store_true", help="Use a separate CPU-only verification environment")
     parser.add_argument("--mlx-audio", action="store_true", help="Use the private Apple Silicon Stable Audio runtime")
     parser.add_argument("--native-probe", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--torch-index", choices=("cpu", "cu118", "cu126", "cu128", "pypi"), help=argparse.SUPPRESS)
+    parser.add_argument("--torch-index", choices=("cpu", "cu118", "cu126", "cu128", "pypi", "xpu", "rocm6.3"), help=argparse.SUPPRESS)
     parser.add_argument("--worker", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.native_probe and args.mlx_audio:
@@ -595,7 +668,15 @@ def main():
     elif args.worker:
         if args.cpu_probe:
             parser.error("The CPU verification environment is not a generation runtime.")
-        _native_worker(json.loads(Path(args.worker).read_text(encoding="utf-8")))
+        request = json.loads(Path(args.worker).read_text(encoding="utf-8"))
+        if request.get("recurrent_passes", 1) != 1:
+            import runpy
+            adapter = runpy.run_path(str(Path(__file__).with_name("recurrent_depth_media.py")))
+            run_media_worker = adapter["run_media_worker"]
+            kind = "mlx_audio" if request.get("repo_id") in MLX_MODEL_REPOS else "stable_audio_3"
+            run_media_worker(kind, request["recurrent_passes"], request["depth_receipt"], lambda: _native_worker(request))
+        else:
+            _native_worker(request)
     elif args.prepare:
         print(ensure_stable_audio_runtime(force_probe=args.probe, cpu_probe=args.cpu_probe, mlx_audio=args.mlx_audio,
                                          progress_callback=lambda value, message: print(message, flush=True)), flush=True)

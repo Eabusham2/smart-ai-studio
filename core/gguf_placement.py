@@ -19,6 +19,56 @@ from core.gguf_metadata import inspect_gguf
 GIB = 1024 ** 3
 
 
+def native_gpu_memory():
+    """Query the loaded llama.cpp registry, including Vulkan/Intel/AMD.
+
+    No GPU is invented from a PCI name or a compiler flag. Missing exports
+    (older wheels) leave the existing conservative platform probes intact.
+    """
+    import ctypes
+    llama = sys.modules.get("llama_cpp")
+    if llama is None:
+        return None
+    try:
+        root = os.path.join(os.path.dirname(llama.__file__), "lib")
+        candidates = [getattr(getattr(llama, "llama_cpp", None), "_lib", None)]
+        for name in ("ggml.dll", "libggml.so", "libggml.dylib"):
+            path = os.path.join(root, name)
+            if os.path.isfile(path):
+                candidates.append(ctypes.CDLL(path))
+        for lib in candidates:
+            if lib is None:
+                continue
+            try:
+                count, get = lib.ggml_backend_dev_count, lib.ggml_backend_dev_get
+                name, kind, memory = lib.ggml_backend_dev_name, lib.ggml_backend_dev_type, lib.ggml_backend_dev_memory
+            except AttributeError:
+                continue
+            count.argtypes, count.restype = [], ctypes.c_size_t
+            get.argtypes, get.restype = [ctypes.c_size_t], ctypes.c_void_p
+            name.argtypes, name.restype = [ctypes.c_void_p], ctypes.c_char_p
+            kind.argtypes, kind.restype = [ctypes.c_void_p], ctypes.c_int
+            memory.argtypes, memory.restype = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)], None
+            for i in range(min(count(), 64)):
+                device = get(i)
+                if not device or kind(device) not in (1, 2):
+                    continue
+                label = (name(device) or b"").decode("utf-8", errors="replace")
+                if not label.lower().startswith(("cuda", "vulkan", "metal", "hip", "sycl", "opencl")):
+                    continue
+                free, total = ctypes.c_size_t(), ctypes.c_size_t()
+                memory(device, ctypes.byref(free), ctypes.byref(total))
+                if 0 < free.value <= total.value:
+                    # Older Vulkan implementations may report integrated GPU
+                    # memory as a dedicated heap. Count it as shared unless a
+                    # separate discrete memory pool can be attested.
+                    return {"gpu_free_bytes": free.value, "gpu_total_bytes": total.value,
+                            "gpu_backend": label, "unified_memory": kind(device) == 2 or label.lower().startswith(("vulkan", "sycl", "opencl", "metal"))}
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        pass
+    return None
+
+
 def placement_hardware(*, owner_pid=None) -> dict:
     """Read live memory; unknown accelerator capacity safely selects CPU placement."""
     import psutil
@@ -34,6 +84,10 @@ def placement_hardware(*, owner_pid=None) -> dict:
     result = {"ram_available_bytes": int(vm.available), "ram_total_bytes": int(vm.total),
               "process_rss_bytes": int(rss), "unified_memory": unified,
               "gpu_free_bytes": 0, "gpu_total_bytes": 0, "gpu_backend": "cpu"}
+    native = native_gpu_memory()
+    if native:
+        result.update(native)
+        return result
     if unified:
         # CPU and GPU share this capacity; the planner never adds the pools.
         result.update(gpu_free_bytes=int(vm.available), gpu_total_bytes=int(vm.total * 0.65), gpu_backend="metal")
@@ -45,6 +99,13 @@ def placement_hardware(*, owner_pid=None) -> dict:
             result.update(gpu_free_bytes=int(free), gpu_total_bytes=int(total), gpu_backend="cuda")
             return result
     except Exception:
+        pass
+    try:
+        if torch is not None and getattr(torch, "xpu", None) and torch.xpu.is_available():
+            free, total = torch.xpu.mem_get_info(0)
+            result.update(gpu_free_bytes=int(free), gpu_total_bytes=int(total), gpu_backend="xpu", unified_memory=True)
+            return result
+    except (AttributeError, OSError, RuntimeError):
         pass
     # Native GGUF workers need not import PyTorch solely to query NVIDIA VRAM.
     executable = shutil.which("nvidia-smi")
@@ -147,14 +208,21 @@ def plan_gguf_placement(metadata: dict, *, context_tokens: int, memory_limit_gb=
             "No model, quantization, or context was substituted. A compatible managed Strata runtime may support "
             "selective expert loading; ordinary GGUF mapping does not provide that guarantee."
         )
+    from core.native_model_loading import unmapped_gpu_backend
+    # Fully offloaded weights are copied into GPU buffers. CPU and partial
+    # offload depend on mapped resident hot sets; Metal may use direct mapping.
+    avoid_duplicate_mapping = (mmap_allowed and selected["n_gpu_layers"] == count + 1
+                               and selected["resident_host_bytes_estimate"] <= host_budget
+                               and unmapped_gpu_backend(hw.get("gpu_backend")))
+    use_mmap = mmap_allowed and not avoid_duplicate_mapping
     mode = "GPU + mapped CPU weights" if selected["n_gpu_layers"] else "mapped CPU weights"
-    if not mmap_allowed:
+    if not use_mmap:
         mode = "GPU + CPU weights" if selected["n_gpu_layers"] else "CPU weights"
     message = f"Automatic placement: {selected['n_gpu_layers']}/{count + 1} GPU layers; {mode}. Context stays {context_tokens:,} tokens."
     if selected["file_backed_paging"]:
         message += " Weights exceed the resident budget and may page from disk; speed is unmeasured and depends on storage."
     return {"status": "planned", **selected, "context_tokens": context_tokens,
-            "layer_count": count, "use_mmap": bool(mmap_allowed), "use_mlock": False,
+            "layer_count": count, "use_mmap": bool(use_mmap), "use_mlock": False,
             "kv_precision": "f16", "kv_bytes_estimate": kv_total, "logits_bytes_estimate": logits,
             "host_budget_bytes": host_budget, "gpu_budget_bytes": gpu_budget,
             "unified_memory": unified, "measured": False, "hard_rss_cap": False, "message": message}
@@ -164,6 +232,7 @@ def _allocation_failure(exc):
     message = str(exc).lower()
     return isinstance(exc, MemoryError) or any(text in message for text in (
         "cuda out of memory", "cuda error: out of memory", "failed to allocate", "std::bad_alloc",
+        "vk_error_out_of_device_memory", "vulkan out of memory", "xpu out of memory",
     ))
 
 
@@ -177,6 +246,10 @@ def load_gguf_with_placement(factory, *, model_path, n_ctx, n_gpu_layers=-1,
     plan = {"status": "manual", "n_gpu_layers": n_gpu_layers, "context_tokens": n_ctx,
             "use_mmap": mmap_allowed, "use_mlock": False, "measured": False,
             "message": "Using the explicitly selected native memory placement."}
+    if not auto_memory_placement and mmap_allowed and gpu_offload_supported and n_gpu_layers == -1:
+        from core.native_model_loading import unmapped_gpu_backend
+        if unmapped_gpu_backend((native_gpu_memory() or {}).get("gpu_backend")):
+            plan["use_mmap"] = False
     attempts = []
     for attempt in range(2):
         if auto_memory_placement:

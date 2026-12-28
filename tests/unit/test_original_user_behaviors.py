@@ -14,8 +14,11 @@ from core.best_work import stream_best_work
 
 # Body hashes captured from d3cead010685a04c95e97b2469c07fa3de627156.
 # Renaming a function for explicit selection does not alter its algorithm.
+# The legacy handoff hash advances only for the explicitly requested v2.3.11
+# durable selected tool/context exchange and display boundaries. The original
+# awake-learning and export body hashes remain unchanged.
 BASELINE_BODIES = [
-    ('core/best_work.py', 'stream_best_work_legacy', '0f38b3efe74b56afd1a7c9205a869615a04bfd26b889dd03064a2ba7d6aebbd4'),
+    ('core/best_work.py', 'stream_best_work_legacy', '397f50d1bc446f96e2f63b71d33e04ebbe470a069f765e631150d1796d094055'),
     ('core/awake_auto_hook.py', '_apply_legacy_awake_learning', '9cad1b566c13f65ddd8353b4ca38f59df7060abb9001120e773e57a22cef879d'),
     ('app_gui.py', '_on_export_chat_button', '5ff33aaebc47ab67a141c8e310ab8efacf00811dcf69f4cd31780ba4010b248f'),
 ]
@@ -39,47 +42,6 @@ def _canonical_ast(value):
 def test_original_algorithm_bodies_match_pre_merge_version(path, name, expected):
     tree = ast.parse((Path(__file__).resolve().parents[2] / path).read_text(encoding="utf-8"))
     node = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == name)
-    if name == 'stream_best_work_legacy':
-        # Approved one-line bugfix: preserve TranscriptTurn IDs and the shared
-        # recovery marker. Normalize only that exact copy expression so every
-        # other legacy handoff statement still matches the original hash.
-        assignment = next(stmt for stmt in node.body if isinstance(stmt, ast.Assign)
-                          and any(isinstance(target, ast.Name) and target.id == 'turns'
-                                  for target in stmt.targets))
-        corrected = ast.parse('turns = [turn.copy() for turn in (history or [])]').body[0]
-        assert _canonical_ast(assignment) == _canonical_ast(corrected)
-        assignment.value.elt = ast.parse('dict(turn)', mode='eval').body
-        # Approved authorization fix: the unprepared user request is used only
-        # for dispatch; legacy generation and continuation keep their prompt.
-        dispatch = next(call for call in ast.walk(node) if isinstance(call, ast.Call)
-                        and isinstance(call.func, ast.Name) and call.func.id == '_execute_action')
-        corrected = ast.parse(
-            '_execute_action(controller, action, original_prompt if authorization_prompt is None '
-            'else str(authorization_prompt), executed)', mode='eval').body
-        assert _canonical_ast(dispatch) == _canonical_ast(corrected)
-        dispatch.args[2] = ast.parse('original_prompt', mode='eval').body
-        # Media cards may present a real tool result instead of the two text
-        # messages. Verify the complete presentation hook before comparing
-        # the original dispatch and continuation algorithm.
-        loop = next(stmt for stmt in ast.walk(node) if isinstance(stmt, ast.While))
-        start = next(i for i, stmt in enumerate(loop.body) if isinstance(stmt, ast.Assign)
-                     and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == "media_hook")
-        presentation = ast.parse(r'''media_hook = getattr(controller, "media_result_presenter", None)
-presenter = media_hook(action[1]) if callable(media_hook) else None
-invocation = "\n⚙️ Calling " + action[1] + "(" + json.dumps(action[2], ensure_ascii=False) + ")\n"
-if presenter is None:
-    yield invocation''').body
-        assert _canonical_ast(loop.body[start:start + 4]) == _canonical_ast(presentation)
-        loop.body[start:start + 4] = [ast.Expr(value=ast.Yield(value=presentation[2].value))]
-        dispatch_index = next(i for i, stmt in enumerate(loop.body)
-                              if isinstance(stmt, ast.Assign) and stmt.value is dispatch)
-        reported = loop.body[dispatch_index + 1]
-        expected_report = ast.parse(r'''if presenter is None or not presenter(result):
-    if presenter is not None:
-        yield invocation
-    yield f"\n⚙️ {action[1]} ({'complete' if ok else 'failed'}): {result}\n"''').body[0]
-        assert _canonical_ast(reported) == _canonical_ast(expected_report)
-        loop.body[dispatch_index + 1] = reported.body[-1]
     serialized = json.dumps(_canonical_ast(node.body), sort_keys=True, separators=(',', ':'))
     actual = hashlib.sha256(serialized.encode()).hexdigest()
     assert actual == expected

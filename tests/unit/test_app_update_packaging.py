@@ -21,6 +21,93 @@ COMMIT = 'a' * 40
 
 
 class UpdatePackagingTests(unittest.TestCase):
+    def test_windows_media_build_uses_short_shared_runner_scratch(self):
+        # The shader generator's ExternalProject adds a deep CMakeScratch
+        # hierarchy. Keep its source/build tree outside the package workspace.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = root / 't'
+            runner.mkdir()
+            package = root / ('deep-workspace-' * 6)
+            code = package / 'app'
+            code.mkdir(parents=True)
+            calls = []
+            def compile_media(destination, *, backend, work_dir):
+                calls.append((destination, backend, work_dir))
+                self.assertTrue(work_dir.is_dir())
+                self.assertEqual(work_dir.parent, runner)
+                self.assertLessEqual(len(work_dir.name), 12)
+                self.assertFalse(work_dir.is_relative_to(package))
+            with patch.dict(os.environ, {'RUNNER_TEMP': str(runner),
+                                         'SMARTAI_REQUIRE_GPU_BUILD': '1'}), \
+                 patch('tools.build_gguf_media_runtime.build_gguf_media_runtime',
+                       side_effect=compile_media):
+                builder.package_gguf_media_runtime(code, 'Windows-x86_64', package)
+            self.assertEqual([x[1] for x in calls], ['cpu', 'vulkan'])
+            self.assertEqual(calls[0][2], calls[1][2])
+            self.assertEqual([x[0] for x in calls],
+                             [code / 'runtime/gguf-media', code / 'runtime/gguf-media-gpu'])
+            self.assertFalse(calls[0][2].exists())
+
+    def test_verified_prebuilt_cuda_wheel_is_staged_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'source'; source.mkdir()
+            wheel = source / 'llama_cpp_python-0.3.38-py3-none-win_amd64.whl'
+            with zipfile.ZipFile(wheel, 'w') as archive:
+                archive.writestr('llama_cpp/lib/ggml-cuda.dll', b'fixture')
+            builder.record_native_wheel(source, cuda=True)
+            destination = root / 'destination'
+            self.assertEqual(builder.stage_prebuilt_wheelhouse(source, destination, cuda=True), '0.3.38')
+            self.assertEqual(bootstrap.verified_native_wheel(destination).read_bytes(), wheel.read_bytes())
+            wheel.write_bytes(b'tampered')
+            with self.assertRaisesRegex(RuntimeError, 'checksum mismatch'):
+                builder.stage_prebuilt_wheelhouse(source, root / 'tampered', cuda=True)
+            with zipfile.ZipFile(wheel, 'w') as archive:
+                archive.writestr('llama_cpp/lib/ggml-cpu.dll', b'fixture')
+            builder.record_native_wheel(source)
+            with self.assertRaisesRegex(RuntimeError, 'lacks CUDA backend'):
+                builder.stage_prebuilt_wheelhouse(source, root / 'not-cuda', cuda=True)
+            (source / 'unexpected.dll').write_bytes(b'fixture')
+            with self.assertRaisesRegex(RuntimeError, 'unexpected prebuilt'):
+                builder.stage_prebuilt_wheelhouse(source, root / 'unexpected')
+
+    def test_cuda_media_prebuilt_is_verified_not_compiled_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'artifact'; source.mkdir()
+            (source / 'sd-cli.exe').write_bytes(b'fixture')
+            code = root / 'code'; (code / 'runtime').mkdir(parents=True)
+            with patch.dict(os.environ, {'SMARTAI_REQUIRE_CUDA_BUILD': '1',
+                                         'SMARTAI_REQUIRE_GPU_BUILD': '1',
+                                         'SMARTAI_REQUIRE_PREBUILT_CUDA': '1',
+                                         'SMARTAI_PREBUILT_CUDA_MEDIA_DIR': str(source)}), \
+                 patch('tools.build_gguf_media_runtime.build_gguf_media_runtime') as compile_media, \
+                 patch('tools.build_gguf_media_runtime.validate_runtime_bundle', return_value=(None, {'backend': 'cuda', 'native_probe': 'compiled'})) as validate:
+                builder.package_gguf_media_runtime(code, 'Windows-x86_64', root)
+                self.assertEqual([call.kwargs['backend'] for call in compile_media.call_args_list], ['cpu', 'vulkan'])
+                self.assertEqual(validate.call_count, 2)
+                self.assertEqual((code / 'runtime/gguf-media-cuda/sd-cli.exe').read_bytes(), b'fixture')
+
+    def test_linux_downloaded_cuda_media_restores_executable_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'artifact'; source.mkdir()
+            (source / 'sd-cli').write_bytes(b'fixture')
+            (source / 'sd-cli').chmod(0o644)
+            code = root / 'code'; (code / 'runtime').mkdir(parents=True)
+            def verify(path):
+                return Path(path) / 'sd-cli', {'backend': 'cuda', 'native_probe': 'compiled'}
+            with patch.dict(os.environ, {'SMARTAI_REQUIRE_CUDA_BUILD': '1',
+                                         'SMARTAI_REQUIRE_GPU_BUILD': '1',
+                                         'SMARTAI_REQUIRE_PREBUILT_CUDA': '1',
+                                         'SMARTAI_PREBUILT_CUDA_MEDIA_DIR': str(source)}), \
+                 patch('tools.build_gguf_media_runtime.build_gguf_media_runtime'), \
+                 patch('tools.build_gguf_media_runtime.validate_runtime_bundle', side_effect=verify):
+                builder.package_gguf_media_runtime(code, 'Linux-x86_64', root)
+                if os.name != 'nt':
+                    self.assertEqual((code / 'runtime/gguf-media-cuda/sd-cli').stat().st_mode & 0o777, 0o755)
+
     def test_rolling_and_version_tags_keep_full_source_identity(self):
         examples = [
             ({'GITHUB_REF': 'refs/heads/master', 'GITHUB_REF_NAME': 'master'}, 'latest'),
@@ -146,6 +233,24 @@ class UpdatePackagingTests(unittest.TestCase):
             (destination / 'sd-cli').write_bytes(b'fixture verified media runtime')
             return destination
 
+        def embed_depth(code, native_target):
+            self.assertEqual(native_target, target)
+            destination = code / 'runtime/native/recurrent-depth'
+            filename = 'llama-server.exe' if target.startswith('Windows') else 'llama-server'
+            for kind in ('gguf', 'prism', 'bitnet', 'strata'):
+                device = 'metal' if target.startswith('macOS') and kind != 'bitnet' else 'cpu'
+                worker = destination / kind / device
+                worker.mkdir(parents=True)
+                (worker / filename).write_bytes(b'fixture verified recurrent ' + kind.encode())
+            return destination
+
+        def embed_media_depth(code, native_target):
+            self.assertEqual(native_target, target)
+            destination = code / 'runtime/native/recurrent-media'
+            destination.mkdir(parents=True)
+            (destination / 'sd-cli').write_bytes(b'fixture verified recurrent media')
+            return destination
+
         original_split = builder.split_large
         def split(path):
             return original_split(path, limit=256 if split_portable and path.name.endswith('-portable.zip')
@@ -163,19 +268,25 @@ class UpdatePackagingTests(unittest.TestCase):
              patch.object(builder.subprocess, 'run', side_effect=run), \
              patch.object(builder, 'archive_macos_app', side_effect=lambda app, output, **_kw: builder.archive_tree(app, output)), \
              patch.object(builder, 'smoke_app', side_effect=smoke), \
+             patch.object(builder, 'smoke_recurrent_depth') as recurrent_smoke, \
              patch.object(builder, 'smoke_bonsai_runtime') as native_smoke, \
              patch.object(builder, 'smoke_bonsai_image_runtime') as image_smoke, \
              patch.object(builder, 'smoke_restored_media_runtimes') as media_smoke, \
              patch('tools.build_gguf_media_runtime.build_gguf_media_runtime', side_effect=embed_gguf) as build_media, \
+             patch('tools.bundled_recurrent_depth.embed_recurrent_depth', side_effect=embed_depth) as embed_pro, \
+             patch('tools.bundled_recurrent_media.embed_recurrent_media', side_effect=embed_media_depth) as embed_media_pro, \
              patch.object(builder, 'split_large', side_effect=split), \
              patch.object(bundled_native, 'embed_native_runtime', side_effect=embed_native) as embed:
             result = builder.package(target, output, prepare_only=prepare_only)
             native_smoke.assert_called_once()
+            recurrent_smoke.assert_called_once()
             self.assertEqual(image_smoke.call_count, 1 if target.startswith('macOS') else 0)
             media_smoke.assert_called_once()
             self.assertEqual(media_smoke.call_args.kwargs['apple_silicon'], target.startswith('macOS'))
             build_media.assert_called_once()
             embed.assert_called_once()
+            embed_pro.assert_called_once()
+            embed_media_pro.assert_called_once()
         return output, result, smoke_kinds
 
     def test_each_platform_archives_its_own_portable_and_setup_identity(self):
@@ -198,6 +309,15 @@ class UpdatePackagingTests(unittest.TestCase):
                         media = next(name for name in archive.namelist()
                                      if name.endswith('/runtime/gguf-media/sd-cli'))
                         self.assertEqual(archive.read(media), b'fixture verified media runtime')
+                        recurrent_media = next(name for name in archive.namelist()
+                                               if name.endswith('/runtime/native/recurrent-media/sd-cli'))
+                        self.assertEqual(archive.read(recurrent_media), b'fixture verified recurrent media')
+                        workers = [name for name in archive.namelist()
+                                   if '/runtime/native/recurrent-depth/' in name]
+                        self.assertEqual(len(workers), 4)
+                        self.assertEqual({archive.read(name) for name in workers},
+                                         {b'fixture verified recurrent ' + kind.encode()
+                                          for kind in ('gguf', 'prism', 'bitnet', 'strata')})
                         if not target.startswith('Windows'):
                             native = next(name for name in archive.namelist()
                                           if name.endswith('/runtime/native/llama-server'))
@@ -215,6 +335,8 @@ class UpdatePackagingTests(unittest.TestCase):
                                  'passed' if target.startswith('macOS') else 'not_applicable')
                 self.assertEqual(receipt['bundled_native_verified'],
                                  'not_applicable' if target.startswith('Windows') else 'passed')
+                self.assertEqual(receipt['recurrent_depth_workers_verified'], 'passed')
+                self.assertEqual(receipt['recurrent_media_worker_verified'], 'passed')
                 self.assertEqual({path.name for path in output.iterdir()}, {
                     f'SmartAI-{target}-portable.zip', f'SmartAI-{target}-Setup.zip',
                     f'SmartAI-{target}.receipt.json'})

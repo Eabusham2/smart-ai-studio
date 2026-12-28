@@ -184,9 +184,8 @@ class BitNetRebuildTrainer(LegacyCompletionTrainer):
         device_map = "auto"
         dtype = torch.bfloat16
         try:
-            if not torch.cuda.is_available() and not (
-                getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()
-            ):
+            from accelerator_runtime import torch_device
+            if torch_device(torch) == "cpu":
                 # BF16 CPU kernels are not universal; float32 is slower but correct.
                 dtype = torch.float32
         except Exception:

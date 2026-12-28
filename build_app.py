@@ -2,7 +2,7 @@
 Multi-Platform Native Application & Installer Builder for Smart AI.
 Generates:
 1. macOS: Native SmartAI.app Application Bundle & SmartAI-macOS-arm64.dmg Disk Image Installer
-2. Windows: SmartAI-Windows package with SmartAI.bat, SmartAI.vbs (silent windowed launcher)
+2. Windows: SmartAI-Windows package with SmartAI.exe (native launcher in release builds), SmartAI.bat, SmartAI.vbs (silent windowed launcher)
 3. Linux/Unix: SmartAI.AppDir structure, SmartAI.desktop launcher, AppRun, and SmartAI-Linux-x86_64.tar.gz
 """
 
@@ -10,8 +10,10 @@ import os
 import platform
 import shutil
 import stat
+import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -21,6 +23,58 @@ _MLX_PACKAGE_FILES = (
     "tools/setup_mlx.py",
     "docs/cross-platform-mlx.md",
 )
+
+_RECURRENT_PACKAGE_FILES = (
+    "tools/native_depth/build_worker.py",
+    "tools/native_depth/patch_runtime.py",
+    "tools/native_depth/patch_strata.py",
+    "tools/native_depth/recurrent-depth.h",
+    "tools/native_depth/bitnet-tile.h",
+    "tools/native_depth/patch_vision.py",
+    "tools/native_depth/vision-depth.h",
+    "tools/build_gguf_media_runtime.py",
+    "tools/native_depth/build_media_worker.py",
+    "tools/native_depth/patch_media_runtime.py",
+    "tools/native_depth/media-depth.hpp",
+    "docs/pro-recurrent-depth.md",
+)
+
+
+def _project_version() -> str:
+    """The app version from pyproject.toml, used in bundle metadata."""
+    try:
+        text = Path("pyproject.toml").read_text(encoding="utf-8")
+    except OSError:
+        return "0.0.0"
+    match = re.search(r'^version\s*=\s*"([0-9][0-9A-Za-z.+-]*)"', text, re.M)
+    return match.group(1) if match else "0.0.0"
+
+
+def build_windows_launcher(destination_dir) -> Path:
+    """Compile SmartAI.exe, the native Windows entry point, with CMake.
+
+    Package managers (winget, Chocolatey, Scoop) link to an .exe, not a batch
+    file. The launcher starts the packaged Python bootstrap without a console.
+    """
+    if platform.system() != "Windows":
+        raise RuntimeError("The native Windows launcher must be built on Windows.")
+    cmake = shutil.which("cmake")
+    if not cmake:
+        raise RuntimeError("Building the Windows launcher requires CMake and a C compiler.")
+    source = Path(__file__).resolve().parent / "packaging" / "windows_launcher"
+    target = Path(destination_dir) / "SmartAI.exe"
+    with tempfile.TemporaryDirectory(prefix="smartai-launcher-", dir=os.getenv("RUNNER_TEMP") or None) as build:
+        subprocess.run([cmake, "-S", str(source), "-B", build,
+                        "-DCMAKE_BUILD_TYPE=Release"], check=True)
+        subprocess.run([cmake, "--build", build, "--config", "Release"], check=True)
+        built = list(Path(build).rglob("SmartAI.exe"))
+        if len(built) != 1:
+            raise RuntimeError("The Windows launcher build did not produce exactly one SmartAI.exe.")
+        shutil.copy2(built[0], target)
+    with open(target, "rb") as handle:
+        if handle.read(2) != b"MZ":
+            raise RuntimeError("The Windows launcher compiler did not produce a native executable.")
+    return target
 
 
 def _embed_runtime(code_dir):
@@ -188,7 +242,7 @@ end run
     os.makedirs(app_code_dir, exist_ok=True)
 
     # 2. Copy application source trees & icons
-    for item in ["app_gui.py", "main.py", "master_4000_eval_suite.py", "run_studio_complete.py", "config", "core", "memory", "consolidation", "eval", "tools/prepare_speculative_runtime.py", "docs/ternary-speedups.md", "docs/bonsai25-models.md", "docs/local-model-api.md", "app_icon.png", "AppIcon.icns", "requirements.txt", "pyproject.toml"]:
+    for item in ["app_gui.py", "main.py", "master_4000_eval_suite.py", "run_studio_complete.py", "config", "core", "memory", "consolidation", "eval", "accelerator_runtime.py", "tools/prepare_speculative_runtime.py", *_RECURRENT_PACKAGE_FILES, "docs/ternary-speedups.md", "docs/bonsai25-models.md", "docs/local-model-api.md", "docs/eagle4-acceleration.md", "docs/qwen4-presets.md", "app_icon.png", "AppIcon.icns", "requirements.txt", "pyproject.toml"]:
         src = os.path.abspath(item)
         dst = os.path.join(app_code_dir, item)
         if os.path.isdir(src):
@@ -234,7 +288,7 @@ end run
     <key>CFBundleSignature</key>
     <string>aplt</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0.0</string>
+    <string>{_project_version()}</string>
     <key>CFBundleVersion</key>
     <string>2</string>
     <key>NSHighResolutionCapable</key>
@@ -335,7 +389,7 @@ def create_windows_bundle(dist_dir: str, app_name: str):
     os.makedirs(win_dir, exist_ok=True)
 
     # Copy application source trees
-    for item in ["app_gui.py", "main.py", "master_4000_eval_suite.py", "run_studio_complete.py", "config", "core", "memory", "consolidation", "eval", "tools/prepare_speculative_runtime.py", *_MLX_PACKAGE_FILES, "docs/ternary-speedups.md", "docs/bonsai25-models.md", "docs/local-model-api.md", "app_icon.png", "requirements.txt", "pyproject.toml"]:
+    for item in ["app_gui.py", "main.py", "master_4000_eval_suite.py", "run_studio_complete.py", "config", "core", "memory", "consolidation", "eval", "accelerator_runtime.py", "tools/prepare_speculative_runtime.py", *_MLX_PACKAGE_FILES, *_RECURRENT_PACKAGE_FILES, "docs/ternary-speedups.md", "docs/bonsai25-models.md", "docs/local-model-api.md", "docs/eagle4-acceleration.md", "docs/qwen4-presets.md", "app_icon.png", "requirements.txt", "pyproject.toml"]:
         src = os.path.abspath(item)
         dst = os.path.join(win_dir, item)
         if os.path.isdir(src):
@@ -348,6 +402,9 @@ def create_windows_bundle(dist_dir: str, app_name: str):
 
     # 1. Create Windows Batch Launcher (SmartAI.bat)
     _embed_runtime(win_dir)
+    # Release builds also get SmartAI.exe, a native launcher for package managers.
+    if os.getenv("SMARTAI_EMBEDDED_RUNTIME") and platform.system() == "Windows":
+        build_windows_launcher(win_dir)
     bat_content = f"""@echo off
 setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
@@ -405,11 +462,13 @@ exit /b %ERRORLEVEL%
     vbs_content = f"""Set WshShell = CreateObject("WScript.Shell")
 Set FSO = CreateObject("Scripting.FileSystemObject")
 Root = FSO.GetParentFolderName(WScript.ScriptFullName)
-Ready = WshShell.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\\SmartAI\\python\\.smartai-deps-ready"
-WindowStyle = 0
-If Not FSO.FileExists(Ready) Then WindowStyle = 1
-If FSO.FileExists(Root & "\\runtime\\python\\.smartai-deps-ready") Then WindowStyle = 0
-WshShell.Run Chr(34) & Root & "\\SmartAI.bat" & Chr(34), WindowStyle, False
+If FSO.FileExists(Root & "\\SmartAI.exe") Then
+    WshShell.Run Chr(34) & Root & "\\SmartAI.exe" & Chr(34), 0, False
+ElseIf FSO.FileExists(Root & "\\runtime\\python\\python.exe") Then
+    WshShell.Run Chr(34) & Root & "\\runtime\\python\\python.exe" & Chr(34) & " " & Chr(34) & Root & "\\bootstrap_runtime.py" & Chr(34) & " --gui-launch", 0, False
+Else
+    MsgBox "Open SmartAI.bat once to prepare this source installation.", 48, "Smart AI Studio"
+End If
 """
     with open(os.path.join(win_dir, f"{app_name}.vbs"), "w") as f:
         f.write(vbs_content)
@@ -440,7 +499,7 @@ def create_linux_bundle(dist_dir: str, app_name: str):
     os.makedirs(usr_bin, exist_ok=True)
 
     # Copy application code into AppDir
-    for item in ["app_gui.py", "main.py", "master_4000_eval_suite.py", "run_studio_complete.py", "config", "core", "memory", "consolidation", "eval", "tools/prepare_speculative_runtime.py", *_MLX_PACKAGE_FILES, "docs/ternary-speedups.md", "docs/bonsai25-models.md", "docs/local-model-api.md", "app_icon.png", "requirements.txt", "pyproject.toml"]:
+    for item in ["app_gui.py", "main.py", "master_4000_eval_suite.py", "run_studio_complete.py", "config", "core", "memory", "consolidation", "eval", "accelerator_runtime.py", "tools/prepare_speculative_runtime.py", *_MLX_PACKAGE_FILES, *_RECURRENT_PACKAGE_FILES, "docs/ternary-speedups.md", "docs/bonsai25-models.md", "docs/local-model-api.md", "docs/eagle4-acceleration.md", "docs/qwen4-presets.md", "app_icon.png", "requirements.txt", "pyproject.toml"]:
         src = os.path.abspath(item)
         dst = os.path.join(usr_bin, item)
         if os.path.isdir(src):

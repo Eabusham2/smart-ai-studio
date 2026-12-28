@@ -1,13 +1,13 @@
 <div align="center">
 
-> **Current defaults — Hybrid + Pro branches + 2 Best Work passes:** The third learning choice, **hybrid**, combines original update behavior with persistent memory, validation and context retirement. **Pro branches** starts enabled, and **Best Work** starts at **two sequential passes per branch**. The **legacy** and **managed** choices remain available with their separate saved states; selecting **1** pass skips refinement. These defaults supersede the earlier restoration defaults. See [Hybrid learning](docs/hybrid-learning.md).
+> **Current defaults — Hybrid + Pro branches + 2 Best Work passes:** The third learning choice, **hybrid**, combines original update behavior with persistent memory, validation and context retirement. **Pro branches** starts enabled, and **Best Work** starts at **two sequential passes per branch** on first launch. Your selected model, Pro toggle, Best Work passes, agent limit and subagent preferences are restored on subsequent launches; models remain unloaded until normal load actions. The **legacy** and **managed** choices remain available with their separate saved states; selecting **1** pass skips refinement. These defaults supersede the earlier restoration defaults. See [Hybrid learning](docs/hybrid-learning.md).
 
 > **Earlier restoration update:** The original learning algorithms and one-pass Best Work remain available through **Learning & saved memory… → Learning implementation → legacy** and **Branches → Best Work passes → 1**. The current defaults are Hybrid learning, enabled Pro branches and two Best Work passes. See [Original and managed implementations](docs/original-and-managed-learning.md) for the behavior and checkpoint separation.
 
 # 🧠 Smart AI Studio
 ### Autonomous 1.58-Bit Local AI & Multi-Agent Reasoning Desktop Engine
 
-[![Version: 2.0.0](https://img.shields.io/badge/Release-v2.0.0-blue.svg)](https://github.com/Eabusham2/smart-ai-studio/releases)
+[![Version: 2.3.9](https://img.shields.io/badge/Release-v2.3.9-blue.svg)](https://github.com/Eabusham2/smart-ai-studio/releases)
 [![CI & Multi-Platform Release](https://github.com/Eabusham2/smart-ai-studio/actions/workflows/ci-build-release.yml/badge.svg)](https://github.com/Eabusham2/smart-ai-studio/actions)
 [![License: Commercial Source-Available](https://img.shields.io/badge/License-Commercial_Source--Available-red.svg)](LICENSE)
 [![Platform: macOS | Windows | Linux](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-brightgreen.svg)](#-installation--quickstart)
@@ -17,6 +17,16 @@
 [![M8ven Score](https://m8ven.ai/badge/mcp/eabusham2/smart-ai-studio)](https://m8ven.ai/mcp/eabusham2/smart-ai-studio?s=readme)
 
 **Smart AI Studio** is a high-performance, low-memory local AI reasoning and coding studio designed for Apple Silicon (native MLX) and multi-platform environments (CUDA / CPU). Featuring real-time token streaming, a ChatGPT-style side-by-side AI Canvas, conversation history sidebar, reinforcement learning with ground-truth verification (RLVR), interactive thinking dropdowns, and checkpoint-backed learning from chat.
+
+### NVIDIA CUDA acceleration
+
+On compatible Windows and Linux x64 NVIDIA systems, Studio prefers its native
+CUDA GGUF wheel, publisher Bonsai CUDA/MTP runtime, CUDA native image and video
+workers (including Pro recurrent depth), and compatible CUDA Torch/MLX paths.
+The package includes a shared CUDA runtime, not a driver or duplicate model
+weights. A usable NVIDIA driver and actual backend probe are required; Vulkan
+and CPU remain available. See [CUDA coverage and limitations](docs/cuda-acceleration.md).
+
 
 ---
 
@@ -90,6 +100,19 @@ to its publisher's target-verified MTP on MLX and GGUF. MLX prompt-state reuse a
 shared branch prefill pause while MTP is active because their snapshots do not
 include draft state; tokenizer memoization remains available. Turning MTP off
 restores the ordinary compatible cache paths.
+The **Bonsai GGUF KV cache precision** selector defaults to FP16 (f16); Q8
+(q8_0) is opt-in for the target and embedded MTP draft cache, preserving the
+selected context capacity. Q8 requires compatible Flash Attention, may change
+output or performance, and takes effect on the next model load. Other runtimes
+and strict native verifier contracts are unchanged.
+GPU-full-offload native GGUF and Prism loading also avoids redundant file-backed
+weight mappings when the actual accelerator and native CLI support unmapped
+loading (including compact and full SYCL). On the tested Intel Arc 140V compact
+Bonsai run, this saved 5.46 GiB resident worker RAM at 65K context with MTP4;
+four seeded sampled generations matched byte-for-byte. CPU/partial offload,
+Metal direct mapping, managed disk-expert Strata, and externally hosted engines
+retain their own loading strategy. Native image/video diffusion mmap is already
+off by default. Other devices are capability-gated, not hardware benchmarked.
 
 The original Bonsai 2 PQ2_0 artifacts retain their separate patched native
 lookup/MTP/DFlash2 path and TensorFold-inspired target-row policy. Its matching
@@ -99,6 +122,16 @@ See **[the nine speedups and compatibility guide](docs/ternary-speedups.md)** fo
 defaults, exactness boundaries, released native runtimes and source-only build
 instructions. The tests and native compile gates run without a model; they do
 not claim measured hardware output parity or a throughput gain.
+
+### EAGLE-4 (additional acceleration paths)
+
+The opt-in **eagle4_gguf** mode uses a separately supplied native EAGLE-4 runtime
+and a verified Qwen3.8 target/draft pair. The separate **EAGLE-4 server** entry
+connects to a compatible user-managed SGLang server. Both preserve existing
+model and acceleration defaults; neither attaches an arbitrary drafter to Bonsai
+or adds EAGLE-4 to MLX. See the
+[EAGLE-4 setup and platform boundaries](docs/eagle4-acceleration.md).
+- [Optional Qwen4 35B A3B presets](docs/qwen4-presets.md): stock and abliterated profiles on a shared ternary backbone.
 
 ### Desktop controls, chat and model memory
 
@@ -196,7 +229,11 @@ plus runtime/app data. Custom models have their own preparation requirements.
 
 **Auto speed** and **Retune** separately compare conservative execution settings
 on supported loaded MLX and llama.cpp models, accepting repeatable gains only
-with the same calibration tokens. Strata's **Check placement** reports its
+with the same calibration tokens. Bonsai 2.5 uses an explicit bounded **Retune**
+for native MTP length, batch and attention flags; matching measured profiles are
+restored without repeated startup benchmarks. Retune uses actual load/sample times
+to stop before a comparison cannot be completed, showing the measured coverage. Its exact-prefix reuse setting
+and chat TTFT/draft-acceptance counters report native behavior. Strata's **Check placement** reports its
 configuration; it does not run the upstream quick/thorough tuner or claim a
 measured gain. Strata and unsupported offloaded Transformers placements remain
 inference only. Supported resident CPU, MPS and CUDA placements can use the
@@ -275,6 +312,15 @@ comparison that cannot fit reports an error. Progress and token counts reflect t
 passes, merges and comparisons that actually ran.
 See [Best Work, tool handoffs and telemetry](docs/best-work-handoffs.md).
 
+**Pro recurrent depth:** Supported language decoders now reuse a middle layer
+window for **B neural passes when B branches are routed**, including revisions
+and synthesis. This is separate from the Best Work text-pass setting. Pro off
+keeps ordinary execution. Selected Pro media tools carry the same B into
+compatible image/video/audio denoisers and perceptual reviews, with verified
+shared-cache, beam and packed BitNet adapters. Diffusion steps and the ordinary
+media runtimes stay unchanged. See [runtime support, exact pass semantics and
+validation limits](docs/pro-recurrent-depth.md).
+
 The new workflows coexist with ordinary streaming, Learn, RSI and both **Sleep EWC**
 sources: **Verified episodes (original Sleep/EWC)** and **Current chat exchanges**.
 Older adapter formats have explicit restore/import paths, and evaluation runs keep
@@ -291,7 +337,7 @@ The merged revision passed all six platform/Python CI lanes and real MLX CPU and
 Metal learning tests. These include smaller packed Bonsai/CRACK layouts; full 27B
 recall, throughput and peak memory have not been measured in these runs.
 [Completed validation and release record](docs/validation/test-time-learning.md#merged-revision-and-published-release-pr-17)
-· [Downloads](https://github.com/Eabusham2/smart-ai-studio/releases/tag/latest)
+· [Downloads](https://github.com/Eabusham2/smart-ai-studio/releases/latest)
 · [Research coverage and offline-training exclusions](docs/ttt-research-coverage.md)
 
 ## 🤖 Model Matrix & Architectures
@@ -440,13 +486,13 @@ smoke check.
 
 ### Choose your download
 
-[Open the current release](https://github.com/Eabusham2/smart-ai-studio/releases/tag/latest).
+[Open the current release](https://github.com/Eabusham2/smart-ai-studio/releases/latest).
 
 | Computer | Full app with dependencies | Smaller Setup download |
 | --- | --- | --- |
-| Apple Silicon Mac | [Mac installer](https://github.com/Eabusham2/smart-ai-studio/releases/download/latest/Install-SmartAI-macOS-Full.zip), or [portable ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/download/latest/SmartAI-macOS-arm64-portable.zip) | [Mac Setup ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/download/latest/SmartAI-macOS-arm64-Setup.zip) |
-| Windows x64 | [Windows portable ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/download/latest/SmartAI-Windows-x86_64-portable.zip) | [Windows Setup ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/download/latest/SmartAI-Windows-x86_64-Setup.zip) |
-| Linux x64 | [Linux portable downloader](https://github.com/Eabusham2/smart-ai-studio/releases/download/latest/Download-SmartAI-Linux.sh) | [Linux Setup ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/download/latest/SmartAI-Linux-x86_64-Setup.zip) |
+| Apple Silicon Mac | [Mac installer](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/Install-SmartAI-macOS-Full.zip), or [portable ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-macOS-arm64-portable.zip) | [Mac Setup ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-macOS-arm64-Setup.zip) |
+| Windows x64 | [Windows portable ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-Windows-x86_64-portable.zip) | [Windows Setup ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-Windows-x86_64-Setup.zip) |
+| Linux x64 | [Linux portable downloader](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/Download-SmartAI-Linux.sh) | [Linux Setup ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-Linux-x86_64-Setup.zip) |
 
 **Mac:** Quit SmartAI, download the installer ZIP, extract it, then double-click
 the included `Install-SmartAI-macOS-Full.command`. The ZIP preserves the permission
@@ -491,10 +537,11 @@ not installed.
 
 The app stays at its existing location. Chat and learning data, bundled models,
 custom user files and external data paths are preserved; model weights are moved
-locally rather than downloaded again. A previous-version backup remains beside
-the app. If the updated app fails to start, the helper restores the previous
-version. Updates require a writable installation folder and enough space for the
-download, unpacked app and retained backup.
+locally rather than downloaded again. The old package is temporarily moved for
+rollback, never copied. If the updated app fails to start, the helper restores
+the previous version. After verified startup it removes the old package and
+unused scaffolding, so successful updates retain no previous-version backup.
+Updates require temporary space for the download and unpacked app.
 
 Install a release containing this updater once to enable it in an older app.
 Source checkouts continue to use Git for updates. A read-only app, including one
@@ -509,7 +556,7 @@ python3 build_app.py
 
 Output packages created in `dist/`:
 * **macOS**: `dist/SmartAI.app` and `dist/SmartAI-macOS-arm64.zip`
-* **Windows**: `dist/SmartAI-Windows.zip` (with `SmartAI.bat` standalone launcher)
+* **Windows**: `dist/SmartAI-Windows.zip` (with `SmartAI.bat` standalone launcher; release builds add `SmartAI.exe`)
 * **Linux**: `dist/SmartAI-Linux-x86_64.tar.gz`
 
 ---
@@ -537,3 +584,7 @@ For commercial licensing agreements and enterprise pricing, contact: `licensing@
 `token-streaming`, `conversation-history`, `persistent-memory`, `online-learning`, `test-time-learning`, `model-checkpoints`,
 `document-ingestion`, `document-adapters`, `model-evaluation`, `memory-monitoring`, `python`, `macos`,
 `windows`, `linux`, `portable-app`, `model-placement`, `speculative-decoding`, `context-management`
+
+### Vendor NPU inference (optional)
+
+The NPU checkbox enables explicit vendor execution for compatible local exports. See [NPU compatibility, setup and verification](docs/npu-acceleration.md). Existing native GGUF/MTP and media routes remain unchanged unless the exact model has an implemented compatible NPU graph.

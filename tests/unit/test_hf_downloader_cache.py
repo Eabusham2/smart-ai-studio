@@ -383,3 +383,69 @@ def test_cache_resolution_keeps_empty_allowlist_and_uses_only_selected_revision(
     assert hf_downloader.resolve_cached_model_path(info) is None
     assert calls == [{"repo_id": "owner/model", "revision": "a" * 40,
                       "local_files_only": True, "allow_patterns": []}]
+
+
+def test_source_overlay_does_not_keep_other_model_manifest_or_paths():
+    from core.hf_downloader import merge_model_artifact_selection
+    base = {"repo_id": "owner/mlx", "repo_revision": "a"*40, "download_required_files": ["mlx.safetensors"],
+            "download_allow_patterns": ["mlx.safetensors"], "component_paths": {"encoder": "old"},
+            "path": "/old", "short_name": "Model"}
+    selected = {"repo_id": "owner/gguf", "repo_revision": "b"*40, "gguf_file": "selected.gguf"}
+    result = merge_model_artifact_selection(base, selected)
+    assert result == {**selected, "short_name": "Model"}
+    assert merge_model_artifact_selection(base, {"short_name": "Renamed"})["path"] == "/old"
+    assert "download_required_files" not in merge_model_artifact_selection(base, {"repo_revision": "c"*40})
+    assert "gguf_sha256" not in merge_model_artifact_selection(
+        {"repo_id": "owner/gguf", "gguf_file": "old.gguf", "gguf_sha256": "old"},
+        {"gguf_file": "selected.gguf"})
+
+
+def test_stale_component_repo_and_missing_hint_recover_exact_snapshot(tmp_path, monkeypatch):
+    from core import hf_downloader, hf_transfer
+    def snapshot(repo):
+        p = tmp_path / ("models--" + repo.replace("/", "--")) / "snapshots" / ("a"*40)
+        p.mkdir(parents=True)
+        return p
+    wrong, right = snapshot("owner/wrong"), snapshot("owner/right")
+    (wrong / "model.gguf").write_bytes(b"wrong")
+    (right / "model.gguf").write_bytes(b"correct")
+    missing = tmp_path / "incomplete"
+    missing.mkdir()
+    calls = []
+    def exact(**kwargs):
+        calls.append(kwargs)
+        return str(right)
+    monkeypatch.setattr(hf_transfer, "snapshot_download", exact)
+    info = {"repo_id": "owner/right", "repo_revision": "a"*40,
+            "download_required_files": ["model.gguf"], "path": str(wrong)}
+    assert hf_downloader.resolve_cached_model_path(info) == str(right)
+    assert hf_downloader.resolve_cached_model_path({**info, "path": str(missing)}) == str(right)
+    assert all(call["repo_id"] == "owner/right" and call["local_files_only"] for call in calls)
+
+
+def test_direct_pinned_snapshot_cannot_ignore_missing_required_files(tmp_path):
+    from core.controller_runtime import resolve_local_snapshot
+    folder = tmp_path / "model"
+    folder.mkdir()
+    (folder / "selected.gguf").write_bytes(b"fixture")
+    with pytest.raises(RuntimeError, match="missing required"):
+        resolve_local_snapshot(str(folder), required_files=["selected.gguf", "companion.gguf"])
+
+
+def test_raw_socket_reset_uses_https_fallback_once(monkeypatch):
+    from core import hf_transfer
+    monkeypatch.delenv("HF_HUB_DISABLE_XET", raising=False)
+    calls = []
+    def download(*args, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise ConnectionResetError(errno.ECONNRESET, "connection reset")
+        assert kwargs["force_download"] is True
+        assert os.environ["HF_HUB_DISABLE_XET"] == "1"
+        return "/cached/weights"
+    _fake_hub(monkeypatch, file_download=download)
+    assert hf_transfer.hf_hub_download("owner/model", filename="model.bin") == "/cached/weights"
+    assert len(calls) == 2
+    assert "HF_HUB_DISABLE_XET" not in os.environ
+    monkeypatch.setenv("HF_HUB_DISABLE_XET", "1")
+    assert hf_transfer._retry_kind(ConnectionResetError(errno.ECONNRESET, "reset")) == "retry"

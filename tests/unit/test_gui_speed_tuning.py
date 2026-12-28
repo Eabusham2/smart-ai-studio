@@ -414,6 +414,7 @@ def test_text_tab_switch_uses_async_loader_without_implicit_download(cached, loc
     namespace = {
         "os": os, "is_model_cached_locally": lambda _repo: cached,
         "format_parameter_count": lambda value: str(value),
+        "remember_session_preferences": Mock(),
     }
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
     local_path = tmp_path / "model.gguf"
@@ -443,6 +444,7 @@ def test_text_tab_switch_uses_async_loader_without_implicit_download(cached, loc
     ):
         setattr(app, name, Mock())
     namespace["_on_switch_model_tab"](app, "m")
+    namespace["remember_session_preferences"].assert_called_once_with(app, active_model="m")
     app._clear_media_previews.assert_called_once_with()
     app.engine.load_model.assert_not_called()
     if cached or local:

@@ -134,8 +134,9 @@ def test_retry_is_allocation_only_bounded_and_preserves_every_semantic_argument(
     loaded, plan = placement.load_gguf_with_placement(factory, model_path=str(path), n_ctx=4096, type_k=1, type_v=1)
     assert loaded is model and plan["status"] == "applied"
     assert len(calls) == 2 and calls[1]["n_gpu_layers"] < calls[0]["n_gpu_layers"]
-    assert {key: value for key, value in calls[0].items() if key != "n_gpu_layers"} == {
-        key: value for key, value in calls[1].items() if key != "n_gpu_layers"}
+    assert calls[0]["use_mmap"] is False and calls[1]["use_mmap"] is True
+    assert {key: value for key, value in calls[0].items() if key not in {"n_gpu_layers", "use_mmap"}} == {
+        key: value for key, value in calls[1].items() if key not in {"n_gpu_layers", "use_mmap"}}
     assert calls[1]["model_path"] == str(path) and calls[1]["n_ctx"] == 4096
     calls.clear()
     failure = Mock(side_effect=ValueError("unsupported tensor encoding"))
@@ -173,7 +174,7 @@ def test_gguf_backend_load_reports_plan_and_invalid_format_error(tmp_path, monke
     assert backend.load_model()
     assert backend.model is model and backend.memory_placement["status"] == "applied"
     assert backend.memory_placement["context_tokens"] == 1234
-    assert factory.call_args.kwargs["use_mmap"] and not factory.call_args.kwargs["use_mlock"]
+    assert not factory.call_args.kwargs["use_mmap"] and not factory.call_args.kwargs["use_mlock"]
     factory.reset_mock()
     path.write_bytes(b"invalid")
     assert not backend.load_model()
@@ -262,3 +263,19 @@ def test_prism_token_count_uses_worker_ids_for_whole_message_sequence(tmp_path):
                                       stdout=io.StringIO('{"status":"ok","tokens":[1,24,36,87,91]}\n'))
     assert backend.count_tokens([{"content": "中"}, {"content": "📦"}]) == 5
     assert json.loads(requests.getvalue()) == {"op": "tokenize", "text": "中\n📦"}
+
+@pytest.mark.parametrize("backend", ["cuda", "sycl0", "vulkan", "hip", "opencl"])
+def test_full_offload_avoids_duplicate_mapping_without_reducing_context(backend):
+    hw = hardware(ram=24, gpu=7)
+    hw["gpu_backend"] = backend
+    plan = placement.plan_gguf_placement(model_metadata(1), context_tokens=4096, hardware=hw)
+    assert plan["n_gpu_layers"] == 25
+    assert plan["use_mmap"] is False and not plan["file_backed_paging"]
+    assert plan["context_tokens"] == 4096 and plan["kv_precision"] == "f16"
+
+def test_metal_and_cpu_keep_direct_mapping():
+    hw = hardware(ram=24, gpu=24, unified=True)
+    plan = placement.plan_gguf_placement(model_metadata(1), context_tokens=4096, hardware=hw)
+    assert plan["n_gpu_layers"] == 25 and plan["use_mmap"]
+    cpu = placement.plan_gguf_placement(model_metadata(1), context_tokens=4096, hardware=hardware(gpu=0))
+    assert cpu["n_gpu_layers"] == 0 and cpu["use_mmap"]

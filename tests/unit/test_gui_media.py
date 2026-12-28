@@ -135,6 +135,12 @@ def test_media_transcript_uses_real_preview_without_tool_dialogue(tk_root, tmp_p
     assert state["active"] and state["preview"] is None
     app._update_generation_visual("running", 0.1, "Loading model")
     assert state["preview"] is None
+    from PIL import Image
+    app._update_generation_visual("running", 0.5, "Sampling step 4/8")
+    app._update_generation_preview("running", {"kind":"image","image":Image.new("RGB",(16,16)), "label":"Live latent preview"})
+    assert state["status"].cget("text") == "Sampling step 4/8"
+    assert state["preview_label"].cget("text") == "Live latent preview"
+    assert state["frame"].pack_slaves().index(state["preview"]) < state["frame"].pack_slaves().index(state["status"])
     app._append_tool_call("media_generate", "prompt", json.dumps({
         "status": "success", "kind": "image", "path": str(source), "visual_id": "running",
     }))
@@ -143,6 +149,10 @@ def test_media_transcript_uses_real_preview_without_tool_dialogue(tk_root, tmp_p
     assert "Tool Execution" not in app.chat_stream.get("1.0", "end")
     assert len(app.chat_history[app.active_tab_id]) == 1
     assert app.chat_history[app.active_tab_id][0]["media"]["path"] == str(source)
+    # The final tool response must not create another card or history entry.
+    app._append_media_result("image", str(source), visual_id="running")
+    assert len(app.chat_history[app.active_tab_id]) == 1
+    assert state["preview"].winfo_exists()
     source.unlink()
     app._append_media_result("image", str(source), record=False)
     assert len(app.chat_history[app.active_tab_id]) == 1
@@ -151,3 +161,215 @@ def test_media_transcript_uses_real_preview_without_tool_dialogue(tk_root, tmp_p
     app._clear_media_previews()
     assert not app._generation_visuals
     assert not state["frame"].winfo_exists()
+
+
+def test_final_stream_reformat_does_not_delete_completed_media_card(tk_root):
+    from core.gui_media import stream_has_media_card
+    stream = tk.Text(tk_root)
+    stream.pack()
+    previous = tk.Frame(stream)
+    stream.window_create("end", window=previous)
+    stream.mark_set("response", "end-1c")
+    stream.mark_gravity("response", "left")
+    stream.insert("end", "Generating…\n")
+    assert not stream_has_media_card(stream, "response", {"old": {"frame": previous}})
+    card = tk.Frame(stream)
+    stream.window_create("end", window=card)
+    stream.insert("end", "\nImage complete.")
+    assert stream_has_media_card(stream, "response", {"new": {"frame": card}})
+    assert str(card) in stream.window_names()
+
+
+def test_used_tool_card_reveals_exact_call_and_unabridged_result(tk_root):
+    from core.gui_tool_calls import append_tool_card
+    stream = tk.Text(tk_root)
+    stream.pack()
+    exchange = {"name": "read_file", "call": '<tool_call>{"name":"read_file","arguments":{"path":"x"}}</tool_call>',
+                "result": "actual\n" + "z" * 1600 + "\nlast line", "ok": True}
+    button = append_tool_card(stream, exchange)
+    assert "Used tool" in button.cget("text")
+    assert "<tool_call>" not in stream.get("1.0","end")
+    button.invoke()
+    tk_root.update()
+    dialogs = [child for child in stream.winfo_children() if isinstance(child, tk.Toplevel)]
+    assert len(dialogs) == 1
+    detail = next(w for frame in dialogs[0].winfo_children() for w in frame.winfo_children() if isinstance(w, tk.Text))
+    assert exchange["call"] in detail.get("1.0","end")
+    assert exchange["result"] in detail.get("1.0","end")
+
+
+# Multi-round chat reasoning display regressions.
+from core.gui_thinking import (
+    ReasoningParser, ThinkingTiming, completed_display_segments,
+    reasoning_round_start, REASONING_ROUND_END, strip_reasoning_round_boundaries,
+)
+
+
+def test_tool_rounds_keep_per_stage_implicit_reasoning_and_answer():
+    first = "planning</think>first answer"
+    second = "more deliberation</think>final answer"
+    combined = (reasoning_round_start(True) + first + REASONING_ROUND_END
+                + "\nTool result\n" + reasoning_round_start(True) + second + REASONING_ROUND_END)
+    expected = [(True, "planning"), (False, "first answer"),
+                (False, "\nTool result\n"), (True, "more deliberation"), (False, "final answer")]
+    assert completed_display_segments(combined, starts_in_thought=True) == expected
+    parser = ReasoningParser(True)
+    events = [event for char in combined for event in parser.feed(char)] + parser.feed("", final=True)
+    assert "".join(v for k, v in events if k == "text") == "first answer\nTool result\nfinal answer"
+    assert "".join(v for k, v in events if k == "thought") == "planningmore deliberation"
+    assert strip_reasoning_round_boundaries(combined) == first + "\nTool result\n" + second
+
+
+def test_unknown_hint_and_plain_reply_keep_correct_final_classification():
+    raw = (reasoning_round_start(False) + "first</think>answer" + REASONING_ROUND_END
+           + reasoning_round_start(False) + "second</think>answer2" + REASONING_ROUND_END
+           + reasoning_round_start(True) + "plain `</think>` example" + REASONING_ROUND_END)
+    assert completed_display_segments(raw) == [(True, "first"), (False, "answer"),
+                                              (True, "second"), (False, "answer2"),
+                                              (False, "plain `</think>` example")]
+
+
+def test_round_boundary_resets_unterminated_code_and_timing():
+    raw = reasoning_round_start(False) + "unfinished ```" + REASONING_ROUND_END
+    second = reasoning_round_start(True) + "thought</think>answer" + REASONING_ROUND_END
+    assert completed_display_segments(raw + second) == [
+        (False, "unfinished ```"), (True, "thought"), (False, "answer")]
+    timing = ThinkingTiming()
+    timing.feed(raw, 1)
+    timing.feed(reasoning_round_start(True), 2)
+    timing.feed("thought</think>answer", 4)
+    timing.feed(REASONING_ROUND_END, 5)
+    assert timing.durations(completed_display_segments(raw + second)) == [3.0]
+
+
+def test_collapsed_thought_delimiter_padding_does_not_create_blank_display_lines(tk_root):
+    """Real Tk display chars and line geometry: live and replay are compact."""
+    from types import SimpleNamespace
+    from core.gui_thinking import ThinkingStream, render_segments, completed_display_segments
+    from core.tool_transcript import assistant_output_payload
+    stream = tk.Text(tk_root, wrap="word", spacing1=6, spacing3=6)
+    stream.pack(fill="both", expand=True)
+    app = SimpleNamespace(chat_stream=stream, thinking_cache={}, thinking_expanded={},
+                          thinking_meta={}, _think_counter=0, _code_counter=0,
+                          _on_toggle_thinking_dropdown=lambda tid: None,
+                          _render_styled_markdown=lambda value: stream.insert("end", value))
+    raw = "<think>actual reason</think>\n\n \nHi there!\n\nNext paragraph."
+    renderer = ThinkingStream(app)
+    for chunk in ("<think>actual reason</think>", "\n", "\n ", "\nHi there!", "\n\nNext paragraph."):
+        renderer.feed(chunk)
+    renderer.feed("", final=True)
+    def check():
+        visible = stream.tk.call(stream._w, "get", "-displaychars", "1.0", "end-1c")
+        assert visible.endswith("\nHi there!\n\nNext paragraph.")
+        assert not visible.endswith("\n\nHi there!\n\nNext paragraph.")
+        assert "actual reason" not in visible
+        tk_root.update_idletasks()
+        btn = stream.dlineinfo("1.0")
+        ans = stream.dlineinfo(stream.search("Hi there!", "1.0"))
+        assert btn is not None and ans is not None
+        assert ans[1] - btn[1] <= btn[3] + 16
+    check()
+    stream.delete("1.0", "end")
+    render_segments(app, completed_display_segments(raw))
+    check()
+    saved = assistant_output_payload(raw)
+    assert saved["raw_model_output"] == raw
+    assert "actual reason" in saved["model_content"]
+    assert "\n\n \nHi there!" in saved["model_content"]
+
+
+@pytest.mark.parametrize("message", [
+    "generate an image", "make an image of a forest", "draw me a car",
+    "generate_image landscape", "render_bezier_art", "draw bezier",
+    "crawl web for flowers", "google sunrise", "web_search flowers",
+    "fetch url https://example.test", "read file report.txt", "show file report.txt",
+    "write_file notes.txt hello", "edit_file notes.txt|old|new",
+    "find files", "list files", "ls directory", "bash echo hi",
+    "terminal what is a shell?", "python print(1)", "run_terminal command",
+    "calculate 2+2", "derivative of x^2", "integral of x",
+    "system specs", "hardware info", "system_monitor", "sql_query SELECT 1",
+    "analyze file sample.csv", "search memory for test", "chat history",
+    "remember my name", "grep something", "git status", "git diff", "git log",
+    "lint example.py", "db schema", "top processes", "export chat",
+    "learn about trees", "explain which MCP tool is suitable",
+    "/imageology is not a command", "/learner is not a command",
+])
+def test_plain_chat_has_no_legacy_direct_tool_or_learning_router(message):
+    from core.gui_command_routing import direct_tool_command, is_learning_command
+    assert direct_tool_command(message) is None
+    assert not is_learning_command(message)
+
+
+def test_explicit_slash_commands_preserved_without_invented_prompts():
+    from core.gui_command_routing import direct_tool_command, is_learning_command, split_command
+    assert direct_tool_command("/image Red and BLUE flowers")[1] == {"prompt": "Red and BLUE flowers"}
+    assert direct_tool_command("/DRAW an original scene")[1] == {"prompt": "an original scene"}
+    assert direct_tool_command("/export") == ("export_chat_history", {}, None)
+    for command in ("/image", "/draw", "/export extra"):
+        assert direct_tool_command(command)[2]
+    assert is_learning_command("/learn")
+    assert split_command("/LEARN Learning about trees") == ("/learn", "Learning about trees")
+    assert not is_learning_command("learn about trees")
+
+
+def test_real_desktop_routes_natural_language_to_active_model(tk_root, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from app_gui import SmartAIChatbotApp
+    from config.settings import get_settings
+    app = SmartAIChatbotApp(tk_root, settings=get_settings(backend="mock", database_path=str(tmp_path / "route.db")))
+    seen = []
+    def stream(prompt, **options):
+        seen.append(prompt)
+        yield "Model-selected response."
+    app.multimodal = SimpleNamespace(busy=False, handle_command=lambda msg: None, stream_solve=stream)
+    def reject_direct(*args, **kwargs):
+        pytest.fail("Ordinary chat bypassed the active model")
+    monkeypatch.setattr(app.tools, "execute_tool", reject_direct)
+    for message in ("generate an image", "google weather", "remember my favorite color",
+                    "learn about flowers", "which MCP tool should I use?"):
+        app._set_generating_state(True)
+        app._process_message_thread(message, message)
+        tk_root.update()
+        assert seen[-1] == message
+        assert app.chat_history[app.active_tab_id][-1]["content"] == "Model-selected response."
+
+
+def test_live_latent_projection_uses_real_input_and_temporal_samples():
+    import numpy as np
+    from core.media_live_preview import latent_image
+    array = np.zeros((1,3,3,4,5), dtype=np.float32)
+    array[:,0,0] = 1
+    array[:,1,1] = 1
+    array[:,2,2] = 1
+    strip = latent_image(array, video_layout="bcthw")
+    assert strip.size == (15,4)
+    assert strip.getpixel((0,0))[0] > strip.getpixel((0,0))[1]
+    assert strip.getpixel((5,0))[1] > strip.getpixel((5,0))[2]
+    assert strip.getpixel((10,0))[2] > strip.getpixel((10,0))[0]
+
+
+def test_routine_notices_never_append_and_old_notices_do_not_render(tk_root):
+    from types import SimpleNamespace
+    from app_gui import SmartAIChatbotApp
+    app = SmartAIChatbotApp.__new__(SmartAIChatbotApp)
+    pause = "Temporarily pausing text to make RAM available for media; conversation history is retained."
+    restore = "Text model restored; continuing with the same conversation."
+    # No widget or archive state needed for a routine lifecycle notification.
+    app._append_ai_message(pause, studio_status=True)
+    app._append_ai_message(restore, studio_status=True)
+    app.active_tab_id = "text"
+    app.settings = SimpleNamespace(learning_implementation="legacy")
+    app.chat_stream = tk.Text(tk_root)
+    rows = [{"role":"user","content":"make a picture"},
+            {"role":"assistant","content":pause,"studio_status":True},
+            {"role":"assistant","content":restore},  # legacy
+            {"role":"assistant","content":"Text restore failed: error","studio_status":True},
+            {"role":"assistant","content":"ordinary reply"}]
+    app.chat_history = {"text": rows.copy()}
+    app._append_rendered_user_turn = Mock()
+    app._append_rendered_ai_turn = Mock()
+    app._scroll_chat_to_bottom = Mock()
+    app._render_tab_transcript()
+    assert [call.args[0] for call in app._append_rendered_ai_turn.call_args_list] == [
+        "Text restore failed: error", "ordinary reply"]
+    assert app.chat_history["text"] == rows

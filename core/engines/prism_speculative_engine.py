@@ -152,6 +152,7 @@ class PrismSpeculativeReasoningBackend:
         # output allowance here, using this same server's tokenizer.
         self.context_budget_tokens: Optional[int] = None
         self.n_gpu_layers = int(n_gpu_layers)
+        self._native_loading_args = []
         self.n_threads = n_threads
         self.n_threads_batch = n_threads_batch
         self.mmproj_path = mmproj_path
@@ -213,6 +214,8 @@ class PrismSpeculativeReasoningBackend:
                                 max_draft_tokens=self.max_draft_tokens)
         self._runtime_receipt = receipt
         self._plan = plan
+        from core.native_model_loading import probe_native_unmapped_args
+        self._native_loading_args = probe_native_unmapped_args(self.server_path, self._runtime_env(), self.n_gpu_layers, cancelled=cancelled)
         return {"status": "ready", "plan": plan.as_dict(), "model_loaded": False,
                 "message": "Local artifacts and native verifier receipt match; model output and speed have not been measured."}
 
@@ -235,7 +238,7 @@ class PrismSpeculativeReasoningBackend:
         if self.adapter_path:
             command += ["--lora", self.adapter_path]
         command += speculative_arguments(self._plan, self.draft_model_path)
-        return command
+        return command + self._native_loading_args
 
     def _runtime_env(self) -> Dict[str, str]:
         # llama-server accepts many argument environment variables.  An ambient
@@ -307,37 +310,42 @@ class PrismSpeculativeReasoningBackend:
                 ) or ""
             if cancelled_now():
                 raise RuntimeError("Native model loading cancelled")
-            port = self._free_port()
-            command = self._build_command(port)
-            environment = self._runtime_env()
-            if cancelled_now():
-                raise RuntimeError("Native model loading cancelled")
-            self._process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                             env=environment)
-            self._port = port
-            deadline = time.monotonic() + 180.0
-            while time.monotonic() < deadline and not cancelled_now():
-                if self._process.poll() is not None:
-                    raise RuntimeError("The native server exited before becoming ready")
-                try:
-                    result = self._request("/health", timeout=1.0)
-                    if result.get("status") != "ok":
-                        raise RuntimeError("The native server is still loading")
-                    if cancelled_now():
-                        raise RuntimeError("Native model loading cancelled")
-                    if self.training_base_model_id:
-                        self._lora_api_verified = self._verify_served_adapter()
-                    self.model = self.tokenizer = _NativeModelProxy(self)
-                    self.is_loaded = True
-                    return True
-                except (OSError, RuntimeError, http.client.HTTPException):
-                    self._cancelled.wait(0.1)
-            raise RuntimeError("Native server startup was cancelled or timed out")
+            self._start_verified_server(cancelled_now)
+            return True
         except Exception as exc:
             self.last_error = str(exc)
             self.unload_model()
             return False
+
+    def _start_verified_server(self, cancelled_now, *, startup_timeout=180.0):
+        """Start one already-verified target. Caller owns cleanup and cancellation."""
+        port = self._free_port()
+        command = self._build_command(port)
+        environment = self._runtime_env()
+        if cancelled_now():
+            raise RuntimeError("Native model loading cancelled")
+        self._process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         env=environment)
+        self._port = port
+        deadline = time.monotonic() + startup_timeout
+        while time.monotonic() < deadline and not cancelled_now():
+            if self._process.poll() is not None:
+                raise RuntimeError(f"The native server exited before becoming ready (code {self._process.poll()})")
+            try:
+                result = self._request("/health", timeout=1.0)
+                if result.get("status") != "ok":
+                    raise RuntimeError("The native server is still loading")
+                if cancelled_now():
+                    raise RuntimeError("Native model loading cancelled")
+                if self.training_base_model_id:
+                    self._lora_api_verified = self._verify_served_adapter()
+                self.model = self.tokenizer = _NativeModelProxy(self)
+                self.is_loaded = True
+                return True
+            except (OSError, RuntimeError, http.client.HTTPException):
+                self._cancelled.wait(0.1)
+        raise RuntimeError("Native server startup was cancelled or timed out")
 
     def _connect(self, timeout: float) -> http.client.HTTPConnection:
         if self._port is None or self._cancelled.is_set():
@@ -368,6 +376,9 @@ class PrismSpeculativeReasoningBackend:
             self.cancel_generation()
             raise RuntimeError("Native request cancelled")
 
+    def _child_http_headers(self):
+        return {}
+
     def _request(self, path: str, payload: Optional[Dict[str, Any]] = None,
                  timeout: float = 120.0) -> Dict[str, Any]:
         with self._io_lock:
@@ -376,7 +387,7 @@ class PrismSpeculativeReasoningBackend:
             try:
                 raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8") if payload is not None else None
                 connection.request("POST" if payload is not None else "GET", path, body=raw,
-                                   headers={"Content-Type": "application/json"})
+                                   headers={"Content-Type": "application/json", **self._child_http_headers()})
                 self._remember_socket(connection)
                 response = connection.getresponse()
                 body = response.read(16 * 1024 * 1024 + 1)
@@ -478,7 +489,8 @@ class PrismSpeculativeReasoningBackend:
             try:
                 connection.request("POST", "/completion",
                                    body=json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8"),
-                                   headers={"Content-Type": "application/json", "Accept": "text/event-stream"})
+                                   headers={"Content-Type": "application/json", "Accept": "text/event-stream",
+                                            **self._child_http_headers()})
                 self._remember_socket(connection)
                 response = connection.getresponse()
                 if response.status != 200:
@@ -616,7 +628,10 @@ class PrismSpeculativeReasoningBackend:
 
     def _record_generation(self, item: Dict[str, Any]) -> None:
         timings = item.get("timings") if isinstance(item.get("timings"), dict) else {}
-        prompt_tokens = item.get("tokens_evaluated", timings.get("prompt_n"))
+        prompt_tokens = item.get("tokens_evaluated")
+        if type(prompt_tokens) is not int:
+            evaluated, cached = timings.get("prompt_n"), timings.get("cache_n", 0)
+            prompt_tokens = evaluated + cached if type(evaluated) is int and type(cached) is int else None
         completion_tokens = item.get("tokens_predicted", timings.get("predicted_n"))
         usage = None
         if all(type(value) is int and value >= 0 for value in (prompt_tokens, completion_tokens)):

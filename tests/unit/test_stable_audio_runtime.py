@@ -193,12 +193,14 @@ def test_prepare_requires_original_pin_and_preserves_local_lora(tmp_path, monkey
     assert not setups[0].get("cpu_probe")
 
 
-def test_worker_uses_local_publisher_constructor_lora_and_real_sampler_steps(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reference", [False, True])
+def test_worker_uses_local_publisher_constructor_lora_and_real_sampler_steps(tmp_path, monkeypatch, reference):
     root = tmp_path / "snapshot"
     original_config = _snapshot(root)
     calls, events = [], []
     torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False),
-                            backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)))
+                            backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
+                            from_numpy=lambda array: array)
     def load(config, checkpoint, **options):
         assert checkpoint == str(root / "model.safetensors")
         conditioner = config["model"]["conditioning"]["configs"][0]["config"]
@@ -225,14 +227,23 @@ def test_worker_uses_local_publisher_constructor_lora_and_real_sampler_steps(tmp
         _write_wave(path)
     monkeypatch.setattr(runtime, "_native_components", lambda **kwargs: (torch, Model, load))
     monkeypatch.setattr(runtime, "_event", lambda value, message: events.append((value, message)))
-    monkeypatch.setitem(sys.modules, "soundfile", SimpleNamespace(write=write))
+    monkeypatch.setitem(sys.modules, "soundfile", SimpleNamespace(write=write,
+        read=lambda path, **_: (np.full((8000, 1), 0.25, dtype=np.float32), 8000)))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
     request = {"model_path": str(root), "required_files": ["model_config.json", "model.safetensors"],
                "device": "cpu", "lora_files": ["/local/learned.safetensors"], "steps": 2,
                "prompt": "music", "duration": 1.0, "cfg_scale": 1.0, "seed": 42,
                "output_path": str(tmp_path / "actual.wav")}
+    if reference:
+        request["audio_path"] = str(tmp_path / "source.wav")
     runtime._native_worker(request)
+    if reference:
+        rate, samples = calls[2][1]["init_audio"]
+        assert rate == 8000 and samples.shape == (1, 8000)
+        assert calls[2][1]["init_noise_level"] == 0.5
+    else:
+        assert "init_audio" not in calls[2][1]
     assert calls[0] == ("load", {"device": "cpu", "model_half": False})
     assert calls[1] == ("lora", request["lora_files"])
     assert [msg for _, msg in events if "denoising step" in msg] == [
@@ -355,3 +366,18 @@ def test_mlx_preset_worker_uses_selected_snapshot_and_writes_stereo(repo, tmp_pa
     assert calls == [dict(text="rain", duration=1.0, steps=8, cfg_scale=1.0, seed=42)]
     with wave.open(str(output), "rb") as audio:
         assert (audio.getnchannels(), audio.getnframes(), audio.getframerate()) == (2, 8000, 8000)
+
+
+def test_real_audio_event_delivers_samples_without_replacing_step_label(tmp_path):
+    script = tmp_path / "fixture.py"
+    script.write_text("print('SMARTAI_AUDIO_EVENT ' + " +
+        repr(json.dumps({"value":0.5,"message":"Generating audio: denoising step 2/4",
+                         "samples":[0.125,0.7,0.25],"preview_label":"Live measured latent amplitude"})) +
+        ", flush=True)")
+    # Use the actual worker event prefix (not a synthetic UI callback).
+    script.write_text(script.read_text().replace("SMARTAI_AUDIO_EVENT ", runtime._EVENT_PREFIX))
+    previews, progress = [], []
+    runtime._run_command([sys.executable, str(script)], env=runtime._child_env(offline=True),
+        label="fixture", progress_callback=lambda *args:progress.append(args), preview_callback=previews.append)
+    assert progress[-1] == (0.5,"Generating audio: denoising step 2/4")
+    assert previews == [{"kind":"audio","samples":[0.125,0.7,0.25],"label":"Live measured latent amplitude"}]

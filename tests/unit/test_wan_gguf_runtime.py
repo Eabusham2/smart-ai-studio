@@ -54,6 +54,7 @@ def _stub_native(monkeypatch, run):
 
     monkeypatch.setitem(sys.modules, "core.gguf_image_runtime", types.SimpleNamespace(
         ensure_gguf_media_runtime=prepare,
+        native_backend_arguments=lambda executable: [],
         run_gguf_media_command=run,
         owned_process_ids=lambda: [123],
     ))
@@ -152,7 +153,9 @@ def test_actual_generated_frames_become_a_checked_mp4_and_real_previews(selectio
     assert [preview["label"] for preview in previews] == [
         "Wan sampling preview (latent projection)", "Generated Wan video frame",
     ]
-    assert all(preview["image"].size == (32, 32) for preview in previews)
+    assert previews[0]["image"].size == (96, 32)
+    assert previews[1]["image"].size == (32, 32)
+    assert calls[0][0][calls[0][0].index("--preview-interval")+1] == "1"
     assert progress[-1] == (1.0, "Video complete")
     assert not list(tmp_path.glob(".smartai-wan-*"))
     assert runtime.owned_process_ids() == [123]

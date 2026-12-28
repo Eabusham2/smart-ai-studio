@@ -28,28 +28,12 @@ def detect_system_platform() -> str:
 
 def detect_optimal_device() -> str:
     """Detects best available compute hardware across platforms."""
-    if os.environ.get("CUDA_VISIBLE_DEVICES"):
-        return "cuda"
     try:
         import torch
-        if torch.cuda.is_available():
-            return "cuda"
-        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            return "mps"
-    except Exception:
-        pass
-
-    system = platform.system()
-    if system == "Darwin" and platform.machine() == "arm64":
-        return "mps"
-    if system in {"Linux", "Windows"}:
-        try:
-            import mlx.core as mx
-            if mx.default_device() == mx.gpu:
-                return "cuda"
-        except (ImportError, OSError, RuntimeError):
-            pass
-    return "cpu"
+        from accelerator_runtime import torch_device
+        return torch_device(torch)
+    except (ImportError, OSError, RuntimeError):
+        return "cpu"
 
 
 def detect_optimal_backend() -> str:
@@ -86,7 +70,7 @@ try:
         # Platform & Backend
         os_platform: str = Field(default_factory=detect_system_platform, description="Detected OS platform")
         backend: str = Field(default_factory=detect_optimal_backend, description="Inference engine backend: mlx, torch")
-        device: str = Field(default_factory=detect_optimal_device, description="Compute device: cuda, mps, cpu")
+        device: str = Field(default_factory=detect_optimal_device, description="Compute device: cuda (including ROCm), xpu, mps, cpu")
         live_mode: bool = Field(default=True, description="Enable live neural model execution")
         use_mock: bool = Field(default=False, description="Enable mock mode for testing without GPU/neural weights")
         small_model: bool = Field(default=False, description="Use lightweight local model fallback")
@@ -108,6 +92,7 @@ try:
 
         # Bonsai 2.5 uses its publisher MTP runtime; older native drafts need
         # their explicitly selected, hash-verified patched build.
+        npu_acceleration: bool = False
         speculative_mode: str = Field(default="auto", description="Drafting: none/auto/mtp for Bonsai 2.5 MLX and GGUF; lookup/dflash2 require their matching native runtime")
         speculative_tokens: int = Field(default=4, description="Number of draft tokens K to speculate ahead")
         speculative_server_path: Optional[str] = Field(default=None, description="Local patched native server; no automatic runtime or target substitution")
@@ -123,6 +108,7 @@ try:
         speedup_max_draft_tokens: Optional[int] = None
         speedup_speculative_runtime_receipt_path: Optional[str] = None
         speedup_native_branch_count: int = 1
+        speedup_bonsai_kv_precision: Literal["f16", "q8_0"] = "f16"
 
         # Reasoning & Test-Time Search
         entropy_low_threshold: float = Field(default=0.25, description="Low entropy cutoff for Instant (N=1)")
@@ -181,6 +167,7 @@ except ImportError:
         speculative_mode: str = os.getenv("SPECULATIVE_MODE", "auto")
         speculative_tokens: int = int(os.getenv("SPECULATIVE_TOKENS", "4"))
         speculative_server_path: Optional[str] = os.getenv("SPECULATIVE_SERVER_PATH", None)
+        npu_acceleration: bool = False
         draft_model_path: Optional[str] = os.getenv("DRAFT_MODEL_PATH", None)
         draft_device: Optional[str] = os.getenv("DRAFT_DEVICE", None)
         speedup_enabled: bool = os.getenv("SPEEDUP_ENABLED", "true").lower() in ("1", "true", "yes")
@@ -193,6 +180,7 @@ except ImportError:
         speedup_max_draft_tokens: Optional[int] = field(default_factory=lambda: int(os.environ["SPEEDUP_MAX_DRAFT_TOKENS"]) if os.getenv("SPEEDUP_MAX_DRAFT_TOKENS") else None)
         speedup_speculative_runtime_receipt_path: Optional[str] = os.getenv("SPEEDUP_SPECULATIVE_RUNTIME_RECEIPT_PATH", None)
         speedup_native_branch_count: int = int(os.getenv("SPEEDUP_NATIVE_BRANCH_COUNT", "1"))
+        speedup_bonsai_kv_precision: str = os.getenv("SPEEDUP_BONSAI_KV_PRECISION", "f16")
 
         entropy_low_threshold: float = float(os.getenv("ENTROPY_LOW_THRESHOLD", "0.25"))
         entropy_high_threshold: float = float(os.getenv("ENTROPY_HIGH_THRESHOLD", "0.70"))

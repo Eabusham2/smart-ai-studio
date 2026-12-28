@@ -34,7 +34,7 @@ def _active_backend_name(engine) -> str:
     controller = getattr(engine, "controller_backend", None)
     if active == "controller" and getattr(controller, "direct_cuda_loaded", False) is True:
         return controller.direct_backend_name
-    if active == "controller" and getattr(controller, "runtime", None) in {"strata", "tensorfold_mlx"}:
+    if active == "controller" and getattr(controller, "runtime", None) in {"strata", "tensorfold_mlx", "npu_text"}:
         return controller.runtime
     if active == "gguf" and getattr(getattr(engine, "gguf_backend", None), "runtime", None) == "prism_speculative":
         return "prism_speculative"
@@ -84,6 +84,12 @@ def install_pro_runtime_hardening(cls) -> None:
     def hardened_load(self, *args, **kwargs):
         result = original_load(self, *args, **kwargs)
         if isinstance(result, dict) and result.get("status") == "loaded" and not getattr(self.settings, "use_mock", False):
+            if getattr(self.settings, "npu_acceleration", False) and result.get("backend") != "npu_text":
+                from core.npu_acceleration import describe_npu_selection
+                status = describe_npu_selection(kwargs.get("model_info") or {}, True)
+                placement = dict(result.get("memory_placement") or {})
+                placement["message"] = " ".join(filter(None, [placement.get("message"), status["message"]]))
+                result["memory_placement"] = placement
             path = str(result.get("path") or "").strip()
             if path:
                 register_loaded_model(path)
@@ -128,7 +134,7 @@ def install_pro_runtime_hardening(cls) -> None:
         metadata = dict(metadata or {})
         controller = getattr(self, "controller_backend", None)
         is_sidecar = (getattr(self, "active_backend", None) == "controller"
-                      and getattr(controller, "runtime", None) in {"strata", "tensorfold_mlx"})
+                      and getattr(controller, "runtime", None) in {"strata", "tensorfold_mlx", "npu_text"})
         native = getattr(self, "gguf_backend", None)
         is_native = (getattr(self, "active_backend", None) == "gguf"
                      and getattr(native, "runtime", None) == "prism_speculative")

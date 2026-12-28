@@ -61,6 +61,7 @@ class PlatformRouter:
         torch_available = False
         cuda_available = False
         mps_available = False
+        xpu_available = False
         gpu_count = 0
         device_name = "CPU"
 
@@ -71,6 +72,10 @@ class PlatformRouter:
                 cuda_available = True
                 gpu_count = torch.cuda.device_count()
                 device_name = torch.cuda.get_device_name(0)
+            elif getattr(torch, "xpu", None) and torch.xpu.is_available():
+                xpu_available = True
+                gpu_count = torch.xpu.device_count()
+                device_name = torch.xpu.get_device_name(0)
             elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
                 mps_available = True
                 device_name = "Apple Silicon Metal (MPS)"
@@ -96,6 +101,8 @@ class PlatformRouter:
                 device_name = "CPU (MLX)"
         elif cuda_available:
             device = "cuda"
+        elif xpu_available:
+            device = "xpu"
         elif mps_available or (not portable_mlx and mlx_available):
             device = "mps"
         else:
@@ -111,6 +118,7 @@ class PlatformRouter:
             "torch_available": torch_available,
             "cuda_available": cuda_available,
             "mps_available": mps_available,
+            "xpu_available": xpu_available,
             "gpu_count": gpu_count,
             "python_version": sys.version.split()[0],
             "executable": sys.executable
@@ -170,7 +178,7 @@ class PlatformRouter:
                             source_options["revision"] = metadata["repo_revision"]
                     if not allowed or metadata.get("backend_family") != "transformers":
                         return "none", None, None
-                    fallback_device = "cuda" if info["cuda_available"] else "mps" if info["mps_available"] else "cpu"
+                    fallback_device = "cuda" if info["cuda_available"] else "xpu" if info.get("xpu_available") else "mps" if info["mps_available"] else "cpu"
                 else:
                     print(f"[!] MLX load failed: {e}. Falling back to PyTorch/Transformers...")
                 backend = "torch"
@@ -180,14 +188,14 @@ class PlatformRouter:
                 import torch
                 from transformers import AutoModelForCausalLM, AutoTokenizer
                 device = fallback_device or info["device"]
-                dtype = torch.bfloat16 if (device == "cuda" or (device == "mps" and info["os_family"] == "macos")) else torch.float32
+                dtype = torch.bfloat16 if (device in {"cuda", "xpu"} or (device == "mps" and info["os_family"] == "macos")) else torch.float32
 
                 print(f"[*] Loading PyTorch Model from {model_path} on {device} ({dtype})...")
                 tokenizer = run_hf_operation(lambda: AutoTokenizer.from_pretrained(model_path, trust_remote_code=True, **source_options))
                 model = run_hf_operation(lambda: AutoModelForCausalLM.from_pretrained(
                     model_path,
                     torch_dtype=dtype,
-                    device_map="auto" if device == "cuda" else None,
+                    device_map="auto" if device in {"cuda", "xpu"} else None,
                     trust_remote_code=True, **source_options
                 ))
                 if device == "mps":

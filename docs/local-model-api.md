@@ -9,8 +9,8 @@ optionally set an API key, and select **Start**. The dialog shows the URL and ha
 **API memory limit** starts unchecked with **14.5 GiB** in the amount field.
 Check it before starting the server to apply that default to API requests.
 Studio remembers your selection when you reopen the dialog in the same session.
-Serving pauses the desktop memory watchdog. Stopping the server restores the
-previous desktop policy once active requests have finished cleaning up.
+Studio's desktop memory watchdog stays active if enabled. The API limit
+applies to individual requests and does not disable the desktop limit.
 
 The public model ID is always `smart-ai-studio`; `/v1/models` reports the actual
 loaded model name. Choosing Bonsai or CRACK in Studio determines which weights
@@ -115,8 +115,8 @@ parameters. Bonsai can still reason internally through its own chat template.
 This selects the loaded local model; it does not run Anthropic's Claude weights.
 Use ordinary client tools and text requests. Claude-specific hosted features,
 vision/audio inputs, and encrypted reasoning blocks are not part of this API.
-Only one generation can run at once, so avoid simultaneous subagents sharing
-this endpoint. The gateway and model variables are documented in
+Each harness subagent uses a separate request against the shared model limit.
+The gateway and model variables are documented in
 [Claude Code's gateway guide](https://code.claude.com/docs/en/llm-gateway-connect)
 and [environment reference](https://code.claude.com/docs/en/env-vars). MCP tool
 deferral behind gateways is described in the
@@ -141,7 +141,7 @@ Current Hermes requires at least 64,000 context tokens for agent tools. Before
 starting the server, unload the model, set Studio's Context to at least 65,536,
 and reload it **only if the machine has enough memory**. Set Hermes to the same
 actual window. Declaring a larger window in Hermes does not enlarge Studio's
-loaded model. Keep requests serial and use text tools. See
+loaded model. Use text tools. See
 [Hermes custom-provider documentation](https://hermes-agent.nousresearch.com/docs/integrations/providers).
 
 ## Model ownership and request behavior
@@ -153,11 +153,14 @@ Histories and tool schemas are rendered using the actual
 loaded model's chat template. Multiple system/developer messages are combined
 into one leading system turn for templates that require it; their text is kept.
 
-Starting the server reserves the model. Desktop generation, switching/unloading,
-learning, evaluation, speedup changes and Context changes wait until you stop
-serving. A second overlapping API request receives `409 model_busy`. Stopping
-the server or disconnecting a client cancels generation; unloading and app exit
-wait for backend cleanup to finish. No cancelled request is silently restarted.
+**Max concurrent agents** (1–32, default 1) limits total generation on the
+loaded model across Studio and all API clients. At capacity, Studio waits
+and additional API requests receive `409 model_busy`. Compatible MLX streams
+interleave on one owner thread with separate KV state. Single-context backends,
+Pro and weight changes take turns. Stop serving before switching or unloading
+models, evaluating, or changing speedups or Context. Disconnecting cancels
+only that request; stopping the server cancels all API requests and waits for
+decoder cleanup.
 
 The client controls `temperature`, `top_p`, output-token limit, supported stop
 strings and tool choice. No Studio system prompt, chat history, Best Work
@@ -173,6 +176,14 @@ never written to disk, even if the desktop disk-cache preference is enabled.
 API Pro starts off even when desktop Pro is enabled. Set `smartai.pro.enabled`
 to `true` on a request to opt in. Best Work uses Studio’s configured pass count
 unless the request supplies `smartai.pro.best_work_passes`.
+
+Enabled Pro requests also use [recurrent depth](pro-recurrent-depth.md) on
+supported decoders. The routed branch count controls neural passes throughout
+the stage; the Best Work pass count controls text revisions independently.
+The Pro capability's `last_result.recurrent_depth` reports actual execution or
+the explicit reason a backend retains ordinary Best Work. Speculative decoding
+and prefix reuse are scoped off where their caches cannot represent recurrent
+state. Requests with Pro disabled keep the existing execution path.
 
 Omitted sampling options use the resident model’s recommendation, falling back to the existing API defaults when no recommendation is available. Bonsai 2.5 (including its CRACK derivative) uses Prism’s thinking profile (temperature 1.0, top-p 0.95, top-k 20, min-p 0, repetition penalty 1.0) or its non-thinking profile (0.7, 0.80, 20, 0, repetition penalty 1.0, presence penalty 1.5). Explicit supported client overrides take precedence. The loaded model’s speedups are inherited unless explicitly overridden; API disk prompt persistence and desktop Best Work remain disabled.
 

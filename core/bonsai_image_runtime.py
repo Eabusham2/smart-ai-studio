@@ -113,7 +113,7 @@ def _stop_process(process):
         process.wait(timeout=3)
 
 
-def _run_command(command, *, env, label, cancel_event=None, progress_callback=None, timeout=1800):
+def _run_command(command, *, env, label, cancel_event=None, progress_callback=None, preview_poll=None, timeout=1800):
     """Drain logs while allowing cancellation of the owned process group."""
     _check_cancelled(cancel_event)
     process = subprocess.Popen(
@@ -140,6 +140,8 @@ def _run_command(command, *, env, label, cancel_event=None, progress_callback=No
     try:
         while process.poll() is None or reader.is_alive() or not messages.empty():
             _check_cancelled(cancel_event)
+            if preview_poll is not None:
+                preview_poll()
             if time.monotonic() > deadline:
                 raise RuntimeError(f"{label} exceeded its time limit. Retry or cancel setup.")
             try:
@@ -155,6 +157,8 @@ def _run_command(command, *, env, label, cancel_event=None, progress_callback=No
             else:
                 tail.append(line)
         code = process.wait()
+        if preview_poll is not None:
+            preview_poll()
         _check_cancelled(cancel_event)
         if code:
             detail = "\n".join(tail).strip() or f"Process exited with status {code}."
@@ -325,12 +329,27 @@ def _native_worker(request):
     model._studio_te_4bit = True
     model.tiling_config = TilingConfig()
 
+    preview_fn = None
+    if request.get("preview_path"):
+        import runpy
+        preview_fn = runpy.run_path(str(Path(__file__).with_name("media_live_preview.py")))["latent_image"]
+
     class StepProgress:
         def call_in_loop(self, t, latents, config, **_kwargs):
             import mlx.core as mx
 
             mx.eval(latents)
             count = int(config.num_inference_steps)
+            if preview_fn is not None:
+                try:
+                    preview = preview_fn(latents, width=request["width"], height=request["height"])
+                    if preview is not None:
+                        target = Path(request["preview_path"])
+                        temp = target.with_suffix(".tmp.png")
+                        preview.save(temp)
+                        temp.replace(target)
+                except Exception:
+                    pass
             _event(0.35 + 0.55 * (int(t) + 1) / count, f"Denoising {int(t) + 1}/{count}")
 
         def call_after_loop(self, **_kwargs):
@@ -344,12 +363,13 @@ def _native_worker(request):
         seed=request["seed"], prompt=request["prompt"],
         num_inference_steps=request["steps"], height=request["height"], width=request["width"],
         guidance=1.0, max_sequence_length=512,
+        **({"image_path": request["image_path"], "image_strength": 0.5} if request.get("image_path") else {}),
     )
     generated.image.save(request["output_path"], format="PNG")
     _event(0.96, "Native image generation complete")
 
 
-def generate_bonsai_image(model_info, prompt, output_path, *, steps=4, progress_callback=None, cancel_event=None):
+def generate_bonsai_image(model_info, prompt, output_path, *, steps=4, progress_callback=None, cancel_event=None, recurrent_passes=1, image_path=None, preview_callback=None):
     """Generate a real PNG for the caller to validate and publish atomically."""
     try:
         _check_cancelled(cancel_event)
@@ -391,21 +411,40 @@ def generate_bonsai_image(model_info, prompt, output_path, *, steps=4, progress_
             "output_path": os.path.abspath(output_path), "prompt": str(prompt),
             "seed": int(model_info.get("seed", 42)), "steps": int(steps),
             "width": width, "height": height,
+            **({"image_path": str(Path(image_path).resolve())} if image_path else {}),
         }
         jobs = python.parent.parent / "jobs"
         jobs.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="generation-", dir=jobs) as job:
+            preview_poll = None
+            if preview_callback is not None:
+                from core.media_live_preview import ImageSnapshot
+                request["preview_path"] = str(Path(job) / "preview.png")
+                preview_poll = ImageSnapshot(request["preview_path"], preview_callback,
+                    label="Live latent projection (not final pixels)").poll
+            if recurrent_passes != 1:
+                from core.recurrent_depth_media import configure_media_worker
+                configure_media_worker(request, recurrent_passes, job)
             request_path = Path(job) / "request.json"
             request_path.write_text(json.dumps(request), encoding="utf-8")
             _run_command(
                 hf_subprocess_command([str(python), "-I", str(Path(__file__).resolve()), "--worker", str(request_path)]),
                 env=_child_env(offline=True), label="Bonsai image generation",
                 cancel_event=cancel_event, progress_callback=progress_callback, timeout=6 * 60 * 60,
+                **({"preview_poll": preview_poll} if preview_poll is not None else {}),
             )
-        return {"status": "success", "path": str(output_path), "backend": "bonsai_mlx"}
+            if recurrent_passes != 1:
+                from core.recurrent_depth_media import read_media_depth_receipt
+                report = read_media_depth_receipt(request["depth_receipt"], recurrent_passes)
+        return {"status": "success", "path": str(output_path), "backend": "bonsai_mlx",
+                **({"recurrent_depth": report} if recurrent_passes != 1 else {})}
     except BonsaiImageCancelled as error:
         return {"status": "cancelled", "error": str(error)}
     except Exception as error:
+        if recurrent_passes != 1:
+            from core.recurrent_depth import UnsupportedRecurrenceError
+            if isinstance(error, UnsupportedRecurrenceError):
+                raise
         return {"status": "error", "error": str(error), "backend": "bonsai_mlx"}
 
 
@@ -421,7 +460,15 @@ def main():
     if args.native_probe:
         _native_probe()
     elif args.worker:
-        _native_worker(json.loads(Path(args.worker).read_text(encoding="utf-8")))
+        request = json.loads(Path(args.worker).read_text(encoding="utf-8"))
+        if request.get("recurrent_passes", 1) != 1:
+            import runpy
+            adapter = runpy.run_path(str(Path(__file__).with_name("recurrent_depth_media.py")))
+            run_media_worker = adapter["run_media_worker"]
+            run_media_worker("bonsai_mlx", request["recurrent_passes"], request["depth_receipt"],
+                             lambda: _native_worker(request))
+        else:
+            _native_worker(request)
     elif args.prepare:
         print(ensure_bonsai_image_runtime(force_probe=args.probe), flush=True)
     else:

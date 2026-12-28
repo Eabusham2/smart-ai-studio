@@ -239,3 +239,44 @@ def test_operational_failure_stops_alternate_retirement_without_hiding_source(tm
         service.prepare_archive(archive, lambda rows: 1 + len(rows) * 10, 140, cancellation)
     assert len(attempts) == 2
     assert list(service.active_history(archive)) == original
+
+
+def test_studio_status_not_context_or_learning_but_visible_in_archive(tmp_path):
+    from core.context_memory import ChatArchive, working_history, completed_groups
+    from core.full_context_hardening import install, structured_server_prompt
+    a = ChatArchive(tmp_path / "status.sqlite", "tab")
+    system = {"role": "system", "content": "Use actual system instructions."}
+    user = {"role": "user", "content": "What happens when a model loads?"}
+    old = {"role": "assistant", "content": "⚡ **Loaded**: `Bonsai` is ready."}
+    current = {"role": "assistant", "content": "Studio notification", "studio_status": True}
+    answer = {"role": "assistant", "content": "Model loads weights."}
+    for turn in (system,user,old,current,answer): a.append(turn)
+    assert len(a) == 5
+    assert a[3]["studio_status"] is True
+    projected = working_history(a)
+    assert projected == [system,user,answer]
+    assert completed_groups(projected) == [(1,2)]
+    class Engine: pass
+    install(Engine)
+    packed=Engine()._format_prompt_with_history("Next",a)
+    assert "Studio notification" not in packed and "**Loaded**" not in packed
+    assert user["content"] in packed and system["content"] in packed and answer["content"] in packed
+    class Controller:
+        def prepare_chat_prompt(self,messages): return messages
+    assert structured_server_prompt(Controller(),"Next",a) == [system,user,answer,{"role":"user","content":"Next"}]
+
+
+def test_routine_studio_chatter_hidden_without_hiding_actionable_notices():
+    from core.context_memory import is_routine_studio_status, is_studio_status
+    for message in ("Temporarily pausing text to make RAM available for media; conversation history is retained.",
+                    "Text model restored; continuing with the same conversation.",
+                    "⚡ **Loaded**: Bonsai is ready.", "✓ **Download Complete**: model",
+                    "⏏ **Model Unloaded**: model", "⬇️ **HuggingFace Downloader**: preparing"):
+        row = {"role":"assistant", "content":message, "studio_status":True}
+        assert is_routine_studio_status(row) and is_studio_status(row)
+        assert not is_routine_studio_status({"role":"user","content":message})
+    for message in ("Text restore failed: allocator error", "⚠️ **Load failed**: broken",
+                    "⚠️ **Download Failed** for model", "Usage: /learn <topic>",
+                    "Model download cancelled. Completed cache files were kept for retry.",
+                    "Generated image: foo.png"):
+        assert not is_routine_studio_status({"role":"assistant","content":message,"studio_status":True})

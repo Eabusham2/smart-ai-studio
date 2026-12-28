@@ -19,6 +19,19 @@ import platform
 import plistlib
 import shutil
 import subprocess
+from accelerator_runtime import gui_child_options
+
+
+def _run(*args, **kwargs):
+    return subprocess.run(*args, **gui_child_options(kwargs))
+
+
+def _check_output(*args, **kwargs):
+    return subprocess.check_output(*args, **gui_child_options(kwargs, redirect=False))
+
+
+def _call(*args, **kwargs):
+    return subprocess.call(*args, **gui_child_options(kwargs))
 
 
 def requirements_file(root):
@@ -29,6 +42,12 @@ def requirements_file(root):
 def fingerprint(root):
     req = requirements_file(root)
     payload = req.read_bytes()
+    accelerator = root / 'accelerator_runtime.py'
+    if accelerator.is_file():
+        from accelerator_runtime import torch_install_channel, display_vendors
+        payload += accelerator.read_bytes()
+        payload += torch_install_channel().encode()
+        payload += ','.join(sorted(display_vendors())).encode()
     mlx_setup = root / 'mlx_setup.py'
     if platform.system() in {'Linux', 'Windows'} and mlx_setup.is_file():
         payload += mlx_setup.read_bytes()
@@ -50,6 +69,27 @@ def ready(runtime, root):
         return False
 
 
+def verified_native_wheel(wheelhouse):
+    manifest = wheelhouse / 'manifest.json'
+    if not manifest.is_file():
+        return None
+    rows = json.loads(manifest.read_text(encoding='utf-8')).get('files', [])
+    if len(rows) != 1:
+        raise RuntimeError('Invalid bundled native wheel manifest')
+    row = rows[0]
+    name = row['name']
+    if Path(name).name != name or not name.startswith('llama_cpp_python-') or not name.endswith('.whl'):
+        raise RuntimeError('Invalid bundled native wheel path')
+    wheel = wheelhouse / name
+    with wheel.open('rb') as handle:
+        digest = hashlib.sha256()
+        for block in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(block)
+    if wheel.stat().st_size != row['size'] or digest.hexdigest() != row['sha256']:
+        raise RuntimeError('Bundled native wheel checksum mismatch')
+    return wheel
+
+
 def pip_install(runtime, root):
     python = python_path(runtime)
     if platform.system() in {'Linux', 'Windows'}:
@@ -58,29 +98,120 @@ def pip_install(runtime, root):
     options = ['--prefer-binary', '--only-binary=llama-cpp-python',
                '--extra-index-url', f'https://abetlen.github.io/llama-cpp-python/whl/{wheel_kind}']
     wheelhouse = root / 'wheelhouse'
-    manifest = wheelhouse / 'manifest.json'
-    if manifest.is_file():
-        rows = json.loads(manifest.read_text(encoding='utf-8')).get('files', [])
-        if len(rows) != 1:
-            raise RuntimeError('Invalid bundled native wheel manifest')
-        row = rows[0]
-        name = row['name']
-        if Path(name).name != name or not name.startswith('llama_cpp_python-') or not name.endswith('.whl'):
-            raise RuntimeError('Invalid bundled native wheel path')
-        wheel = wheelhouse / name
-        if wheel.stat().st_size != row['size'] or hashlib.sha256(wheel.read_bytes()).hexdigest() != row['sha256']:
-            raise RuntimeError('Bundled native wheel checksum mismatch')
-        subprocess.run([str(python), '-m', 'pip', 'install', '--no-cache-dir',
+    wheel = verified_native_wheel(wheelhouse)
+    if wheel is not None:
+        _run([str(python), '-m', 'pip', 'install', '--no-cache-dir',
                         '--no-deps', str(wheel)], check=True)
         options = ['--prefer-binary', '--only-binary=llama-cpp-python', '--find-links', str(wheelhouse)]
     # On setup, install the exact tested lock; preserve installed native wheel.
-    subprocess.run([str(python), '-m', 'pip', 'install', '--no-cache-dir', *options,
+    _run([str(python), '-m', 'pip', 'install', '--no-cache-dir', *options,
                     '-r', str(requirements_file(root))], check=True)
     if platform.system() in {'Linux', 'Windows'}:
+        from accelerator_runtime import torch_install_channel, display_vendors
+        from accelerator_runtime import cuda_driver_available, cuda_runtime_env
+        cuda_wheel = verified_native_wheel(root / 'wheelhouse-cuda') if cuda_driver_available() else None
+        gpu_wheel = verified_native_wheel(root / 'wheelhouse-gpu')
+        candidates = []
+        if cuda_wheel is not None:
+            candidates.append(('cuda', cuda_wheel))
+        if gpu_wheel is not None and display_vendors():
+            candidates.append(('vulkan', gpu_wheel))
+        marker = runtime / '.smartai-native-backend'
+        marker.unlink(missing_ok=True)
+        if candidates:
+            if wheel is None:
+                raise RuntimeError('GPU wheel requires a verified CPU fallback wheel')
+            install = [str(python), '-m', 'pip', 'install', '--no-cache-dir', '--no-deps', '--force-reinstall']
+            for backend, candidate in candidates:
+                try:
+                    env = cuda_runtime_env(root) if backend == 'cuda' else dict(os.environ)
+                    _run([*install, str(candidate)], check=True, env=env)
+                    probe = 'import llama_cpp; assert llama_cpp.llama_supports_gpu_offload()'
+                    if backend == 'cuda':
+                        probe += '; llama_cpp.llama_backend_init(); assert b"CUDA" in llama_cpp.llama_print_system_info()'
+                    _run([str(python), '-c', probe], check=True, env=env)
+                    marker.write_text(backend + '\n', encoding='utf-8')
+                    break
+                except subprocess.CalledProcessError:
+                    print(f'{backend} native text runtime unavailable; trying the next verified wheel.', flush=True)
+                    _run([*install, str(wheel)], check=True)
+        channel = torch_install_channel()
+        if channel != 'default':
+            version = _check_output([str(python), '-c',
+                'from importlib.metadata import version; print(version("torch").split("+")[0])'], text=True).strip()
+            device = 'xpu' if channel == 'xpu' else 'cuda'
+            probe = ('import torch; '
+                     + ('assert torch.version.hip is not None; ' if channel.startswith('rocm') else
+                        'assert torch.version.cuda is not None; ' if channel.startswith('cu') else '')
+                     + f'assert torch.{device}.is_available(); '
+                     + f'x=torch.ones((8,8),device="{device}",requires_grad=True); '
+                     + f'y=(x@x).sum(); y.backward(); assert y.item()==512 and x.grad is not None; torch.{device}.synchronize()')
+            # The same base version from the official accelerator index keeps
+            # the tested app dependency lock; run both forward and backward
+            # operations before marking the private environment as ready.
+            if _run([str(python), '-c', probe], capture_output=True).returncode != 0:
+                try:
+                    _run([str(python), '-m', 'pip', 'install', '--no-cache-dir',
+                                    '--index-url', 'https://download.pytorch.org/whl/' + channel,
+                                    'torch==' + version + '+' + channel], check=True)
+                    _run([str(python), '-c', probe], check=True)
+                except subprocess.CalledProcessError:
+                    if os.getenv('SMARTAI_TORCH_CHANNEL', 'auto').lower() != 'auto':
+                        raise
+                    if channel == 'cu128':
+                        try:
+                            _run([str(python), '-m', 'pip', 'install', '--no-cache-dir',
+                                  '--index-url', 'https://download.pytorch.org/whl/cu126',
+                                  'torch==' + version + '+cu126'], check=True)
+                            _run([str(python), '-c', probe], check=True)
+                        except subprocess.CalledProcessError:
+                            pass
+                        else:
+                            channel = 'fallback_cuda'
+                    if channel != 'fallback_cuda':
+                        print('Accelerator Torch setup or kernel probe failed; restoring the same-version CPU Torch wheel.', flush=True)
+                        _run([str(python), '-m', 'pip', 'install', '--no-cache-dir',
+                                    '--index-url', 'https://download.pytorch.org/whl/cpu',
+                                    '--force-reinstall', '--no-deps', 'torch==' + version + '+cpu'], check=True)
         from mlx_setup import install as install_native_mlx
         install_native_mlx(python, os.environ.get('SMARTAI_MLX_BACKEND', 'auto'))
-    subprocess.run([str(python), '-c', 'import tkinter,sqlite3,torch,transformers,llama_cpp; tkinter.Tcl()'], check=True)
+    combined_probe = [str(python), '-c', 'import tkinter,sqlite3,torch,transformers,llama_cpp; tkinter.Tcl()']
+    try:
+        _run(combined_probe, check=True, env=native_launch_env(root, runtime))
+    except subprocess.CalledProcessError:
+        marker = runtime / '.smartai-native-backend'
+        if not marker.is_file() or marker.read_text(encoding='utf-8').strip() != 'cuda':
+            raise
+        # A CUDA wheel can initialize by itself but conflict with another
+        # vendor library loaded by Torch in the same process. Keep the
+        # working neural runtime and fall back to the next native GGUF wheel.
+        print('CUDA GGUF wheel conflicts with the installed tensor runtime; trying the verified fallback.', flush=True)
+        marker.unlink()
+        for fallback in (gpu_wheel, wheel):
+            if fallback is None:
+                continue
+            try:
+                _run([*install, str(fallback)], check=True)
+                _run(combined_probe, check=True)
+                if fallback == gpu_wheel:
+                    marker.write_text('vulkan\n', encoding='utf-8')
+                break
+            except subprocess.CalledProcessError:
+                if fallback == wheel:
+                    raise
+        else:
+            raise
     (runtime / '.smartai-deps-ready').write_text(fingerprint(root)+'\n', encoding='utf-8')
+
+
+def native_launch_env(root, runtime, env=None):
+    """Only the verified CUDA wheel needs the shared CUDA DLL/library path."""
+    env = dict(os.environ if env is None else env)
+    marker = runtime / '.smartai-native-backend'
+    if marker.is_file() and marker.read_text(encoding='utf-8').strip() == 'cuda':
+        from accelerator_runtime import cuda_runtime_env
+        return cuda_runtime_env(root, env)
+    return env
 
 
 def private_root():
@@ -163,13 +294,16 @@ def main(argv=None):
         os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
     root = Path(__file__).resolve().parent
     args = list(sys.argv[1:] if argv is None else argv)
+    if '--gui-launch' in args:
+        args.remove('--gui-launch')
+        os.environ['SMARTAI_GUI_LAUNCH'] = '1'
     runtime = ensure_runtime(root)
     if '--install-only' in args:
         print('Smart AI Studio dependencies are ready.', flush=True)
         return 0
     target = root / ('package_smoke.py' if '--smoke-test' in args else 'app_gui.py')
     args = [a for a in args if a != '--smoke-test']
-    env = dict(os.environ)
+    env = native_launch_env(root, runtime)
     env.pop('PYTHONHOME', None); env.pop('PYTHONPATH', None)
     env['PYTHONNOUSERSITE'] = '1'
     # The updater must also wait for this parent to release the bundled runtime.
@@ -182,12 +316,39 @@ def main(argv=None):
                                str(runtime.resolve()), str(target), *args], env)
         return 0  # execve replaces this process; useful to mocked launch tests.
     # Run the owned interpreter, not a machine/global Python discovered on PATH.
-    return subprocess.call([str(python_path(runtime)), str(target), *args], cwd=str(root), env=env)
+    return _call([str(python_path(runtime)), str(target), *args], cwd=str(root), env=env)
+
+
+def _entry_point():
+    gui = os.name == 'nt' and '--gui-launch' in sys.argv
+    if not gui:
+        try:
+            return main()
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            print('Smart AI Studio setup failed: '+str(exc), file=sys.stderr, flush=True)
+            return 1
+    import ctypes
+    os.environ['SMARTAI_GUI_LAUNCH'] = '1'
+    log_path = private_root() / 'logs' / 'startup.log'
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open('a', encoding='utf-8', buffering=1) as log, \
+                contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+            try:
+                result = main()
+                if result:
+                    raise RuntimeError('The application exited with status ' + str(result))
+                return 0
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                raise
+    except Exception as exc:
+        ctypes.windll.user32.MessageBoxW(None,
+            'Smart AI Studio could not start. Details: ' + str(exc) + '\n\nStartup log: ' + str(log_path),
+            'Smart AI Studio', 0x10)
+        return 1
 
 
 if __name__ == '__main__':
-    try:
-        raise SystemExit(main())
-    except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
-        print('Smart AI Studio setup failed: '+str(exc), file=sys.stderr, flush=True)
-        raise SystemExit(1)
+    raise SystemExit(_entry_point())
