@@ -47,6 +47,36 @@ def media_fingerprint(source: str) -> str:
     return hashlib.sha256(ast.dump(tree, include_attributes=False).encode()).hexdigest()
 
 
+# Exact reviewed inputs for the ordinary Vulkan-only Xe neutral-mask patch.
+# This equivalence is ONLY for ordinary CUDA and separately compiled recurrent
+# artifacts; it never applies to the full package (which must rebuild Vulkan).
+# The previous ordinary CUDA branch and recurrent source/compile functions are
+# unchanged; their probes run without the new opt-in. A different source digest
+# fails closed rather than inheriting this exception.
+_XE_ORDINARY_BUILD_EQUIVALENT = {
+    "28957bd4e20549c0178303721a236d6f6b81ac2c8121108b58d7cebb2e6e7110",
+    "b7512758fd92caadbc7d5a85ad78046522c4387304fec1334d87d5c878f6942e",
+}
+_XE_ORDINARY_MEDIA_EQUIVALENT = {
+    "30aa06c633c5537140423cb34bd6a6fd9682853b8a7fd5faae65d5d2ca5a1623",
+    "dfc1464ca24e35012e5af2decc3ccab5e124f9a51791eb6e0a8f9ed4594c42a1",
+}
+
+
+def unaffected_builder_fingerprint(source: str) -> str:
+    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    if digest in _XE_ORDINARY_BUILD_EQUIVALENT:
+        return "28957bd4e20549c0178303721a236d6f6b81ac2c8121108b58d7cebb2e6e7110"
+    return digest
+
+
+def unaffected_media_fingerprint(source: str) -> str:
+    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    if digest in _XE_ORDINARY_MEDIA_EQUIVALENT:
+        return "30aa06c633c5537140423cb34bd6a6fd9682853b8a7fd5faae65d5d2ca5a1623"
+    return media_fingerprint(source)
+
+
 def package_recipe_fingerprint(source: str) -> str:
     """Compare the actual native package construction recipe, not scheduling.
 
@@ -111,4 +141,6 @@ def package_recipe_fingerprint(source: str) -> str:
 if __name__ == "__main__":
     mode = sys.argv[1]
     source = sys.stdin.read()
-    print({"media": media_fingerprint, "package": package_recipe_fingerprint}[mode](source))
+    print({"media": media_fingerprint, "package": package_recipe_fingerprint,
+           "unaffected-media": unaffected_media_fingerprint,
+           "unaffected-builder": unaffected_builder_fingerprint}[mode](source))

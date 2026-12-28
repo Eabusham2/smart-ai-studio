@@ -121,3 +121,18 @@ def test_only_deleted_retired_feature_audit_is_not_packaged(tmp_path):
     p.write_text('different workflow');git(root,'add','-A');git(root,'commit','-qm','other workflow')
     with pytest.raises(ValueError,match='full build'):
         code_changes(root,head,git(root,'rev-parse','HEAD'))
+
+
+def test_xe_only_compiler_input_equivalence_does_not_ignore_unknown_changes():
+    from tools.ci_reuse_contract import unaffected_builder_fingerprint, unaffected_media_fingerprint, media_fingerprint
+    root = Path(__file__).resolve().parents[2]
+    builder = (root/"tools/build_gguf_media_runtime.py").read_text()
+    media = (root/"core/gguf_image_runtime.py").read_text()
+    assert unaffected_builder_fingerprint(builder) == "28957bd4e20549c0178303721a236d6f6b81ac2c8121108b58d7cebb2e6e7110"
+    assert unaffected_media_fingerprint(media) == "30aa06c633c5537140423cb34bd6a6fd9682853b8a7fd5faae65d5d2ca5a1623"
+    assert unaffected_builder_fingerprint(builder.replace("-DSD_WEBP=OFF", "-DSD_WEBP=ON")) != unaffected_builder_fingerprint(builder)
+    assert unaffected_media_fingerprint(media.replace("400a53052b71177602590abfb33f8a39829d7d0a",
+                                                       "0000000000000000000000000000000000000000")) != unaffected_media_fingerprint(media)
+    # Full package contract is still strict; never use the exception to reuse
+    # the previous Vulkan binaries.
+    assert media_fingerprint(media) != unaffected_media_fingerprint(media)

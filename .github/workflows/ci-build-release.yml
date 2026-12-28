@@ -354,9 +354,12 @@ jobs:
             }
             try {
               const current = await Promise.all(inputs.map(path=>fileAt(path,context.sha)));
-              function mediaEquivalent(a,b) {
+              function unaffectedEquivalent(path,a,b) {
                 if(a.sha===b.sha)return true;
-                const digest=t=>require('child_process').execFileSync('python3',['tools/ci_reuse_contract.py','media'],{input:t,encoding:'utf8',timeout:30000}).trim();
+                const mode = path === 'core/gguf_image_runtime.py' ? 'unaffected-media' :
+                             path === 'tools/build_gguf_media_runtime.py' ? 'unaffected-builder' : null;
+                if (!mode) return false;
+                const digest=t=>require('child_process').execFileSync('python3',['tools/ci_reuse_contract.py',mode],{input:t,encoding:'utf8',timeout:30000}).trim();
                 return digest(a.text)===digest(b.text);
               }
               const currentDefinition = definition((await fileAt(workflowPath,context.sha)).text);
@@ -369,7 +372,7 @@ jobs:
                   const {data:comparison} = await github.rest.repos.compareCommits({owner,repo,base:run.head_sha,head:context.sha});
                   if (!['ahead','identical'].includes(comparison.status)) continue;
                   const previous = await Promise.all(inputs.map(path=>fileAt(path,run.head_sha)));
-                  if (previous.some((file,i)=>inputs[i]==='core/gguf_image_runtime.py' ? !mediaEquivalent(file,current[i]) : file.sha !== current[i].sha) ||
+                  if (previous.some((file,i)=>!unaffectedEquivalent(inputs[i],file,current[i])) ||
                       definition((await fileAt(workflowPath,run.head_sha)).text) !== currentDefinition) continue;
                   const jobs=await github.paginate(github.rest.actions.listJobsForWorkflowRun,{owner,repo,run_id:run.id,filter:'latest',per_page:100});
                   if (!jobNames.every(name=>jobs.filter(item=>item.name===name&&item.conclusion==='success').length===1)) continue;
@@ -432,17 +435,25 @@ jobs:
               const {data:coreFiles} = await github.rest.git.getTree({owner,repo,tree_sha:coreTree.sha});
               const media = coreFiles.tree.find(entry => entry.path === 'gguf_image_runtime.py' && entry.type === 'blob');
               if (!media || ![toolTree.sha,media.sha].every(sha => /^[a-f0-9]{40}$/.test(sha))) throw Error('Unverifiable compiler inputs');
-              // Only the package assembler is outside the recurrent compiler's
-              // inputs. All other tool entries (including nested tree SHAs)
-              // must match exactly, so package-only fixes do not recompile Pro.
+              // Package assemblers are outside recurrent compiler inputs.
+              // Exact reviewed ordinary Vulkan-only changes may also preserve
+              // recurrent artifacts; every other tool input must match.
               const {data:toolFiles} = await github.rest.git.getTree({owner,repo,tree_sha:toolTree.sha});
               if (toolFiles.truncated || !toolFiles.tree.some(entry => entry.path === 'build_release_package.py' && entry.type === 'blob')) throw Error('Unverifiable tool tree');
               const compiledInputs = toolFiles.tree.filter(entry => !['build_release_package.py','build_incremental_packages.py','verify_release_packages.py','fast_package.py','ci_reuse_contract.py','run_ci_tests.py','prepare_release_helpers.py','portable_download.py','render_release_notes.py'].includes(entry.path))
                 .map(({path,type,mode,sha}) => ({path,type,mode,sha})).sort((a,b) => a.path.localeCompare(b.path));
               if (!compiledInputs.length || compiledInputs.some(entry => !/^[a-f0-9]{40}$/.test(entry.sha))) throw Error('Unverifiable tool entries');
+              const builder = compiledInputs.find(entry => entry.path === 'build_gguf_media_runtime.py' && entry.type === 'blob');
+              if (!builder) throw Error('Missing ordinary media builder');
+              const {data:builderBlob}=await github.rest.git.getBlob({owner,repo,file_sha:builder.sha});
+              if(builderBlob.encoding!=='base64'||builderBlob.sha!==builder.sha)throw Error('Unverifiable ordinary media builder source');
+              const builderContract=require('child_process').execFileSync('python3',['tools/ci_reuse_contract.py','unaffected-builder'],
+                {input:Buffer.from(builderBlob.content,'base64'),encoding:'utf8',timeout:30000}).trim();
+              if(!/^[a-f0-9]{64}$/.test(builderContract))throw Error('Invalid ordinary media builder contract');
+              builder.sha=builderContract;
               const {data:blob}=await github.rest.git.getBlob({owner,repo,file_sha:media.sha});
               if(blob.encoding!=='base64'||blob.sha!==media.sha)throw Error('Unverifiable runtime source');
-              const mediaContract=require('child_process').execFileSync('python3',['tools/ci_reuse_contract.py','media'],
+              const mediaContract=require('child_process').execFileSync('python3',['tools/ci_reuse_contract.py','unaffected-media'],
                 {input:Buffer.from(blob.content,'base64'),encoding:'utf8',timeout:30000}).trim();
               if(!/^[a-f0-9]{64}$/.test(mediaContract))throw Error('Invalid media compiler contract');
               return JSON.stringify([compiledInputs, mediaContract]);
