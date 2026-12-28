@@ -110,12 +110,13 @@ using namespace sd;'''.replace("STUDIO_ABI", ABI))
     (source / "src/core/studio-media-depth.hpp").write_bytes((HERE / "media-depth.hpp").read_bytes())
 
 
+# Exact unmodified inputs from stable-diffusion.cpp 400a530.
 INPUTS = {
-    "src/model/diffusion/qwen_image.hpp": "5ff4e701fd024cb56edc344e9701187296f707ccc2085c9ceba0b5a4ec119d12",
-    "src/model/diffusion/qwen_image_2_1.hpp": "3217e2a0d1874d6fe91ccb5955e16005324bcef1c48a7d42f69b02b12725727b",
-    "src/model/diffusion/z_image.hpp": "e7bfaeeb9b9ff419165b823151d7f3292188a38256ab471ba46372f22d5296f9",
-    "src/model/diffusion/wan.hpp": "57c1f79578d0b53506f392c4b909cdd91a64658bbe53e84afb4626c43f7a498c",
-    "include/stable-diffusion.h": "83dd550bd6382185fa18b82f2a9be4de063b80d2f6ae2162e6359b36aeb2cb7b",
-    "src/core/ggml_runner.cpp": "4856b77e55fb948ef709a33270c0cb2342396bd96fbac92bf73f6ffa63703b77",
-    "examples/cli/main.cpp": "40e869947e9169721406a8048ffb6e25ea2e3b9bf28443dd1888bd1df54cfdea",
+    "src/model/diffusion/qwen_image.hpp": "5141baa485a559b572fd75e99eed4717a2ebf9ef2bc6f31a983efe519f7b809f",
+    "src/model/diffusion/qwen_image_2_1.hpp": "090812acbee73617cf95b3e32d67c3c6c0d8e8306cd259e4fe5342ede77ff926",
+    "src/model/diffusion/z_image.hpp": "24667bb3338e727e3e11f389ffc30b4c57f95fd87f3522f54156f421545a86d8",
+    "src/model/diffusion/wan.hpp": "e2a7351aee2b42f3b8285d79b64fc631e46d15133c83f812204a861e099af317",
+    "include/stable-diffusion.h": "2db1f06240c595dc989be83cc422f9cecd4a4a871bdd5bf948d39dafdcf59575",
+    "src/core/ggml_runner.cpp": "78d9c16ef48e34c7c463838415a1675550c9a431ac1632d9c8dfe17a1510bd30",
+    "examples/cli/main.cpp": "677df99feb5cb65e5d7fdf77e8b29fbaa0cf3b77753844e41252b499c43b519b",
 }
