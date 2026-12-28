@@ -53,7 +53,14 @@ def _action_span(candidate):
         while start < len(source) and source[start].isspace():
             start += 1
         try:
-            payload, end = decoder.raw_decode(source, start)
+            if source.startswith("<function=", start):
+                from core.tool_call_syntax import parse_function_call
+                parsed = parse_function_call(source, start)
+                if parsed is None:
+                    continue
+                payload, end = parsed
+            else:
+                payload, end = decoder.raw_decode(source, start)
         except (ValueError, TypeError):
             continue
         closing = re.match(r"\s*</" + match.group(1) + r">", source[end:], re.I)
@@ -100,6 +107,7 @@ BEST_WORK_GUIDE = (
     "or <media_call>{\"name\":\"media_generate\",\"arguments\":{\"kind\":\"image\",\"prompt\":\"...\"}}</media_call>. "
     'Discover installed generation models, types, output limits and defaults with <media_call>{"name":"media_list_models","arguments":{}}</media_call>. '
     "For media generation omit model_id to use the user default, or specify an exact compatible ID returned by the list. Optional width/height select output resolution, video frames or duration_seconds plus fps select video length, and duration_seconds selects audio length where supported. Omitted output options use the selected model maximum; follow the listed limits and alignment. "
+    "Use one complete JSON call or the native <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call> format; never mix markup with Python-style arguments. "
     "If a tool result is needed, stop the candidate immediately after the "
     "closing call tag: do not fake the result or continue the response. "
     "If no tool is needed, finish with a normal answer. "

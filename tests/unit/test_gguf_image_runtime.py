@@ -498,3 +498,18 @@ def test_xe_quant_tile_failure_restores_exact_generation(selected,native_fixture
     result=runtime.generate_gguf_image(selected,'same prompt',tmp_path/'tile-fallback.png',width=64,height=64,steps=4,seed=23)
     assert result['status']=='success'
     assert len(attempts)==2 and attempts[0][0]==attempts[1][0] and attempts[0][1] and not attempts[1][1]
+
+
+def test_windows_native_media_uses_owned_python_openssl_pair_without_mutating_path(tmp_path):
+    root = tmp_path / 'owned python'
+    dlls = root / 'DLLs'
+    dlls.mkdir(parents=True)
+    env = {'PATH': 'existing', 'OTHER': 'untouched'}
+    (dlls / 'libssl-3-x64.dll').write_bytes(b'fixture')
+    assert runtime.native_media_loader_env(env, 'sd-cli.exe', windows=True, python_root=root) is env
+    (dlls / 'libcrypto-3-x64.dll').write_bytes(b'fixture')
+    result = runtime.native_media_loader_env(env, 'sd-cli.exe', windows=True, python_root=root)
+    assert result == {'PATH': str(dlls) + ';existing', 'OTHER': 'untouched'}
+    assert env['PATH'] == 'existing'
+    assert runtime.native_media_loader_env(env, 'sd-cli.exe', windows=False, python_root=root) is env
+    assert runtime.native_media_loader_env(env, 'ffmpeg.exe', windows=True, python_root=root) is env

@@ -85,3 +85,18 @@ def assistant_output_payload(display, *, starts_in_thought=False, use_pro=False,
     if interrupted:
         payload["interrupted"] = True
     return payload
+
+
+def unexecuted_historical_call(turn):
+    """Display old unexecuted calls as failed, without replaying or editing history."""
+    if turn.get("role") != "assistant" or turn.get("tool_exchange") or turn.get("media"):
+        return None
+    from core.best_work import split_selected_action
+    import re
+    visible = str(turn.get("content", ""))
+    before, action, tail = split_selected_action(visible)
+    if action is None or not re.fullmatch(r"(?:\s|</(?:function|tool_call|media_call)>)*", tail, re.I):
+        return None
+    return before.rstrip(), {"name": action[1], "call": visible[len(before):],
+                              "result": "This previous call was not executed. No tool result was recorded. Please retry the request.",
+                              "ok": False}

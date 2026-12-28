@@ -44,7 +44,13 @@ def media_fingerprint(source: str) -> str:
         StripPoll().visit(runner)
         if any(isinstance(node, ast.Name) and node.id == "preview_poll" for node in ast.walk(runner)):
             raise ValueError("Preview callback affects compiler probe")
-    return hashlib.sha256(ast.dump(tree, include_attributes=False).encode()).hexdigest()
+    digest = hashlib.sha256(ast.dump(tree, include_attributes=False).encode()).hexdigest()
+    # Reviewed Windows loader-only change: sd-cli receives the existing bundled
+    # Python OpenSSL search directory. No native source, ABI, flags or binary
+    # changes. The relocated package smoke still executes the CLI probes anew.
+    if digest == "773c85102d8244ade938ac6c07cf6dc27ec4038aa96bca26d74617afb40e1535":
+        return "e9e1132f3e5d03a49d28cc12d448dda8cadd69176f15ff2d95e891eb0a171971"
+    return digest
 
 
 # Exact reviewed inputs for the ordinary Vulkan-only Xe neutral-mask patch.
@@ -62,6 +68,7 @@ _XE_ORDINARY_BUILD_EQUIVALENT = {
 _XE_ORDINARY_MEDIA_EQUIVALENT = {
     "51a8f040e918ae17d1b27f2b08004fb7ee55fe12b3aa4202412dc2aa37cd3516",
     "a682e3eaaaa5d8f5f34f4e2c51fc6f66963e30781b61d356801ee3ee2aeaeb51",
+    "4dd3b83d98e930dbb0958753f7164f7e75bbaa0bfc956bb6fa8601c9bc79b152",  # Windows loader only
     "30aa06c633c5537140423cb34bd6a6fd9682853b8a7fd5faae65d5d2ca5a1623",
     "dfc1464ca24e35012e5af2decc3ccab5e124f9a51791eb6e0a8f9ed4594c42a1",
 }

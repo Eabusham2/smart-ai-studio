@@ -98,6 +98,34 @@ def _stop_process(process):
         process.wait(timeout=3)
 
 
+def native_media_loader_env(env, executable, *, windows=None, python_root=None):
+    """Resolve OpenSSL from the owned Python distribution, not the global PATH.
+
+    Windows sd-cli and stable-diffusion.dll link OpenSSL 3 dynamically. The
+    portable/private Python runtime already contains the matching DLL pair;
+    only a child process needs this search directory. Do not copy dependencies
+    into receipt-verified native folders or modify system/user PATH.
+    """
+    if windows is None:
+        windows = os.name == "nt"
+    if not windows or Path(executable).name.lower() != "sd-cli.exe":
+        return env
+    import sys
+    roots = ([Path(python_root)] if python_root is not None else
+             [Path(sys.executable).resolve().parent, Path(sys.base_prefix).resolve(),
+              Path(__file__).resolve().parents[1] / "runtime/python"])
+    for root in roots:
+        directory = root / "DLLs"
+        names = ("libssl-3-x64.dll", "libcrypto-3-x64.dll")
+        if all((directory / name).is_file() and (directory / name).stat().st_size > 0
+               for name in names):
+            child = dict(env)
+            path = child.get("PATH", "")
+            child["PATH"] = ";".join(filter(None, [str(directory), path]))
+            return child
+    return env
+
+
 def run_gguf_media_command(command, *, cancel_event=None, progress_callback=None, preview_poll=None,
                            cwd=None, label="Native media generation", timeout=None, xe_unmasked_attention=False, identity_scale=False, xe_quant_tile=False):
     """Run an owned native process, including cancellable video encoding.
@@ -125,6 +153,7 @@ def run_gguf_media_command(command, *, cancel_event=None, progress_callback=None
         # This pin expects a single library in this override, not a directory.
         # Its normal discovery already searches beside the bundled executable.
         env.pop("GGML_BACKEND_PATH", None)
+        env = native_media_loader_env(env, command[0])
     options = ({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0) |
                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)} if os.name == "nt"
                else {"start_new_session": True})

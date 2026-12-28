@@ -834,3 +834,29 @@ def test_native_prefix_restored_only_for_opted_in_disk_cache(env):
         assert not a.engine.is_model_loaded
     assert [x[0] for x in calls]==['save','restore']
     assert not calls[0][1].exists()
+
+
+@pytest.mark.parametrize('main_desktop', [True, False])
+def test_bonsai_hybrid_image_alias_passes_real_media_dispatch_and_card(env, main_desktop):
+    from core.best_work import stream_best_work_legacy
+    from core.tool_transcript import TOOL_ARCHIVE_BOUNDARY
+    c, a, _, _ = env
+    a.chat_history = {'text': []}
+    a.models_config['image'].update(width=64, height=64)
+    # Fixture registry normally only publishes existing_tool; the installed
+    # registry advertises generate_image and the orchestrator handles its alias.
+    old_list = a.tools.list_available_tools
+    a.tools.list_available_tools = lambda: old_list() + [{'name':'generate_image'}]
+    cards, images = [], []
+    a._append_tool_exchange = cards.append
+    a._append_media_tool_result = images.append
+    raw = '<tool_call>\n<function=generate_image(prompt="Lake", width: 64, height: 64}\n</tool_call>'
+    a.engine.outputs = [raw + '\n</function>\n</tool_call>', 'Image ready.']
+    stream = stream_best_work_legacy(c, 'Generate an image') if main_desktop else c.stream_solve('Generate an image')
+    rendered = ''.join(stream).replace(TOOL_ARCHIVE_BOUNDARY, '')
+    assert rendered == 'Image ready.'
+    assert a.media_engine.calls == ['tested-image']
+    assert len(cards) == len(images) == 1 and cards[0]['ok']
+    assert cards[0]['call'] == raw
+    result = json.loads(cards[0]['result'])
+    assert result['status'] == 'success' and Path(result['path']).is_file()

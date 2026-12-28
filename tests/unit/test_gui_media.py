@@ -194,6 +194,7 @@ def test_used_tool_card_reveals_exact_call_and_unabridged_result(tk_root):
     dialogs = [child for child in stream.winfo_children() if isinstance(child, tk.Toplevel)]
     assert len(dialogs) == 1
     detail = next(w for frame in dialogs[0].winfo_children() for w in frame.winfo_children() if isinstance(w, tk.Text))
+    assert "Parameters\nPath\nx\n" in detail.get("1.0","end")
     assert exchange["call"] in detail.get("1.0","end")
     assert exchange["result"] in detail.get("1.0","end")
 
@@ -373,3 +374,11 @@ def test_routine_notices_never_append_and_old_notices_do_not_render(tk_root):
     assert [call.args[0] for call in app._append_rendered_ai_turn.call_args_list] == [
         "Text restore failed: error", "ordinary reply"]
     assert app.chat_history["text"] == rows
+
+
+def test_chat_font_is_one_point_smaller_at_default_and_keeps_style():
+    from app_gui import _chat_font, _FONT_MAIN, _FONT_H1, _FONT_MONO, _FONT_INPUT
+    assert _chat_font(_FONT_MAIN)[1] == _FONT_MAIN[1] - 1 == 13
+    assert _chat_font(_FONT_H1)[1:] == (17, 'bold')
+    assert _chat_font(_FONT_MONO)[1] == 12
+    assert _FONT_INPUT[1] == 15

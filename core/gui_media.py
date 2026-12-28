@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import filedialog, messagebox
 
 
@@ -120,6 +121,8 @@ class MediaPreview(tk.Frame):
         if not self.path.is_file() or not self.path.stat().st_size:
             raise ValueError("The generator did not produce a nonempty media file")
         self.kind, self.colors, self.bounds = kind, colors, bounds
+        base = tkfont.nametofont("TkDefaultFont", root=self)
+        self._caption_font = (base.actual("family"), max(1, abs(base.actual("size")) - int(expandable)))
         self._reader = None
         self._job = None
         self._playing = False
@@ -177,7 +180,7 @@ class MediaPreview(tk.Frame):
         self._button("Open original", lambda: open_media_file(self.path))
         self._button("Save As…", self.save_as)
         self.caption = tk.Label(self, text=self._caption(), anchor="w", bg=self["bg"],
-                                fg=colors.get("text_muted", "#94a3b8"))
+                                fg=colors.get("text_muted", "#94a3b8"), font=self._caption_font)
         self.caption.pack(fill="x", pady=(6, 0))
         menu = tk.Menu(self, tearoff=False)
         menu.add_command(label="Save As…", command=self.save_as)
@@ -187,7 +190,7 @@ class MediaPreview(tk.Frame):
         self.bind("<Destroy>", self._destroyed, add="+")
 
     def _button(self, text, command):
-        button = tk.Button(self.controls, text=text, command=command, cursor="hand2")
+        button = tk.Button(self.controls, text=text, command=command, cursor="hand2", font=self._caption_font)
         button.pack(side="left", padx=(0, 6))
         return button
 

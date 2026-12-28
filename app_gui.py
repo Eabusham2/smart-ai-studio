@@ -213,6 +213,13 @@ _FONT_TINY_BOLD = (_FONT_FAMILY, 10, "bold")
 _FONT_MONO = (_FONT_MONO_FAMILY, 13)     # Clear 13pt monospace for code
 _FONT_INLINE_MONO = (_FONT_MONO_FAMILY, 12)
 
+
+def _chat_font(font):
+    """Only transcript text is one point smaller; controls keep their fonts."""
+    family, size, *style = font
+    return (family, max(1, size - 1), *style)
+
+
 CUSTOM_MODELS_FILE = get_custom_models_file()
 APP_PREFS_FILE = os.path.join(get_portable_data_dir(), "app_preferences.json")
 
@@ -1168,32 +1175,35 @@ class SmartAIChatbotApp:
 
         for stream in self.chat_streams.values():
             try:
-                stream.tag_configure("user_header", font=scaled_h3)
-                stream.tag_configure("user_msg", font=scaled_main)
-                stream.tag_configure("ai_header", font=scaled_h3)
-                stream.tag_configure("ai_msg", font=scaled_main)
-                stream.tag_configure("steer_header", font=scaled_h3)
-                stream.tag_configure("steer_msg", font=scaled_main)
-                stream.tag_configure("queue_header", font=scaled_h3)
-                stream.tag_configure("queue_msg", font=scaled_main)
-                stream.tag_configure("md_h1", font=scaled_h1)
-                stream.tag_configure("md_h2", font=scaled_h2)
-                stream.tag_configure("md_h3", font=scaled_h3)
-                stream.tag_configure("md_bold", font=scaled_bold)
-                stream.tag_configure("md_bold_italic", font=scaled_bold_italic)
-                stream.tag_configure("md_italic", font=scaled_italic)
-                stream.tag_configure("md_quote", font=scaled_italic)
-                stream.tag_configure("md_bullet", font=scaled_main)
-                stream.tag_configure("md_inline_code", font=scaled_inline_mono)
-                stream.tag_configure("code_block", font=scaled_mono)
-                stream.tag_configure("code_hdr", font=scaled_tiny_bold)
-                stream.tag_configure("code_action_copy", font=scaled_tiny_bold)
-                stream.tag_configure("code_action_canvas", font=scaled_tiny_bold)
-                stream.tag_configure("think_dropdown_btn", font=scaled_tiny_bold)
-                stream.tag_configure("think_body", font=scaled_small)
-                stream.tag_configure("tool_pill", font=scaled_tiny_bold)
-                stream.tag_configure("tool_output", font=scaled_small)
-                stream.tag_configure("separator", font=scaled_tiny)
+                stream.configure(font=_chat_font(scaled_main))
+                stream.tag_configure("reply_stats", font=_chat_font(scaled_tiny))
+                stream.tag_configure("turn_divider", font=_chat_font(scaled_tiny))
+                stream.tag_configure("user_header", font=_chat_font(scaled_h3))
+                stream.tag_configure("user_msg", font=_chat_font(scaled_main))
+                stream.tag_configure("ai_header", font=_chat_font(scaled_h3))
+                stream.tag_configure("ai_msg", font=_chat_font(scaled_main))
+                stream.tag_configure("steer_header", font=_chat_font(scaled_h3))
+                stream.tag_configure("steer_msg", font=_chat_font(scaled_main))
+                stream.tag_configure("queue_header", font=_chat_font(scaled_h3))
+                stream.tag_configure("queue_msg", font=_chat_font(scaled_main))
+                stream.tag_configure("md_h1", font=_chat_font(scaled_h1))
+                stream.tag_configure("md_h2", font=_chat_font(scaled_h2))
+                stream.tag_configure("md_h3", font=_chat_font(scaled_h3))
+                stream.tag_configure("md_bold", font=_chat_font(scaled_bold))
+                stream.tag_configure("md_bold_italic", font=_chat_font(scaled_bold_italic))
+                stream.tag_configure("md_italic", font=_chat_font(scaled_italic))
+                stream.tag_configure("md_quote", font=_chat_font(scaled_italic))
+                stream.tag_configure("md_bullet", font=_chat_font(scaled_main))
+                stream.tag_configure("md_inline_code", font=_chat_font(scaled_inline_mono))
+                stream.tag_configure("code_block", font=_chat_font(scaled_mono))
+                stream.tag_configure("code_hdr", font=_chat_font(scaled_tiny_bold))
+                stream.tag_configure("code_action_copy", font=_chat_font(scaled_tiny_bold))
+                stream.tag_configure("code_action_canvas", font=_chat_font(scaled_tiny_bold))
+                stream.tag_configure("think_dropdown_btn", font=_chat_font(scaled_tiny_bold))
+                stream.tag_configure("think_body", font=_chat_font(scaled_small))
+                stream.tag_configure("tool_pill", font=_chat_font(scaled_tiny_bold))
+                stream.tag_configure("tool_output", font=_chat_font(scaled_small))
+                stream.tag_configure("separator", font=_chat_font(scaled_tiny))
             except Exception:
                 pass
 
@@ -2579,7 +2589,7 @@ class SmartAIChatbotApp:
         is_dark = (self.current_theme == "dark")
         self.chat_stream = tk.Text(
             cf, bg=self.C["bg_chat"], fg=self.C["text_main"],
-            font=_FONT_MAIN, wrap="word", bd=0, padx=28, pady=16,
+            font=_chat_font(_FONT_MAIN), wrap="word", bd=0, padx=28, pady=16,
             highlightthickness=0, spacing1=6, spacing3=6,
             yscrollcommand=scroll.set, cursor="xterm",
             exportselection=True,
@@ -2646,45 +2656,45 @@ class SmartAIChatbotApp:
         stream.tag_configure("sel", background=sel_bg, foreground=sel_fg)
 
         # Turn Divider Tag
-        stream.tag_configure("turn_divider", foreground=self.C.get("border", "#3f3f46"), font=_FONT_TINY)
+        stream.tag_configure("turn_divider", foreground=self.C.get("border", "#3f3f46"), font=_chat_font(_FONT_TINY))
 
-        stream.tag_configure("user_header", foreground=self.C["accent_cyan"], font=_FONT_H3)
-        stream.tag_configure("user_msg", foreground=fg_main, font=_FONT_MAIN)
-        stream.tag_configure("ai_header", foreground=self.C["accent_green"], font=_FONT_H3)
-        stream.tag_configure("ai_msg", foreground=fg_main, font=_FONT_MAIN)
+        stream.tag_configure("user_header", foreground=self.C["accent_cyan"], font=_chat_font(_FONT_H3))
+        stream.tag_configure("user_msg", foreground=fg_main, font=_chat_font(_FONT_MAIN), spacing3=2)
+        stream.tag_configure("ai_header", foreground=self.C["accent_green"], font=_chat_font(_FONT_H3), spacing1=2)
+        stream.tag_configure("ai_msg", foreground=fg_main, font=_chat_font(_FONT_MAIN))
 
         # Live Steer & Queue Tags
-        stream.tag_configure("steer_header", foreground=self.C["accent_purple"], font=_FONT_H3)
-        stream.tag_configure("steer_msg", foreground=self.C["accent_purple"], font=_FONT_MAIN)
-        stream.tag_configure("queue_header", foreground=self.C["accent_yellow"], font=_FONT_H3)
-        stream.tag_configure("queue_msg", foreground=self.C["accent_yellow"], font=_FONT_MAIN)
+        stream.tag_configure("steer_header", foreground=self.C["accent_purple"], font=_chat_font(_FONT_H3))
+        stream.tag_configure("steer_msg", foreground=self.C["accent_purple"], font=_chat_font(_FONT_MAIN))
+        stream.tag_configure("queue_header", foreground=self.C["accent_yellow"], font=_chat_font(_FONT_H3))
+        stream.tag_configure("queue_msg", foreground=self.C["accent_yellow"], font=_chat_font(_FONT_MAIN))
 
         # Markdown Tags
-        stream.tag_configure("md_h1", foreground=self.C["accent_cyan"], font=_FONT_H1)
-        stream.tag_configure("md_h2", foreground=self.C["accent_purple"], font=_FONT_H2)
-        stream.tag_configure("md_h3", foreground=fg_main, font=_FONT_H3)
-        stream.tag_configure("md_bold", foreground=fg_main, font=_FONT_BOLD)
-        stream.tag_configure("md_bold_italic", foreground=fg_main, font=_FONT_BOLD_ITALIC)
-        stream.tag_configure("md_italic", foreground=fg_muted, font=_FONT_ITALIC)
-        stream.tag_configure("md_quote", foreground=self.C["accent_yellow"], font=_FONT_ITALIC)
-        stream.tag_configure("md_bullet", foreground=self.C["accent_cyan"], font=_FONT_MAIN)
-        stream.tag_configure("md_inline_code", foreground=self.C["accent_cyan"], font=_FONT_INLINE_MONO)
+        stream.tag_configure("md_h1", foreground=self.C["accent_cyan"], font=_chat_font(_FONT_H1))
+        stream.tag_configure("md_h2", foreground=self.C["accent_purple"], font=_chat_font(_FONT_H2))
+        stream.tag_configure("md_h3", foreground=fg_main, font=_chat_font(_FONT_H3))
+        stream.tag_configure("md_bold", foreground=fg_main, font=_chat_font(_FONT_BOLD))
+        stream.tag_configure("md_bold_italic", foreground=fg_main, font=_chat_font(_FONT_BOLD_ITALIC))
+        stream.tag_configure("md_italic", foreground=fg_muted, font=_chat_font(_FONT_ITALIC))
+        stream.tag_configure("md_quote", foreground=self.C["accent_yellow"], font=_chat_font(_FONT_ITALIC))
+        stream.tag_configure("md_bullet", foreground=self.C["accent_cyan"], font=_chat_font(_FONT_MAIN))
+        stream.tag_configure("md_inline_code", foreground=self.C["accent_cyan"], font=_chat_font(_FONT_INLINE_MONO))
 
         # Code Block Tags & Actions (Pure B&W Action Buttons)
-        stream.tag_configure("code_block", foreground=self.C["code_fg"], background=self.C["code_bg"], font=_FONT_MONO)
-        stream.tag_configure("code_hdr", foreground=self.C["accent_cyan"], font=_FONT_TINY_BOLD, background=self.C["code_bg"])
-        stream.tag_configure("code_action_copy", foreground=self.C["btn_fg"], font=_FONT_TINY_BOLD, background=self.C["btn_bg"])
-        stream.tag_configure("code_action_canvas", foreground=self.C["btn_fg"], font=_FONT_TINY_BOLD, background=self.C["btn_bg"])
+        stream.tag_configure("code_block", foreground=self.C["code_fg"], background=self.C["code_bg"], font=_chat_font(_FONT_MONO))
+        stream.tag_configure("code_hdr", foreground=self.C["accent_cyan"], font=_chat_font(_FONT_TINY_BOLD), background=self.C["code_bg"])
+        stream.tag_configure("code_action_copy", foreground=self.C["btn_fg"], font=_chat_font(_FONT_TINY_BOLD), background=self.C["btn_bg"])
+        stream.tag_configure("code_action_canvas", foreground=self.C["btn_fg"], font=_chat_font(_FONT_TINY_BOLD), background=self.C["btn_bg"])
 
         # Interactive Thinking Dropdown Tags (Pure B&W Pill)
-        stream.tag_configure("think_dropdown_btn", foreground=self.C["btn_fg"], font=_FONT_TINY_BOLD, background=self.C["btn_bg"])
-        stream.tag_configure("think_body", foreground=fg_main, font=_FONT_SMALL, background=self.C["bg_thinking"])
-        stream.tag_configure("reply_stats", foreground=fg_muted, font=_FONT_TINY)
+        stream.tag_configure("think_dropdown_btn", foreground=self.C["btn_fg"], font=_chat_font(_FONT_TINY_BOLD), background=self.C["btn_bg"])
+        stream.tag_configure("think_body", foreground=fg_main, font=_chat_font(_FONT_SMALL), background=self.C["bg_thinking"])
+        stream.tag_configure("reply_stats", foreground=fg_muted, font=_chat_font(_FONT_TINY))
 
         # Tool Pill Tags (Pure B&W Pill)
-        stream.tag_configure("tool_pill", foreground=self.C["btn_fg"], font=_FONT_TINY_BOLD, background=self.C["btn_bg"])
-        stream.tag_configure("tool_output", foreground=fg_main, font=_FONT_SMALL, background=self.C["bg_tool"])
-        stream.tag_configure("separator", foreground=self.C["border"], font=_FONT_TINY)
+        stream.tag_configure("tool_pill", foreground=self.C["btn_fg"], font=_chat_font(_FONT_TINY_BOLD), background=self.C["btn_bg"])
+        stream.tag_configure("tool_output", foreground=fg_main, font=_chat_font(_FONT_SMALL), background=self.C["bg_tool"])
+        stream.tag_configure("separator", foreground=self.C["border"], font=_chat_font(_FONT_TINY))
 
     # ─────────────────────────────────────────────────────
     #  3. CHATGPT-STYLE SIDE-BY-SIDE AI CANVAS
@@ -4475,7 +4485,7 @@ class SmartAIChatbotApp:
 
     def _append_rendered_user_turn(self, text: str):
         self.chat_stream.insert("end", f"\n👤 You\n", "user_header")
-        self.chat_stream.insert("end", f"{text.strip()}\n\n", "user_msg")
+        self.chat_stream.insert("end", text.strip(), "user_msg")
 
     def _append_rendered_ai_turn(self, text: str, display_thoughts=None, *, thought_durations=None, studio_status=False):
         from core.gui_thinking import render_segments, transcript_segments
@@ -4608,7 +4618,15 @@ class SmartAIChatbotApp:
                     if isinstance(media, dict) and media.get("kind") in {"image", "video", "audio"} and media.get("path"):
                         self._append_media_result(media["kind"], media["path"], media.get("title", ""), record=False)
                     else:
-                        self._append_rendered_ai_turn(content, item.get("display_thoughts"), thought_durations=item.get("display_thought_durations"), studio_status=item.get("studio_status", False))
+                        from core.tool_transcript import unexecuted_historical_call
+                        unexecuted = unexecuted_historical_call(item)
+                        if unexecuted:
+                            before, exchange = unexecuted
+                            self._append_rendered_ai_turn(before, item.get("display_thoughts"), thought_durations=item.get("display_thought_durations"))
+                            self._append_tool_exchange(exchange)
+                            self.chat_stream.configure(state="normal")
+                        else:
+                            self._append_rendered_ai_turn(content, item.get("display_thoughts"), thought_durations=item.get("display_thought_durations"), studio_status=item.get("studio_status", False))
             self.chat_stream.configure(state="disabled")
             self._scroll_chat_to_bottom()
 
@@ -5019,7 +5037,6 @@ class SmartAIChatbotApp:
         self.chat_stream.insert("end", "\n" + "─" * 72 + "\n\n", "turn_divider")
         self.chat_stream.insert("end", f"👤 You  •  {datetime.now().strftime('%H:%M')}\n", "user_header")
         self.chat_stream.insert("end", text.strip(), "user_msg")
-        self.chat_stream.insert("end", "\n\n")
         self.chat_stream.configure(state="disabled")
         self._scroll_chat_to_bottom()
 
@@ -5048,7 +5065,7 @@ class SmartAIChatbotApp:
         self.chat_stream.configure(state="normal")
         self.chat_stream.insert("end", f"\n✦ {title}  •  {datetime.now().strftime('%H:%M')}\n", "ai_header")
         frame = tk.Frame(self.chat_stream, bg=self.C["bg_card"], padx=12, pady=10)
-        status = tk.Label(frame, text="Loading model…", font=_FONT_TINY_BOLD,
+        status = tk.Label(frame, text="Loading model…", font=_chat_font(_FONT_TINY_BOLD),
                           bg=self.C["bg_card"], fg=self.C["text_muted"], anchor="w")
         status.pack(fill="x")
         progress = ttk.Progressbar(frame, mode="indeterminate", length=520)
@@ -5111,7 +5128,7 @@ class SmartAIChatbotApp:
             preview_label = state.get("preview_label")
             if preview_label is None:
                 preview_label = tk.Label(state["frame"], bg=self.C["bg_card"], fg=self.C["text_muted"],
-                                         font=_FONT_TINY_BOLD, anchor="w")
+                                         font=_chat_font(_FONT_TINY_BOLD), anchor="w")
                 preview_label.pack(fill="x", before=state["status"], pady=(0, 6))
                 state["preview_label"] = preview_label
             preview_label.configure(text=payload["label"])
@@ -5965,7 +5982,7 @@ class SmartAIChatbotApp:
                         panel.configure(bg=self.C["bg_card"], highlightbackground=self.C["border"],
                                         highlightthickness=1, padx=10, pady=7)
                         label = tk.Label(panel, text=value, bg=self.C["bg_card"],
-                                         fg=self.C["text_main"], font=_FONT_TINY_BOLD, anchor="w")
+                                         fg=self.C["text_main"], font=_chat_font(_FONT_TINY_BOLD), anchor="w")
                         label.pack(fill="x")
                         best_work_ui["label"] = label
                     elif label is not None:
