@@ -206,6 +206,17 @@ def install_gui_lossless_speedups(module=None) -> None:
             check.pack(fill="x", pady=1)
             checkboxes.append(check)
             themed.append((check, "check"))
+        # Keep the existing persisted NPU option and unload guard; only move its UI.
+        if hasattr(self, "npu_acceleration_var") and callable(getattr(self, "_on_npu_acceleration_toggle", None)):
+            check = self.chk_npu_acceleration = tk.Checkbutton(
+                content, text="NPU acceleration", variable=self.npu_acceleration_var,
+                command=self._on_npu_acceleration_toggle, anchor="w", font=font,
+                bg=self.C["bg_hud"], fg=self.C["text_main"],
+                activebackground=self.C["bg_hud"], activeforeground=self.C["text_main"],
+                selectcolor=self.C["btn_bg"], highlightthickness=0)
+            check.pack(fill="x", pady=1)
+            checkboxes.append(check)
+            themed.append((check, "check"))
         label("Local persistence stores prompt tokens and state in a bounded cache. It is off by default. "
               "GPU warmup primes the runtime after idle; it does not generate text or hold clocks up continuously.")
 

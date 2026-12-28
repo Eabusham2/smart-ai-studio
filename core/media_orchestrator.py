@@ -23,6 +23,7 @@ from core.media_learning import MediaLearningService
 from core.media_review import review_artifact
 from core.gui_dispatch import post_ui
 from core.media_inputs import reference_media_capabilities, validate_image_references
+from core.media_output_options import ALL_ARGUMENTS, VISUAL_ARGUMENTS, VIDEO_ARGUMENTS, AUDIO_ARGUMENTS, output_options, resolve_output_options
 
 TOOL_NAMES = ("media_list_models", "media_generate", "media_review", "media_pro", "media_rsi", "media_learn", "media_inspect_url", "media_inspect_file", "media_gather")
 
@@ -280,14 +281,14 @@ class MediaController:
             # model selector; publish the optional override in their schemas.
             tools = []
             for tool in old_list():
-                if tool.get("name") in {"generate_image", "generate_image_diffusion", "generate_video_diffusion", "generate_audio"}:
-                    tool = {**tool, "parameters": {**tool.get("parameters", {}), "model_id": "optional installed model ID; omit for user default", "reference_media": "optional list of local media paths or archived artifact IDs"},
+                if tool.get("name") in {"generate_image", "generate_image_diffusion", "generate_video_diffusion", "generate_audio", "edit_image_rapid"}:
+                    tool = {**tool, "parameters": {**tool.get("parameters", {}), "model_id": "optional installed model ID; omit for user default", "reference_media": "optional list of local media paths or archived artifact IDs", **(AUDIO_ARGUMENTS if tool.get("name") == "generate_audio" else {**VISUAL_ARGUMENTS, **VIDEO_ARGUMENTS} if tool.get("name") == "generate_video_diffusion" else VISUAL_ARGUMENTS)},
                             "description": tool.get("description", "") + " Uses the installed media model default unless model_id is specified from media_list_models."}
                 tools.append(tool)
             tools += [
-                {"name": "media_list_models", "description": "List only installed compatible image/video/audio generators, their exact model IDs, types, capabilities and user defaults.", "parameters": {"kind": "optional image|video|audio"}},
-                {"name": "media_generate", "description": "Generate using an installed model. Omit model_id to use the user default; explicitly select an ID returned by media_list_models if requested. For editing or conditioning, use reference_media with supported file paths or artifact IDs from this chat.", "parameters": {"kind": "image|video|audio", "prompt": "string", "model_id": "optional installed model ID; omit for user default", "reference_media": "optional list of local media paths or archived artifact IDs; see model capabilities", "image_path": "optional legacy single-image path"}},
-                {"name": "media_pro", "description": "Generate up to four media candidates. If the controller accepts that modality as input, it may also review them; otherwise candidates remain ungraded.", "parameters": {"kind": "image|video|audio", "prompts": "list of strings", "model_id": "optional installed model ID; omit for user default", "reference_media": "optional list of local media paths or archived artifact IDs"}},
+                {"name": "media_list_models", "description": "List only installed compatible image/video/audio generators, their exact model IDs, types, capabilities, model output limits and user defaults.", "parameters": {"kind": "optional image|video|audio"}},
+                {"name": "media_generate", "description": "Generate using an installed model. Omit model_id to use the user default; explicitly select an ID returned by media_list_models if requested. Omit output options for the selected model maximum; inspect media_list_models for supported dimensions, frame counts and durations. For editing or conditioning, use reference_media with supported file paths or artifact IDs from this chat.", "parameters": {"kind": "image|video|audio", "prompt": "string", "model_id": "optional installed model ID; omit for user default", "reference_media": "optional list of local media paths or archived artifact IDs; see model capabilities", "image_path": "optional legacy single-image path", **ALL_ARGUMENTS}},
+                {"name": "media_pro", "description": "Generate up to four media candidates. If the controller accepts that modality as input, it may also review them; otherwise candidates remain ungraded.", "parameters": {"kind": "image|video|audio", "prompts": "list of strings", "model_id": "optional installed model ID; omit for user default", "reference_media": "optional list of local media paths or archived artifact IDs", **ALL_ARGUMENTS}},
                 {"name": "media_learn", "description": "Train a supported media adapter from local media, a folder, JSONL, direct media/page URL, or bounded web-search query. Real media parameters/adapters are updated by the selected media backend.", "parameters": {"model_id": "catalog id", "source": "file|folder|jsonl|url|search query", "caption": "optional label/context"}},
                 {"name": "media_gather", "description": "Gather bounded local/web media into a workspace folder for later media learning. Supports file, folder, direct media/page URL, or search query.", "parameters": {"kind": "image|video|audio", "source": "file|folder|url|search query", "caption": "optional label/context"}},
             ]
@@ -296,7 +297,7 @@ class MediaController:
                     {"name": "media_review", "description": "Review a generated artifact in this conversation, including restored historical images, using the active controller's real media perception. Accepts the saved artifact ID, filename or full archived path.", "parameters": {"artifact_id": "string", "prompt": "optional question"}},
                     {"name": "media_inspect_file", "description": "Inspect a local image, audio or video from an authorized workspace file, attached file or archived chat artifact. Use this for local paths; read_file is for text. Uses real controller perception when supported.", "parameters": {"path": "local file path", "kind": "optional image|video|audio", "prompt": "optional question"}},
                     {"name": "media_inspect_url", "description": "Inspect remote media transiently with the active controller's real supported input; the fetched media is not persisted.", "parameters": {"url": "http(s) media URL", "kind": "optional image|video|audio", "prompt": "optional verification question"}},
-                    {"name": "media_rsi", "description": "Generate, directly perceive, compare, and recursively improve media using the active multimodal text controller and a real media weight-update backend.", "parameters": {"kind": "image|video|audio", "prompts": "list of strings", "model_id": "optional installed model ID; omit for user default", "reference_media": "optional list of local media paths or archived artifact IDs"}},
+                    {"name": "media_rsi", "description": "Generate, directly perceive, compare, and recursively improve media using the active multimodal text controller and a real media weight-update backend.", "parameters": {"kind": "image|video|audio", "prompts": "list of strings", "model_id": "optional installed model ID; omit for user default", "reference_media": "optional list of local media paths or archived artifact IDs", **ALL_ARGUMENTS}},
                 ])
             return tools
         def execute(_registry, name, args):
@@ -518,6 +519,7 @@ class MediaController:
              "kind": info["model_type"], "generation_type": info.get("audio_variant") or info["model_type"],
              "is_default": resolved[info["model_type"]] == mid, "supports_image_edit": bool(info.get("supports_image_edit") or (info["model_type"] == "image" and reference_media_capabilities(info).get("image"))),
              "reference_media": reference_media_capabilities(info),
+             "output_options": output_options(info),
              "training": self.learning.capabilities(info)}
             for mid, info in entries]}
 
@@ -790,6 +792,8 @@ class MediaController:
         if "model_id" in args and "model" in args and args["model_id"] != args["model"]:
             raise ValueError("Conflicting model_id and model arguments")
         mid, info = self._model(kind, model_id)
+        output = resolve_output_options(info, args)
+        info = {**info, **output}
         references = self._generation_references(args, info)
         prompt = str(args.get("prompt", "")).strip()
         if not prompt:
@@ -828,7 +832,7 @@ class MediaController:
             directory.mkdir(parents=True, exist_ok=True)
             path = directory / (aid + {"image": ".png", "video": ".mp4", "audio": ".wav"}[kind])
             info["seed"] = int(args.get("seed", 42))
-            for key in ("width", "height", "fps", "inference_steps"):
+            for key in ("inference_steps",):
                 if args.get(key) is not None:
                     info[key] = int(args[key])
             owner = self.app.audio_engine if kind == "audio" else self.app.media_engine
@@ -839,6 +843,7 @@ class MediaController:
                     if loaded.get("status") != "loaded":
                         raise RuntimeError(str(loaded.get("error") or loaded))
                     result = owner.generate(prompt, output_path=str(path),
+                        **({"duration_seconds": output["duration_seconds"]} if "duration_seconds" in output else {}),
                         progress_callback=progress, preview_callback=preview,
                         cancel_event=getattr(self.app, "cancel_event", None),
                         **({"audio_path": references[0]} if references else {}))
@@ -850,7 +855,7 @@ class MediaController:
                            {"reference_images": references} if references else {}))
                 else:
                     result = self.app.media_engine.generate_video(info, prompt, output_path=str(path),
-                        frames=int(args.get("frames", info.get("frames",49))),
+                        frames=output["frames"],
                         progress_callback=progress, preview_callback=preview,
                         cancel_event=getattr(self.app, "cancel_event", None),
                         **({"image_path": references[0]} if references else {}))
@@ -863,10 +868,14 @@ class MediaController:
                 if kind in {"image", "video"}:
                     from core.media_engine import validate_media_file
                     details = validate_media_file(str(actual), kind)
+                    if (details.get("width"), details.get("height")) != (output["width"], output["height"]):
+                        raise RuntimeError("The media backend returned dimensions different from the requested output.")
+                    if kind == "video" and abs(details.get("fps", 0) - output["fps"]) > 0.1:
+                        raise RuntimeError("The video backend returned a different frame rate than requested.")
                 record = {"artifact_id": aid, "visual_id": visual_id, "kind": kind, "model_id": mid,
                           "title": title, "repo_id": info["repo_id"], "prompt": prompt, "path": str(actual),
                           "origin_tab": origin_tab,
-                          "backend": result.get("backend"), **details}
+                          "backend": result.get("backend"), "requested_output": output, **details}
                 if references:
                     record["reference_media"] = references
                 if "recurrent_depth" in result:
@@ -1270,7 +1279,7 @@ class MediaController:
             "You can call local media generators using this exact final-answer form: "
             '<media_call>{"name":"media_generate","arguments":{"kind":"image","prompt":"..."}}</media_call>. '
             'Discover callable installed models with <media_call>{"name":"media_list_models","arguments":{}}</media_call>. '
-            "The list reports model_id, generation kind, user default and supported capabilities. "
+            "The list reports model_id, generation kind, user default, output_options (max resolution, supported alignment, video frames/fps/duration, audio duration) and supported capabilities. Omit width/height for the model maximum; optionally specify width and height in pixels. For video optionally select frames OR duration_seconds and fps; for audio choose duration_seconds only when supported. Unspecified options use the model maximum at its default fps, not arbitrary limits. Do not exceed the listed limits. "
             "For ordinary generation omit model_id to honor the user's chosen default, never guess a model ID or download another model. "
             'To explicitly select an installed model, use <media_call>{"name":"media_generate","arguments":{"kind":"image","prompt":"...","model_id":"ID_FROM_LIST"}}</media_call>. '
             "The same optional model_id works for image, video, and audio generation and media_pro/media_rsi. Use installed IDs matching the requested kind. "

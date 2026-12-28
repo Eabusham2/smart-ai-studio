@@ -332,3 +332,16 @@ def test_invalid_native_branch_count_does_not_change_runtime(monkeypatch, tmp_pa
     assert not app.engine.configure_calls
     assert not (tmp_path / "prefs.json").exists()
     assert "Native branches" in app._speedups_dialog_status.cget("text")
+
+
+def test_npu_checkbox_is_in_speedups_and_uses_existing_handler(monkeypatch,tmp_path):
+    app,_=make_app(monkeypatch,tmp_path)
+    app.npu_acceleration_var=Variable(True)
+    calls=[]
+    app._on_npu_acceleration_toggle=lambda:calls.append(app.npu_acceleration_var.get())
+    app._open_lossless_speedups()
+    widgets=[w for w,kind in app._speedups_dialog_widgets if kind=="check" and w.options.get("text")=="NPU acceleration"]
+    assert len(widgets)==1
+    assert widgets[0].cget("variable") is app.npu_acceleration_var
+    widgets[0].cget("command")()
+    assert calls==[True]

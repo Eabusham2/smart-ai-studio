@@ -46,7 +46,7 @@ def env(tmp_path,monkeypatch):
                 Path(output_path).write_bytes(b"")
             else:
                 from PIL import Image
-                image=Image.new("RGB", (16,16), "red")
+                image=Image.new("RGB", (info.get("width",16),info.get("height",16)), "red")
                 image.save(output_path)
                 if kwargs.get('preview_callback'):
                     kwargs['preview_callback']({'kind':'image','image':image,'label':'Generated image'})
@@ -725,3 +725,87 @@ def test_selected_media_does_not_scan_unrelated_catalog(env):
     a._session_preferences={'media_defaults':{'image':'image'}}
     assert c._model('image')[0]=='image'
     assert seen==['tested-image']
+
+
+def test_media_generation_limits_are_listed_and_applied_before_loading(env):
+    c,a,_,_=env
+    a.models_config["image"].update(image_backend="gguf", gguf_architecture="qwen_image_2_1",
+                                    width=1024,height=1024,max_width=1536,max_height=1024)
+    observed=[]
+    original=a.media_engine.generate_image
+    def capture(info,*args,**kwargs):
+        observed.append(dict(info))
+        return original(info,*args,**kwargs)
+    a.media_engine.generate_image=capture
+    row=c.call("media_list_models",{"kind":"image"})["models"][0]
+    assert row["output_options"]["max_resolution"]=={"width":1536,"height":1024}
+    assert row["output_options"]["resolution_multiple"]==32
+    assert c.call("media_generate",{"kind":"image","prompt":"test"})["status"]=="success"
+    assert (observed[-1]["width"],observed[-1]["height"])==(1536,1024)
+    assert c.call("media_generate",{"kind":"image","prompt":"test","width":768,"height":512})["status"]=="success"
+    assert (observed[-1]["width"],observed[-1]["height"])==(768,512)
+    assert c.call("media_generate",{"kind":"image","prompt":"test","width":1568,"height":1024})["status"]=="error"
+    assert c.call("media_generate",{"kind":"image","prompt":"test","width":769})["status"]=="error"
+    assert len(observed)==2
+    assert a.models_config["image"]["width"]==1024
+    assert "width" in next(t for t in a.tools.list_available_tools() if t["name"]=="media_generate")["parameters"]
+
+
+def test_video_audio_limits_and_duration_normalization(env):
+    c,a,_,_=env
+    a.models_config["video"].update(video_backend="wan_gguf",width=832,height=480,frames=33,fps=16,max_frames=81)
+    a.models_config["audio"].update(audio_backend="stable_audio_3",audio_variant="small-sfx")
+    rows={r["kind"]:r["output_options"] for r in c.call("media_list_models",{})["models"]}
+    assert rows["video"]["max_frames"]==81
+    assert rows["video"]["max_duration_seconds"]==81/16
+    assert rows["audio"]["max_duration_seconds"]==120
+    seen=[]
+    def video(info,prompt,**kwargs):
+        seen.append((info,kwargs))
+        return {"status":"error","error":"fixture stops before rendering"}
+    a.media_engine.generate_video=video
+    c.call("media_generate",{"kind":"video","prompt":"test"})
+    assert seen[-1][1]["frames"]==81
+    c.call("media_generate",{"kind":"video","prompt":"test","duration_seconds":2,"width":640,"height":352})
+    assert seen[-1][1]["frames"]==33
+    assert seen[-1][0]["width"]==640
+    r=c.call("media_generate",{"kind":"video","prompt":"test","frames":34})
+    assert r["status"]=="error" and len(seen)==2
+    a.audio_engine.load_model=lambda *args,**kwargs:{"status":"loaded"}
+    a.audio_engine.generate=lambda *args,**kwargs:seen.append(kwargs) or {"status":"error","error":"fixture stops"}
+    c.call("media_generate",{"kind":"audio","prompt":"test"})
+    assert seen[-1]["duration_seconds"]==120
+    c.call("media_generate",{"kind":"audio","prompt":"test","duration_seconds":2.5})
+    assert seen[-1]["duration_seconds"]==2.5
+    assert c.call("media_generate",{"kind":"audio","prompt":"test","duration_seconds":121})["status"]=="error"
+    assert seen[-1]["duration_seconds"]==2.5
+
+
+def test_media_tool_rejects_backend_returning_wrong_resolution(env):
+    c,a,_,_=env
+    def wrong(info,prompt,output_path=None,**kwargs):
+        from PIL import Image
+        Image.new("RGB",(16,16),"red").save(output_path)
+        return {"status":"success","path":output_path}
+    a.media_engine.generate_image=wrong
+    r=c.call("media_generate",{"kind":"image","prompt":"test","width":512,"height":512})
+    assert r["status"]=="error" and "dimensions different" in r["error"]
+    assert not c.artifacts
+
+
+def test_every_builtin_media_model_has_consistent_output_limits():
+    from config.media_models import _DOWNLOADS
+    from core.media_output_options import output_options, resolve_output_options
+    for repo, original in _DOWNLOADS.items():
+        info={**original,"repo_id":repo}
+        caps=output_options(info)
+        selected=resolve_output_options(info,{})
+        if info["model_type"] in {"image","video"}:
+            assert {k:selected[k] for k in ("width","height")}==caps["max_resolution"]
+            assert all(n % caps["resolution_multiple"] == 0 for n in caps["max_resolution"].values())
+        if info["model_type"]=="video":
+            assert selected["frames"]==caps["max_frames"]
+            assert selected["fps"]==caps["default_fps"]
+            assert caps["max_duration_seconds"]==selected["frames"]/selected["fps"]
+        if info["model_type"]=="audio":
+            assert selected["duration_seconds"]==caps["max_duration_seconds"]

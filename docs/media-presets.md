@@ -159,3 +159,26 @@ GPU computations may differ slightly in floating-point rounding.
 These routes are capability-gated; performance on a particular device depends
 on its driver and supported operators. Studio does not substitute a different
 model, lower the requested resolution, or skip requested sampling steps.
+
+### Model-selected output size and duration
+
+The installed-model tool lists `output_options` for each callable generator,
+including its configured maximum resolution, pixel alignment, video frame
+bounds and frame-rate options, or supported audio duration. For instance:
+
+- `media_generate(kind="image", prompt="...", width=768, height=512)`
+- `media_generate(kind="video", prompt="...", duration_seconds=2, fps=16)`
+- `media_generate(kind="audio", prompt="...", duration_seconds=5)`
+
+Omitted dimensions and lengths use the model's configured maximum output
+envelope; this is not an artificial RAM budget or a guarantee of fitting on
+all devices. Explicit model metadata (`max_width`, `max_height`,
+`max_frames`, `max_duration_seconds`) is honored, subject to actual native
+backend bounds; otherwise the published/Studio preset envelope is used rather
+than assuming a CLI's parser ceiling is a working model maximum. Video
+duration selects the nearest valid temporal frame count; frame rate defaults
+to the preset. Stable Audio Small supports up to 120 seconds. Speech generators
+that determine their own length do not accept a duration override. Invalid
+options are rejected before a model is loaded; the real output is validated
+and requested settings are reported in the tool result. These controls also
+apply to legacy generation aliases, Pro media and media RSI.

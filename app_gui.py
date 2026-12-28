@@ -1745,14 +1745,7 @@ class SmartAIChatbotApp:
         )
         self.chk_pro_branches.pack(side="left", padx=(4, 2))
         self.npu_acceleration_var = tk.BooleanVar(value=self.settings.npu_acceleration)
-        self.chk_npu_acceleration = tk.Checkbutton(
-            right_box, text="NPU", variable=self.npu_acceleration_var,
-            command=self._on_npu_acceleration_toggle,
-            font=_FONT_TINY_BOLD, bg=self.C["bg_hud"], fg=self.C["btn_fg"],
-            activebackground=self.C["bg_hud"], activeforeground=self.C["btn_fg"],
-            selectcolor=self.C["btn_bg"], highlightthickness=0, bd=0,
-        )
-        self.chk_npu_acceleration.pack(side="left", padx=(4, 2))
+
 
 
         # Memory Explorer Button
