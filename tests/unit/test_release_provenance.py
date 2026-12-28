@@ -260,7 +260,7 @@ def test_pipeline_bundles_native_artifacts_and_uploads_only_verified_allowlist()
     assert 'run-id: ${{ needs.preflight.outputs.verified_run_id || github.run_id }}' in package
     assert source.index('- name: Build one Mac installer') < source.index('- name: Upload only the verified download set') < source.index('- name: ' + STEP_NAME)
     assert 'build_bonsai2_bundled_zip.py' not in source and 'build_macos_noadmin_portable.py' not in source
-    assert "ThreadPoolExecutor(max_workers=3)" in source and "str(Path('dist') / item['name'])" in source
+    assert "upload_batch(rows,8,1)" in source and "upload_batch(failed,3,3)" in source and "str(Path('dist') / item['name'])" in source
     assert "draft.get('draft')" in source and "existing.get('digest')" in source
     assert 'cancel-in-progress: false' in source
 
@@ -335,3 +335,44 @@ def test_setup_split_artifact_can_be_verified_with_its_own_downloader(tmp_path):
     assert helper.name in names
     assert archive.name+'.part000' in names
     assert 'Download-SmartAI-Linux.sh' in names
+
+
+@pytest.mark.parametrize('published,fail',[(False,False),(False,True),(True,False)])
+def test_release_upload_schedule_largest_first_and_retries_only_failed(tmp_path,monkeypatch,published,fail):
+    import concurrent.futures
+    import tools.verify_release_packages as verifier
+    source=WORKFLOW.read_text(encoding='utf-8')
+    script=textwrap.dedent(source.split("python - <<'PYUPLOAD'\n",1)[1].split('\n          PYUPLOAD',1)[0])
+    assets=[{'name':name,'size':size,'sha256':'a'*64} for name,size in [('a.zip',1),('b.zip',8),('c.zip',3),('d.zip',5)]]
+    monkeypatch.chdir(tmp_path)
+    (tmp_path/'release-assets.json').write_text(json.dumps({'assets':assets}))
+    monkeypatch.setenv('GITHUB_SHA',SHA);monkeypatch.setenv('GITHUB_REPOSITORY','owner/repo');monkeypatch.setenv('RELEASE_TAG','v1')
+    monkeypatch.setattr(verifier,'verify',lambda *a,**k:assets)
+    calls=[];workers=[];snapshots=[]
+    existing={'name':'d.zip','state':'uploaded','size':5,'digest':'sha256:'+'a'*64}
+    def list_draft(*args,**kwargs):
+        snapshots.append(1)
+        return json.dumps([[{'tag_name':'v1','draft':not published,'assets':[existing]}]])
+    monkeypatch.setattr(subprocess,'check_output',list_draft)
+    def upload(command,**kwargs):
+        name=Path(command[-2]).name;calls.append(name)
+        if fail and name=='b.zip' and calls.count(name)==1:raise subprocess.CalledProcessError(1,command)
+    monkeypatch.setattr(subprocess,'run',upload)
+    class ImmediateExecutor:
+        def __init__(self,max_workers):workers.append(max_workers)
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+        def submit(self,fn,*args):
+            result=concurrent.futures.Future()
+            try:result.set_result(fn(*args))
+            except BaseException as exc:result.set_exception(exc)
+            return result
+    monkeypatch.setattr(concurrent.futures,'ThreadPoolExecutor',ImmediateExecutor)
+    if published:
+        with pytest.raises(RuntimeError,match='published release'):exec(script,{})
+        assert not calls and not workers
+    else:
+        exec(script,{})
+        assert calls==(['b.zip','c.zip','a.zip','b.zip'] if fail else ['b.zip','c.zip','a.zip'])
+        assert workers==([8,3] if fail else [8])
+        assert len(snapshots)==(2 if fail else 1)

@@ -1548,26 +1548,50 @@ jobs:
           from concurrent.futures import ThreadPoolExecutor
           import time
           repo, tag = os.environ['GITHUB_REPOSITORY'], os.environ['RELEASE_TAG']
-          releases = json.loads(subprocess.check_output(['gh','api','--paginate','--slurp',f'repos/{repo}/releases?per_page=100'],text=True))
-          draft = next((release for page in releases for release in page if release.get('tag_name')==tag),{})
-          if not draft.get('draft') or draft.get('tag_name') != tag:
-              raise RuntimeError('Refusing to upload to a published release')
-          uploaded = {asset['name']:asset for asset in draft.get('assets',[])}
-          def upload(item):
+          def verified_draft_assets():
+              releases = json.loads(subprocess.check_output(['gh','api','--paginate','--slurp',f'repos/{repo}/releases?per_page=100'],text=True))
+              draft = next((release for page in releases for release in page if release.get('tag_name')==tag),{})
+              if not draft.get('draft') or draft.get('tag_name') != tag:
+                  raise RuntimeError('Refusing to upload to a published release')
+              return {asset['name']:asset for asset in draft.get('assets',[])}
+          uploaded = verified_draft_assets()
+          def upload(item, attempts):
               existing=uploaded.get(item['name'],{})
               if existing.get('state')=='uploaded' and existing.get('size')==item['size'] and existing.get('digest')=='sha256:'+item['sha256']:
                   print('Already verified:',item['name'],flush=True)
                   return
-              for attempt in range(3):
+              for attempt in range(attempts):
+                  started=time.monotonic()
                   try:
                       subprocess.run(['gh', 'release', 'upload', os.environ['RELEASE_TAG'], str(Path('dist') / item['name']), '--clobber'], check=True)
+                      elapsed=max(time.monotonic()-started,0.001)
+                      print(f"RELEASE_UPLOAD {item['name']} {item['size']} bytes {elapsed:.2f}s ({item['size']/elapsed/1e6:.2f} MB/s)",flush=True)
                       return
                   except subprocess.CalledProcessError:
-                      if attempt==2:raise
+                      if attempt==attempts-1:raise
                       time.sleep(5*(attempt+1))
-          with ThreadPoolExecutor(max_workers=3) as pool:
-              futures=[pool.submit(upload,item) for item in rows]
-              for future in futures:future.result()
+          def upload_batch(items,workers,attempts):
+              # Start large parts first so a multi-gigabyte tail does not keep
+              # most upload slots idle. Different names can upload concurrently.
+              ordered=sorted(items,key=lambda item:(-item['size'],item['name']))
+              failed=[]
+              with ThreadPoolExecutor(max_workers=workers) as pool:
+                  futures=[(item,pool.submit(upload,item,attempts)) for item in ordered]
+                  for item,future in futures:
+                      try:future.result()
+                      except subprocess.CalledProcessError:failed.append(item)
+              return failed
+          started=time.monotonic()
+          print(f"RELEASE_UPLOAD_BATCH {len(rows)} assets {sum(item['size'] for item in rows)} bytes, 8 workers",flush=True)
+          failed=upload_batch(rows,8,1)
+          if failed:
+              # Only retry failed assets at the former lower concurrency to
+              # avoid a retry storm on an overloaded server. Re-read exact
+              # digests in case an upload completed despite a client error.
+              print(f'Retrying {len(failed)} assets with 3 workers',flush=True)
+              uploaded=verified_draft_assets()
+              if upload_batch(failed,3,3):raise RuntimeError('Release asset upload failed after retry')
+          print(f'RELEASE_UPLOAD_TOTAL {time.monotonic()-started:.2f}s',flush=True)
           PYUPLOAD
           python tools/render_release_notes.py
       - name: Verify Release Assets and Update Rolling Tag
