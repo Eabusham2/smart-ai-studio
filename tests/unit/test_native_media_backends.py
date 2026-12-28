@@ -82,3 +82,19 @@ def test_arc_profile_scoped_to_matching_actual_gpu_and_image_family(monkeypatch)
     monkeypatch.setattr(backends,'_DEVICE_LISTINGS',{})
     monkeypatch.setattr(native,'run_gguf_media_command',lambda *a,**k:'Vulkan0\tAMD Radeon\nVulkan1\tIntel Arc 140V GPU')
     assert backends.image_tuning_arguments('sd-cli','qwen_image_2_1',1024,1024)==[]
+
+
+def test_replaced_runtime_is_not_retained_after_original_fallback(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from threading import Event
+
+    original = lambda **_: Path('old')
+    with monkeypatch.context() as scoped:
+        scoped.setitem(sys.modules, 'core.gguf_image_runtime', SimpleNamespace())
+        assert backends.select_runtime(original=original) == (Path('old'), False)
+    # Once the injected runtime is gone, the real cancellation check must work.
+    event = Event()
+    event.set()
+    with pytest.raises(native.GGUFMediaCancelled):
+        backends.select_runtime(original=original, cancel_event=event)

@@ -9,6 +9,7 @@ SYCL bundle can be evaluated without switching source or model revisions.
 from __future__ import annotations
 
 import hashlib
+from importlib import import_module
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -22,7 +23,9 @@ import threading
 import urllib.request
 import zipfile
 
-from core import gguf_image_runtime as native
+def _native_runtime():
+    """Resolve the current native runtime without retaining a replaced module."""
+    return import_module("core.gguf_image_runtime")
 
 _RELEASE = 'master-1133-52491bd'
 _ASSETS = {
@@ -36,6 +39,7 @@ _UNAVAILABLE = set()
 
 
 def _amd_compatible():
+    native = _native_runtime()
     from accelerator_runtime import display_vendors, nvidia_hint
     if (native.SD_CPP_COMMIT != '52491bd9f1fc15281791723bdff13baab7fd6819'
             or native.GGML_COMMIT != 'eeda9ec48fc84a3df0bb9dcc19ae9053075a2539'
@@ -60,6 +64,7 @@ def _amd_compatible():
 
 
 def _download(asset, target, cancel_event, progress_callback):
+    native = _native_runtime()
     name, size, digest = asset
     url = f'https://github.com/leejet/stable-diffusion.cpp/releases/download/{_RELEASE}/{name}'
     h, written = hashlib.sha256(), 0
@@ -80,6 +85,7 @@ def _download(asset, target, cancel_event, progress_callback):
 
 def _extract_cli(archive, stage, system, cancel_event=None):
     """Use the pinned archive's CLI and libraries only; regularize safe links."""
+    native = _native_runtime()
     with zipfile.ZipFile(archive) as z:
         entries = {}
         for entry in z.infolist():
@@ -130,6 +136,7 @@ def _extract_cli(archive, stage, system, cancel_event=None):
 
 
 def _device(executable, kind, cancel_event):
+    native = _native_runtime()
     listing = native.probe_sd_cpp_runtime(executable, cancel_event=cancel_event)
     pattern = r'(?:HIP|ROCm)\d+' if kind == 'hip' else r'SYCL\d+'
     for line in listing.splitlines():
@@ -140,6 +147,7 @@ def _device(executable, kind, cancel_event):
 
 
 def _rocm_runtime(cancel_event, progress_callback):
+    native = _native_runtime()
     from config.paths import get_portable_data_dir
     system = platform.system()
     asset = _ASSETS[system]
@@ -190,6 +198,11 @@ def _rocm_runtime(cancel_event, progress_callback):
 
 def additional_runtime(*, cancel_event=None, progress_callback=None):
     """Only choose a verified optional accelerator. Return None for old route."""
+    native = _native_runtime()
+    # Optional accelerators need the full pinned native runtime interface.
+    # An injected or older original runtime remains usable without them.
+    if not callable(getattr(native, '_check_cancelled', None)):
+        return None
     native._check_cancelled(cancel_event)
     if os.getenv('SMARTAI_GGUF_MEDIA_DIR') or os.getenv('SMARTAI_MEDIA_NATIVE_CONSERVATIVE') == '1':
         return None
@@ -221,6 +234,7 @@ def additional_runtime(*, cancel_event=None, progress_callback=None):
 
 def select_runtime(*, cancel_event=None, progress_callback=None, original=None):
     """Return (executable, alternative_selected), preserving explicit overrides."""
+    native = _native_runtime()
     alternative = additional_runtime(cancel_event=cancel_event, progress_callback=progress_callback)
     if alternative:
         executable, device = alternative
@@ -232,6 +246,7 @@ def select_runtime(*, cancel_event=None, progress_callback=None, original=None):
 
 def original_command(command, executable):
     """Replace only the executable/device routing, never generation settings."""
+    native = _native_runtime()
     command = list(command)
     command[0] = executable
     if '--backend' in command:
@@ -252,6 +267,7 @@ def image_tuning_arguments(executable, architecture, width, height, *, cancel_ev
     to the tested architecture and comparable Arc 130V/140V (Lunar Lake) GPUs;
     other devices/families keep their existing native auto-tuning.
     """
+    native = _native_runtime()
     if (architecture != 'qwen_image_2_1' or int(width) * int(height) < 1024**2
             or platform.system() not in {'Windows','Linux'}
             or os.getenv('SMARTAI_MEDIA_NATIVE_CONSERVATIVE') == '1'
