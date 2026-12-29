@@ -49,9 +49,12 @@ def stream_has_media_card(stream, mark, visuals):
                for kind, value, _index in stream.dump(mark, "end-1c", window=True))
 
 
-def fit_size(size, bounds):
+def fit_size(size, bounds, *, allow_upscale=False):
+    """Fit proportionally; live sampling previews may enlarge display pixels only."""
     width, height = size
-    scale = min(bounds[0] / max(1, width), bounds[1] / max(1, height), 1.0)
+    scale = min(bounds[0] / max(1, width), bounds[1] / max(1, height))
+    if not allow_upscale:
+        scale = min(scale, 1.0)
     return max(1, round(width * scale)), max(1, round(height * scale))
 
 

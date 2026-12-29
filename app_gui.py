@@ -5111,7 +5111,7 @@ class SmartAIChatbotApp:
                 state["preview"] = preview
             bounds = (min(880, max(320, self.chat_stream.winfo_width() - 60)), 560)
             state["preview_photo"] = ImageTk.PhotoImage(
-                picture.resize(fit_size(picture.size, bounds), Image.Resampling.LANCZOS), master=preview)
+                picture.resize(fit_size(picture.size, bounds, allow_upscale=True), Image.Resampling.LANCZOS), master=preview)
             preview.configure(image=state["preview_photo"])
         elif payload.get("samples") is not None:
             if preview is None or not isinstance(preview, tk.Canvas):

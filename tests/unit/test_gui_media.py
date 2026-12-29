@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from core.gui_media import MediaPreview, media_artifacts, read_audio_samples, save_media_copy, waveform_points
+from core.gui_media import MediaPreview, fit_size, media_artifacts, read_audio_samples, save_media_copy, waveform_points
 
 
 @pytest.fixture
@@ -32,6 +32,14 @@ def make_image(tmp_path):
     values[:, :, 1] = np.arange(768, dtype=np.uint16)[:, None] % 256
     Image.fromarray(values).save(path)
     return path
+
+
+
+@pytest.mark.parametrize("source, expected", [((96,128),(420,560)), ((128,96),(747,560)), ((128,128),(560,560)), ((1920,1080),(880,495))])
+def test_live_sampling_preview_fills_available_bounds_without_distorting(source, expected):
+    assert fit_size(source, (880,560), allow_upscale=True) == expected
+    if source[0] <= 880 and source[1] <= 560:
+        assert fit_size(source, (880,560)) == source
 
 
 def test_save_as_copies_original_pixels_and_keeps_source(tmp_path):
@@ -138,6 +146,8 @@ def test_media_transcript_uses_real_preview_without_tool_dialogue(tk_root, tmp_p
     from PIL import Image
     app._update_generation_visual("running", 0.5, "Sampling step 4/8")
     app._update_generation_preview("running", {"kind":"image","image":Image.new("RGB",(16,16)), "label":"Live latent preview"})
+    assert state["preview_photo"].width() >= 320
+    assert state["preview_photo"].width() == state["preview_photo"].height()
     assert state["status"].cget("text") == "Sampling step 4/8"
     assert state["preview_label"].cget("text") == "Live latent preview"
     assert state["frame"].pack_slaves().index(state["preview"]) < state["frame"].pack_slaves().index(state["status"])
