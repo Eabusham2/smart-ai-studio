@@ -253,3 +253,17 @@ def test_dialog_keeps_memory_controls_across_reopen_and_disables_them_while_serv
         assert ui._memory_enabled_var.get() and ui._memory_gb_var.get() == "6.25"
     finally:
         app.root.destroy()
+
+
+def test_https_ui_passes_certificate_and_public_host_and_preserves_http():
+    _, ui, _ = app_fixture()
+    assert ui.start(tls_enabled=True, tls_certfile="chain.pem", tls_keyfile="key.pem",
+                    public_host="203.0.113.10", port="38471", api_key="test")
+    assert ui.server.kwargs["tls_certfile"] == "chain.pem"
+    assert ui.server.kwargs["tls_keyfile"] == "key.pem"
+    assert ui.server.kwargs["public_host"] == "203.0.113.10"
+    ui.stop()
+    finish_worker(ui.app, ui)
+    assert ui.start(tls_enabled=False, public_host="")
+    assert ui.server.kwargs["tls_certfile"] is None
+    assert ui.server.kwargs["tls_keyfile"] is None

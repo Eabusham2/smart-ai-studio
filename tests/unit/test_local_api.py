@@ -491,3 +491,74 @@ class APITests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_native_https_auth_streaming_and_malformed_clients(tmp_path):
+    import shutil
+    import ssl
+    import subprocess
+    import pytest
+    openssl = shutil.which("openssl")
+    if not openssl:
+        pytest.skip("OpenSSL CLI unavailable for ephemeral certificate fixture")
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    # Generate a disposable, explicitly trusted test certificate; no public
+    # service or private production keys are involved in this test.
+    subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-days", "1", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
+                    "-keyout", str(key), "-out", str(cert)],
+                   check=True, capture_output=True)
+    server = LocalModelAPIServer(lambda *_: iter(["HTTPS works"]),
+                                 lambda: {"id": MODEL, "name": "test"},
+                                 port=0, api_key="test-only",
+                                 tls_certfile=cert, tls_keyfile=key)
+    server.start()
+    try:
+        assert server.base_url.startswith("https://127.0.0.1:")
+        context = ssl.create_default_context(cafile=str(cert))
+        def request(method, path, body=None, key=None):
+            connection = http.client.HTTPSConnection("127.0.0.1", server.port,
+                                                     context=context, timeout=3)
+            try:
+                headers = {"Content-Type": "application/json"}
+                if key:
+                    headers["Authorization"] = "Bearer " + key
+                connection.request(method, path, body, headers)
+                response = connection.getresponse()
+                return response.status, response.read()
+            finally:
+                connection.close()
+        # One incomplete raw handshake must not serialize unrelated clients.
+        with socket.create_connection(("127.0.0.1", server.port), timeout=2):
+            assert request("GET", "/health")[0] == 401
+            assert request("GET", "/health", key="wrong")[0] == 401
+            assert request("GET", "/health", key="test-only")[0] == 200
+            body = json.dumps({"model": MODEL, "messages": [{"role": "user", "content": "Hi"}],
+                               "stream": True})
+            status, reply = request("POST", "/v1/chat/completions", body, "test-only")
+            assert status == 200 and b"HTTPS works" in reply and b"[DONE]" in reply
+        conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=2)
+        try:
+            with pytest.raises((OSError, http.client.HTTPException)):
+                conn.request("GET", "/health", headers={"Authorization": "Bearer test-only"})
+                conn.getresponse()
+        finally:
+            conn.close()
+        # A damaged renewal never starts a plaintext listener.
+        cert.write_text("incomplete certificate renewal")
+        server._tls._next_check = 0
+        assert request("GET", "/health", key="test-only")[0] == 200
+    finally:
+        assert server.stop()
+
+
+def test_https_rejects_missing_certificate_and_invalid_public_host(tmp_path):
+    import pytest
+    with pytest.raises(ValueError, match="both"):
+        LocalModelAPIServer(lambda *_: (), lambda: {}, tls_certfile="cert.pem")
+    with pytest.raises(OSError):
+        LocalModelAPIServer(lambda *_: (), lambda: {}, tls_certfile=tmp_path / "missing",
+                            tls_keyfile=tmp_path / "missing")
+    with pytest.raises(ValueError, match="Public URL host"):
+        LocalModelAPIServer(lambda *_: (), lambda: {}, public_host="https://example.com/path")

@@ -1,6 +1,6 @@
 # Serve the loaded model to other programs
 
-Smart AI Studio can expose its resident text model through a local HTTP server.
+Smart AI Studio can expose its resident text model through a local HTTP or HTTPS server.
 Load Bonsai 2.5 or another compatible text backend, then open **API Server** in
 the top bar. Keep `127.0.0.1` and port `1234` for clients on the same computer,
 optionally set an API key, and select **Start**. The dialog shows the URL and has
@@ -287,10 +287,28 @@ requests receive explicit errors where detectable; choosing a protocol does
 not make the local model implement every provider-specific behavior.
 
 Loopback is the default. A nonlocal listen address requires a key; choose the
-host/port deliberately before Start. The server provides HTTP, not TLS. It
-rejects browser cross-origin requests and limits request sizes/connections.
-`SMARTAI_API_HOST`, `SMARTAI_API_PORT`, and `SMARTAI_API_KEY` can supply the dialog's
-initial values.
+host/port deliberately before Start. For internet access, enable **HTTPS (TLS)**. Select a PEM certificate chain and
+matching private key (the default locations are `data/api_tls/fullchain.pem` and
+`data/api_tls/privkey.pem`), and enter the public IP or DNS hostname covered by the
+certificate. Set a strong API key and an unused API port; forward only that TCP
+API port to Studio's listener. The client then needs only the displayed
+`https://PUBLIC_HOST:PORT/v1`, API key, and model ID. No special client trust
+settings are required for a publicly trusted certificate.
+
+Studio uses TLS 1.2 or newer and fails closed if certificate loading fails.
+Renewed PEM files are picked up automatically on new connections; Studio does
+not issue certificates itself. An ACME client can obtain and renew a public
+certificate. Public IP certificates from Let's Encrypt are short-lived and
+require HTTP-01 (public TCP 80) or TLS-ALPN-01 (public TCP 443) validation,
+including renewals. The arbitrary API port alone cannot validate ownership of
+a public IP. Use an existing supported validation route or configure a dedicated
+challenge port before requesting a certificate. Do not forward a plaintext HTTP
+API to the internet or disable client certificate verification.
+
+The server rejects browser cross-origin requests and limits request sizes and
+connections. `SMARTAI_API_HOST`, `SMARTAI_API_PORT`, and `SMARTAI_API_KEY` can
+supply initial values. For HTTPS use `SMARTAI_API_TLS=1`,
+`SMARTAI_API_TLS_CERT`, `SMARTAI_API_TLS_KEY`, and `SMARTAI_API_PUBLIC_HOST`.
 
 ## Validation scope
 

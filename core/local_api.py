@@ -16,6 +16,8 @@ import queue
 import re
 import select
 import socket
+import ssl
+import os
 import threading
 import time
 from urllib.parse import urlsplit
@@ -829,6 +831,54 @@ class _Job:
         self.thread = None
 
 
+class _TLSCertificate:
+    """Load the configured certificate, refreshing atomically after renewal.
+
+    A missing/invalid certificate at startup fails closed; an interrupted
+    renewal never downgrades an existing listener to HTTP.
+    """
+    def __init__(self, certfile, keyfile):
+        self.certfile, self.keyfile = os.fspath(certfile), os.fspath(keyfile)
+        self._lock = threading.Lock()
+        self._context = None
+        self._fingerprint = None
+        self._next_check = 0.0
+        self.refresh()
+
+    def refresh(self):
+        with self._lock:
+            now = time.monotonic()
+            if self._context is not None and now < self._next_check:
+                return self._context
+            self._next_check = now + 5
+            try:
+                fingerprint = tuple((st.st_mtime_ns, st.st_size, st.st_ino)
+                                    for st in (os.stat(self.certfile), os.stat(self.keyfile)))
+                if fingerprint != self._fingerprint:
+                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                    context.minimum_version = ssl.TLSVersion.TLSv1_2
+                    context.set_alpn_protocols(["http/1.1"])
+                    context.load_cert_chain(self.certfile, self.keyfile)
+                    self._context, self._fingerprint = context, fingerprint
+            except (OSError, ssl.SSLError, ValueError):
+                if self._context is None:
+                    raise
+                # Retain the last valid context during a non-atomic external
+                # renewal. Clients still enforce certificate validity.
+            return self._context
+
+
+def _url_host(host):
+    host = str(host).strip()
+    try:
+        address = ipaddress.ip_address(host)
+        return f"[{address}]" if address.version == 6 else str(address)
+    except ValueError:
+        if not re.fullmatch(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", host):
+            raise ValueError("Public URL host must be an IP address or DNS hostname.") from None
+        return host
+
+
 class _HTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = False
@@ -854,6 +904,16 @@ class _HTTPServer(ThreadingHTTPServer):
 
     def process_request_thread(self, request, client_address):
         try:
+            if self.owner._tls is not None:
+                # Negotiate inside the bounded worker, not the accept loop.
+                # Slow/malformed handshakes cannot stall other clients.
+                try:
+                    context = self.owner._tls.refresh()
+                    request.settimeout(10)
+                    request = context.wrap_socket(request, server_side=True)
+                except (OSError, ssl.SSLError, ValueError):
+                    request.close()
+                    return
             super().process_request_thread(request, client_address)
         finally:
             self._connections.release()
@@ -870,7 +930,8 @@ class LocalModelAPIServer:
     """
     def __init__(self, generate, model_info, *, host="127.0.0.1", port=1234, api_key="",
                  busy=None, count_tokens=None, max_concurrent_agents=1, generation_slots=None,
-                 max_body_bytes=8 * 1024 * 1024, max_output_bytes=16 * 1024 * 1024):
+                 max_body_bytes=8 * 1024 * 1024, max_output_bytes=16 * 1024 * 1024,
+                 tls_certfile=None, tls_keyfile=None, public_host=None):
         host = str(host).strip()
         if host == "localhost":
             host = "127.0.0.1"
@@ -886,6 +947,10 @@ class LocalModelAPIServer:
         self.max_concurrent_agents = validate_concurrency(max_concurrent_agents)
         self._slots = generation_slots
         self.host, self.port, self.api_key = host, port, str(api_key)
+        if bool(tls_certfile) != bool(tls_keyfile):
+            raise ValueError("HTTPS requires both a certificate chain and its private key.")
+        self._tls = _TLSCertificate(tls_certfile, tls_keyfile) if tls_certfile else None
+        self.public_host = _url_host(public_host or host)
         self.max_body_bytes, self.max_output_bytes = max_body_bytes, max_output_bytes
         self._http, self._thread = None, None
         self._jobs, self._lock = set(), threading.RLock()
@@ -902,8 +967,8 @@ class LocalModelAPIServer:
 
     @property
     def base_url(self):
-        host = f"[{self.host}]" if ":" in self.host else self.host
-        return f"http://{host}:{self.port}/v1"
+        scheme = "https" if self._tls is not None else "http"
+        return f"{scheme}://{self.public_host}:{self.port}/v1"
 
     def start(self):
         with self._lock:
@@ -1132,8 +1197,23 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _disconnected(self):
         try:
-            readable, _, _ = select.select([self.connection], [], [], 0)
-            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            connection = self.connection
+            readable, _, _ = select.select([connection], [], [], 0)
+            if not readable:
+                return False
+            if isinstance(connection, ssl.SSLSocket):
+                # SSLSocket cannot MSG_PEEK. These responses close the HTTP
+                # connection, so no pipelined request can be reused. Read one
+                # byte nonblocking to detect close_notify or TCP EOF.
+                previous_timeout = connection.gettimeout()
+                try:
+                    connection.setblocking(False)
+                    return connection.recv(1) == b""
+                except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+                    return False
+                finally:
+                    connection.settimeout(previous_timeout)
+            return connection.recv(1, socket.MSG_PEEK) == b""
         except (OSError, ValueError):
             return True
 

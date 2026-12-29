@@ -60,6 +60,12 @@ class LocalAPIUI:
         self.host = os.getenv("SMARTAI_API_HOST", "127.0.0.1")
         self.port = os.getenv("SMARTAI_API_PORT", "1234")
         self.api_key = os.getenv("SMARTAI_API_KEY", "")
+        from config.paths import get_portable_data_dir
+        tls_dir = os.path.join(get_portable_data_dir(), "api_tls")
+        self.tls_enabled = os.getenv("SMARTAI_API_TLS", "").lower() in {"1", "true", "yes"}
+        self.tls_certfile = os.getenv("SMARTAI_API_TLS_CERT", os.path.join(tls_dir, "fullchain.pem"))
+        self.tls_keyfile = os.getenv("SMARTAI_API_TLS_KEY", os.path.join(tls_dir, "privkey.pem"))
+        self.public_host = os.getenv("SMARTAI_API_PUBLIC_HOST", "")
 
     @property
     def reserves_model(self):
@@ -77,7 +83,8 @@ class LocalAPIUI:
         self.app.btn_local_api.pack(side="left", padx=2)
 
     def start(self, *, host=None, port=None, api_key=None, memory_limit_enabled=None, memory_limit_gb=None,
-              max_concurrent_agents=None):
+              max_concurrent_agents=None, tls_enabled=None, tls_certfile=None,
+              tls_keyfile=None, public_host=None):
         if self.reserves_model:
             return False
         reason = desktop_busy_reason(self.app)
@@ -130,10 +137,19 @@ class LocalAPIUI:
             self.host = str(self.host if host is None else host).strip()
             self.port = str(self.port if port is None else port).strip()
             self.api_key = self.api_key if api_key is None else str(api_key)
+            self.tls_enabled = self.tls_enabled if tls_enabled is None else bool(tls_enabled)
+            self.tls_certfile = self.tls_certfile if tls_certfile is None else str(tls_certfile).strip()
+            self.tls_keyfile = self.tls_keyfile if tls_keyfile is None else str(tls_keyfile).strip()
+            self.public_host = self.public_host if public_host is None else str(public_host).strip()
+            if self.tls_enabled and not (self.tls_certfile and self.tls_keyfile):
+                raise ValueError("HTTPS requires a certificate chain and private key.")
             server = (self.server_factory or LocalModelAPIServer)(
                 adapter.generate, adapter.model_info, host=self.host,
                 port=int(self.port), api_key=self.api_key, count_tokens=adapter.count_tokens,
                 busy=busy, max_concurrent_agents=count, generation_slots=slots,
+                tls_certfile=self.tls_certfile if self.tls_enabled else None,
+                tls_keyfile=self.tls_keyfile if self.tls_enabled else None,
+                public_host=self.public_host or None,
             )
             watchdog = getattr(self.app, "watchdog", None)
             if not _shares_chat(self.app) and watchdog is not None and getattr(watchdog, "_running", False):
@@ -232,13 +248,25 @@ class LocalAPIUI:
             self._memory_entry.configure(state="normal" if self._memory_enabled_var.get() and not active else "disabled")
             for entry in self._entries:
                 entry.configure(state="disabled" if active else "normal")
-            self._endpoint_var.set(self.server.base_url if self.server else "http://127.0.0.1:1234/v1")
+            self._tls_toggle.configure(state="disabled" if active else "normal")
+            for widget in self._tls_entries:
+                widget.configure(state="normal" if self._tls_var.get() and not active else "disabled")
+            if self.server:
+                self._endpoint_var.set(self.server.base_url)
+            else:
+                from core.local_api import _url_host
+                try:
+                    scheme = "https" if self._tls_var.get() else "http"
+                    host = _url_host(self._public_host_var.get() or self._host_var.get())
+                    self._endpoint_var.set(f"{scheme}://{host}:{self._port_var.get()}/v1")
+                except ValueError:
+                    self._endpoint_var.set("")
         except Exception:
             self._dialog = None
 
     def open(self):
         import tkinter as tk
-        from tkinter import ttk
+        from tkinter import ttk, filedialog
         from core.gui_geometry import fit_window_to_screen
         from core.local_api import MAX_CONCURRENT_AGENTS
         if self._dialog is not None and self._dialog.winfo_exists():
@@ -247,7 +275,7 @@ class LocalAPIUI:
         dialog = self._dialog = tk.Toplevel(self.app.root)
         dialog.title("Local model API")
         dialog.transient(self.app.root)
-        fit_window_to_screen(dialog, 650, 650, min_width=540, min_height=565)
+        fit_window_to_screen(dialog, 710, 790, min_width=540, min_height=650)
         frame = ttk.Frame(dialog, padding=16)
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text="Use your loaded model in other apps", font=("Arial", 16, "bold")).pack(anchor="w")
@@ -293,12 +321,41 @@ class LocalAPIUI:
         ttk.Label(frame, text="Clients can override this default. When Studio and its workers exceed the limit, "
                   "the request is cancelled at the next memory check.", wraplength=580,
                   justify="left").pack(anchor="w", pady=3)
+        self._tls_var = tk.BooleanVar(dialog, value=self.tls_enabled)
+        self._cert_var = tk.StringVar(dialog, value=self.tls_certfile)
+        self._tls_key_var = tk.StringVar(dialog, value=self.tls_keyfile)
+        self._public_host_var = tk.StringVar(dialog, value=self.public_host)
+        self._tls_toggle = ttk.Checkbutton(frame, text="HTTPS (TLS)", variable=self._tls_var, command=self._render)
+        self._tls_toggle.pack(anchor="w", pady=(6, 2))
+        self._tls_entries = []
+        for label, variable, browse in (("Public IP / hostname (optional)", self._public_host_var, False),
+                                        ("Certificate chain (PEM)", self._cert_var, True),
+                                        ("Private key (PEM)", self._tls_key_var, True)):
+            row = ttk.Frame(frame)
+            row.pack(fill="x", pady=2)
+            ttk.Label(row, text=label, width=29).pack(side="left")
+            entry = ttk.Entry(row, textvariable=variable)
+            entry.pack(side="left", fill="x", expand=True)
+            self._tls_entries.append(entry)
+            if browse:
+                def choose(v=variable):
+                    path = filedialog.askopenfilename(parent=dialog, title="Select TLS PEM file")
+                    if path:
+                        v.set(path)
+                button = ttk.Button(row, text="Browse", command=choose)
+                button.pack(side="left", padx=(4, 0))
+                self._tls_entries.append(button)
+        ttk.Label(frame, text="Use a trusted certificate matching the public IP/hostname. "
+                  "Forward only this HTTPS port; certificate issuance/renewal must be configured separately.",
+                  wraplength=640, justify="left").pack(anchor="w", pady=3)
         actions = ttk.Frame(frame)
         actions.pack(fill="x", pady=10)
         self._start_button = ttk.Button(actions, text="Start server", command=lambda: self.start(
             host=self._host_var.get(), port=self._port_var.get(), api_key=self._key_var.get(),
             memory_limit_enabled=self._memory_enabled_var.get(), memory_limit_gb=self._memory_gb_var.get(),
-            max_concurrent_agents=self._agents_var.get()))
+            max_concurrent_agents=self._agents_var.get(), tls_enabled=self._tls_var.get(),
+            tls_certfile=self._cert_var.get(), tls_keyfile=self._tls_key_var.get(),
+            public_host=self._public_host_var.get() if self._tls_var.get() else ""))
         self._start_button.pack(side="left")
         self._stop_button = ttk.Button(actions, text="Stop server", command=self.stop)
         self._stop_button.pack(side="left", padx=6)
