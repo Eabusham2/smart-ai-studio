@@ -399,6 +399,25 @@ def install_gui_speed_tuning(module=None) -> None:
         self._speed_close_requested = True
         if hasattr(self, "_speed_cancel_event"):
             _cancel(self)
+        generation = getattr(self, "_generation_worker", None)
+        if generation is not None and generation.is_alive():
+            # Do not tear down the native worker or Tk before the saved stream
+            # has finalized its interrupted response. Disable queued restarts.
+            self._closing_during_learning = True
+            if not getattr(self, "_speed_close_waiting_stream", False):
+                self._speed_close_waiting_stream = True
+                cancel = getattr(self, "cancel_event", None)
+                if cancel is not None:
+                    cancel.set()
+                for owner in (getattr(self.engine, "gguf_backend", None), getattr(self.engine, "controller_backend", None)):
+                    stop = getattr(owner, "cancel_current_request", None) or getattr(owner, "cancel_generation", None)
+                    if callable(stop):
+                        try:
+                            stop()
+                        except Exception:
+                            pass
+            self.root.after(100, lambda: close_with_speed(self))
+            return
         # An idle Strata server can still need several seconds to drain. Keep
         # Tk responsive while the existing owned-unload worker performs that
         # cleanup, just as when Close arrives during a model operation.

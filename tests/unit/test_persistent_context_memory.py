@@ -412,3 +412,68 @@ def test_legacy_archive_compacts_using_original_service_without_deleting_visible
     assert list(archive) == saved
     reopened = LegacyChatArchive(str(tmp_path / "legacy.sqlite3"), "legacy:normal")
     assert reopened.legacy_projection(backend)[0] == active
+
+
+# Desktop stream journal and restart regression coverage.
+from core.context_memory import ChatArchive
+from core.tool_transcript import project_model_turn, tool_exchange_rows
+
+
+def _restart_archive(tmp_path, tab='model'):
+    return ChatArchive(str(tmp_path / 'chat.db'), tab)
+
+
+def test_relaunch_recovers_thinking_and_text_only_once(tmp_path):
+    a=_restart_archive(tmp_path)
+    a.append({'role':'user','content':'question'})
+    mark=a.stream_watermark()
+    assert a.journal_stream('one',mark,'<think>reason')
+    assert a.journal_stream('one',mark,'ing</think>actual answer')
+    assert len(a)==1  # in-progress text is not a second model-history turn
+    b=_restart_archive(tmp_path); b.recover_stream(); b.recover_stream()
+    assert len(b)==2 and b[-1]['interrupted']
+    assert b[-1]['content']=='actual answer'
+    assert b[-1]['display_thoughts'][0]['text']=='reasoning'
+    assert 'reasoning' in project_model_turn(b[-1])['content']
+    assert 'actual answer' in project_model_turn(b[-1])['content']
+
+
+def test_tool_checkpoint_supersedes_partial_without_duplicates(tmp_path):
+    a=_restart_archive(tmp_path); a.append({'role':'user','content':'question'}); mark=a.stream_watermark()
+    a.journal_stream('one',mark,'<think>look up</think>')
+    call,result=tool_exchange_rows('<think>look up</think>','<tool_call>{}</tool_call>','lookup','answer',True)
+    a.append_many((call,result)); assert not a.journal_stream('one',mark,'already archived')
+    next_mark=a.stream_watermark(); a.journal_stream('one',next_mark,'continued response')
+    b=_restart_archive(tmp_path);b.recover_stream();b.recover_stream()
+    assert len(b)==4 and b[1]['tool_exchange']['call']==call['tool_exchange']['call']
+    assert b[-1]['content']=='continued response'
+
+
+def test_completed_output_and_measured_context_survive_restart(tmp_path):
+    a=_restart_archive(tmp_path);a.append({'role':'user','content':'hello'}); mark=a.stream_watermark()
+    a.journal_stream('one',mark,'hello back')
+    assert a.finish_stream('one',mark,{'role':'assistant','content':'hello back'},
+                           {'prompt_tokens':100,'completion_tokens':12,'invocations':1})
+    b=_restart_archive(tmp_path);b.recover_stream();assert len(b)==2
+    assert b.saved_context()=={'prompt_tokens':100,'completion_tokens':12,'invocations':1}
+    assert _restart_archive(tmp_path,'other').saved_context() is None
+    b.clear_conversation(); assert b.saved_context() is None
+    assert not b.journal_stream('one',mark,'stale')
+    b.recover_stream(); assert len(b)==0
+
+
+def test_reset_disallows_stale_partial_and_completion(tmp_path):
+    a=_restart_archive(tmp_path);a.append({'role':'user','content':'hello'});mark=a.stream_watermark()
+    a.journal_stream('one',mark,'partial');a.clear()
+    assert not a.finish_stream('one',mark,{'role':'assistant','content':'resurrect'})
+    a.recover_stream();assert not a
+
+
+def test_media_and_status_do_not_invalidate_visible_stream(tmp_path):
+    a=_restart_archive(tmp_path);a.append({'role':'user','content':'hi'}); mark=a.stream_watermark()
+    a.journal_stream('one',mark,'first ')
+    a.append({'role':'assistant','content':'status','studio_status':True})
+    a.append({'role':'assistant','content':'image','media':{'kind':'image','path':'x'}})
+    a.append({'role':'user','content':'image context','media_context_only':True})
+    assert a.journal_stream('one',mark,'second')
+    b=_restart_archive(tmp_path);b.recover_stream();assert b[-1]['content']=='first second'

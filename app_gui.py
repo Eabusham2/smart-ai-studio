@@ -631,6 +631,7 @@ class SmartAIChatbotApp:
         self.chat_history: Dict[str, List[Dict[str, str]]] = {
             tid: self._open_tab_history(tid) for tid in self.models_config
         }
+        self._saved_context_snapshot = self.chat_history[self.active_tab_id].saved_context()
 
         # Prompt Task Queue
         self.prompt_queue: List[Tuple[str, str, Optional[str], Optional[str]]] = []
@@ -1476,8 +1477,14 @@ class SmartAIChatbotApp:
         try:
             if hasattr(self, "watchdog") and self.watchdog:
                 self.watchdog.stop_monitoring()
+            self._closing_during_learning = True  # stop queued prompts during shutdown
             if hasattr(self, "cancel_event"):
                 self.cancel_event.set()
+            worker = getattr(self, "_generation_worker", None)
+            if worker is not None and worker.is_alive():
+                # Allow the worker to commit its interrupted reply before destroying Tk.
+                self.root.after(100, self._on_close_app)
+                return
             if getattr(self, "agent_runtime", None) and self.agent_runtime.busy:
                 self.agent_runtime.stop()
                 self.root.after(100, self._on_close_app)
@@ -1493,6 +1500,11 @@ class SmartAIChatbotApp:
             for event in getattr(self, "_hf_download_events", {}).values():
                 event.set()
             if hasattr(self, "engine") and self.engine:
+                from core.native_restart_cache import save as save_restart_prefix
+                backend = getattr(self.engine, "gguf_backend", None)
+                archive = getattr(self, "chat_history", {}).get(getattr(self, "active_tab_id", None))
+                if getattr(self, "is_model_loaded", False) and backend is not None and archive is not None:
+                    save_restart_prefix(backend, archive)
                 self.engine.unload_model()
         except Exception:
             pass
@@ -4430,8 +4442,14 @@ class SmartAIChatbotApp:
         self._model_loading_update = None
         self._sync_memory_watchdog(force_stop=True)
         self.cancel_event.set()
+        restart_archive = getattr(self, "chat_history", {}).get(self.active_tab_id)
+        generation = getattr(self, "_generation_worker", None)
+        save_before_cancel = (backend_attribute == "gguf_backend" and restart_archive is not None
+            and getattr(backend, "_native_disk_prompt_cache_enabled", False)
+            and not getattr(self, "is_generating", False)
+            and not (generation is not None and generation.is_alive()))
         cancel_request = getattr(backend, "cancel_current_request", None) or getattr(backend, "cancel_generation", None)
-        if callable(cancel_request):
+        if callable(cancel_request) and not save_before_cancel:
             try:
                 cancel_request()
             except Exception:
@@ -4445,6 +4463,9 @@ class SmartAIChatbotApp:
             try:
                 # The UI guards model changes while this request is pending.
                 # A replaced backend must never be unloaded by an older request.
+                if save_before_cancel and getattr(self.engine, backend_attribute, None) is backend:
+                    from core.native_restart_cache import save as save_restart_prefix
+                    save_restart_prefix(backend, restart_archive)
                 result = (self.engine.unload_model() if getattr(self.engine, backend_attribute, None) is backend
                           else {"status": "stale"})
             except Exception as exc:
@@ -4502,6 +4523,7 @@ class SmartAIChatbotApp:
         self._implementation_histories = histories
         cached = histories.get(selected, {})
         self.chat_history = {tab: self._open_tab_history(tab, cached.get(tab)) for tab in self.models_config}
+        self._saved_context_snapshot = self.chat_history[self.active_tab_id].saved_context()
         self._show_transcript_page()
 
     def _open_tab_history(self, tab, cached=None):
@@ -4523,6 +4545,7 @@ class SmartAIChatbotApp:
         if isinstance(cached, archive_cls) and cached.path == self.settings.database_path and cached.tab == key:
             return cached
         archive = archive_cls(self.settings.database_path, key)
+        archive.recover_stream()
         # Migrate any still-live old list without duplicating an existing archive.
         if isinstance(cached, list) and cached and not archive:
             for turn in cached:
@@ -4702,6 +4725,8 @@ class SmartAIChatbotApp:
         if callable(update_queue):
             update_queue()
         self._last_context_snapshot = None
+        selected_archive = self.chat_history.get(target_tab_id)
+        self._saved_context_snapshot = selected_archive.saved_context() if hasattr(selected_archive, "saved_context") else None
         target_info = self.models_config[target_tab_id]
         self._live_context_snapshot = None
         self._live_generation_snapshot = None
@@ -5271,11 +5296,12 @@ class SmartAIChatbotApp:
             live_ids.append(tid)
             tag = f"tag_btn_{tid}"
             pill = f"  ▶ 💭 Thought for {elapsed_s:.1f}s [Click to Expand]  "
+            # Insert both pieces at the original boundary, newline first. Tk's
+            # character indexing of emoji can run into the following answer.
+            stream.insert(start, "\n")
             stream.insert(start, pill, ("think_dropdown_btn", tag))
-            end_pill = stream.index(f"{start}+{len(pill)}c")
-            stream.insert(end_pill, "\n\n")
             stream.tag_bind(tag, "<Button-1>", lambda event, thought_id=tid: self._on_toggle_thinking_dropdown(thought_id))
-            cursor = stream.index(f"{end_pill}+2c")
+            cursor = stream.index(stream.tag_ranges(tag)[1])
 
     def _on_toggle_thinking_dropdown(self, think_id: str):
         if think_id not in self.thinking_cache:
@@ -5584,6 +5610,9 @@ class SmartAIChatbotApp:
         origin_tools = getattr(self, "tools", None)
         origin_learner = getattr(self, "learner", None)
         thought_stream = None
+        from uuid import uuid4
+        stream_id = uuid4().hex
+        stream_watermark = None
 
         def _owns_request():
             return (self.active_tab_id == origin_tab
@@ -5949,9 +5978,12 @@ class SmartAIChatbotApp:
                 live_think_ids = thought_stream.ids
                 last_ui_flush = time.perf_counter()
 
-                def _schedule_stream_insert(text_batch: str):
+                def _schedule_stream_insert(text_batch: str, *, persist=True):
                     if not text_batch:
                         return
+                    if persist and stream_watermark is not None:
+                        origin_history.journal_stream(stream_id, stream_watermark, text_batch,
+                                                      starts_thought=initial_thinking, pro=use_pro_branches)
                     def _insert_chunk(c=text_batch):
                         try:
                             self.chat_stream.configure(state="normal")
@@ -6134,6 +6166,12 @@ class SmartAIChatbotApp:
                                    best_work_passes=getattr(self.settings, "best_work_passes", 2))
                 if getattr(self, "agent_runtime", None):
                     options["authorization_prompt"] = user_prompt
+                # Run after load, speed tuning and selection have configured the exact runtime.
+                from core.native_restart_cache import restore as restore_restart_prefix
+                backend = getattr(origin_engine, "gguf_backend", None)
+                if backend is not None and not self.cancel_event.is_set():
+                    restore_restart_prefix(backend, origin_history)
+                stream_watermark = origin_history.stream_watermark() if hasattr(origin_history, "stream_watermark") else None
                 iterator = self.multimodal.stream_solve(full_msg,
                     history=curr_history, cancel_event=self.cancel_event, **options
                 )
@@ -6147,6 +6185,11 @@ class SmartAIChatbotApp:
                                 # Completed selected round already committed to the
                                 # archive together with the exact call/result.
                                 last_archived_chunk = len(accumulated)
+                                if ui_pending:
+                                    _schedule_stream_insert("".join(ui_pending), persist=False)
+                                    ui_pending.clear()
+                                if stream_watermark is not None:
+                                    stream_watermark = origin_history.stream_watermark()
                                 continue
                             accumulated.append(part)
                             ui_pending.append(part)
@@ -6238,7 +6281,10 @@ class SmartAIChatbotApp:
                         payload = assistant_output_payload(archive_display, starts_in_thought=initial_thinking,
                             use_pro=use_pro_branches, durations=thought_timing.durations(partial), interrupted=True)
                         if payload is not None:
-                            origin_history.append(payload)
+                            if stream_watermark is not None:
+                                origin_history.finish_stream(stream_id, stream_watermark, payload)
+                            else:
+                                origin_history.append(payload)
                     notice = ("⏹ Native generation stopped." if self.cancel_event.is_set()
                               else "⚠ Native runtime completed without response text.")
                     def finish_without_answer(message=notice):
@@ -6274,8 +6320,12 @@ class SmartAIChatbotApp:
                     final_durations = thought_timing.durations(final_segments)
                     payload = assistant_output_payload(archive_display, starts_in_thought=initial_thinking,
                             use_pro=use_pro_branches, durations=final_durations)
-                    if payload is not None:
+                    if stream_watermark is None and payload is not None:
                         origin_history.append(payload)
+                else:
+                    payload = None
+                if stream_watermark is not None:
+                    origin_history.finish_stream(stream_id, stream_watermark, payload, final_context)
 
                 def _finalize_ai_msg(dur=duration_s):
                     stream = self.chat_stream
@@ -6291,6 +6341,8 @@ class SmartAIChatbotApp:
                         if not preserve_cards and mark_name in stream.mark_names():
                             stream.delete(mark_name, "end-1c")
                         self._last_context_snapshot = final_context
+                        if hasattr(origin_history, "saved_context"):
+                            self._saved_context_snapshot = origin_history.saved_context()
                         self._telemetry_request_pending = False
                         if pro_summary:
                             stream.insert("end", pro_summary + "\n\n", "ai_msg")
@@ -6337,6 +6389,12 @@ class SmartAIChatbotApp:
 
         except Exception as e:
             err_msg = str(e)
+            if stream_watermark is not None and hasattr(origin_history, "recover_stream"):
+                try:
+                    origin_history.recover_stream(stream_id)
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).exception("Unable to finalize interrupted stream; journal retained")
             if thought_stream is not None:
                 # A backend error also ends reasoning. Keep the text/toggle,
                 # but never leave a completed request labeled as still thinking.
@@ -6508,6 +6566,14 @@ class SmartAIChatbotApp:
             self.lbl_context.configure(text=context_label(
                 prompt_count, limit, completion_tokens=selected_count, live=live,
                 multiple_invocations=current.get("invocations", 0) > 1))
+        elif (not live and not getattr(self, "_telemetry_request_pending", False)
+              and not self.cancel_event.is_set() and isinstance(getattr(self, "_saved_context_snapshot", None), dict)):
+            saved = self._saved_context_snapshot
+            prompt, completion = saved.get("prompt_tokens"), saved.get("completion_tokens")
+            if measured_int(prompt) and measured_int(completion):
+                self.total_tokens_used = prompt + completion
+                limit_text = f" / {limit:,}" if measured_int(limit) and limit > 0 else ""
+                self.lbl_context.configure(text=f"📊 Last saved request: {self.total_tokens_used:,}{limit_text} tokens")
         elif is_strata or is_native:
             # Strata/native servers are authoritative for the *last completed
             # request*. This is not the sum of all speculative Pro branches.
@@ -6638,10 +6704,13 @@ class SmartAIChatbotApp:
         self.chat_stream.configure(state="disabled")
         self.total_tokens_used = 0
         self._last_context_snapshot = None
+        self._saved_context_snapshot = None
         self._live_context_snapshot = None
         self._live_generation_snapshot = None
         if hasattr(self, "chat_history") and self.active_tab_id in self.chat_history:
             history = self.chat_history[self.active_tab_id]
+            from core.native_restart_cache import discard as discard_restart_prefix
+            discard_restart_prefix(history)
             if preserve_system and hasattr(history, "clear_conversation"):
                 history.clear_conversation()
             elif preserve_system:

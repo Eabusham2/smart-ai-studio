@@ -572,3 +572,46 @@ def test_pinned_compact_download_installs_only_overlay_and_preserves_original(ma
     assert not server.with_name("test-backend-ops.exe").exists()
     monkeypatch.setattr(runtime,"_download",lambda *a: pytest.fail("cached overlay must not redownload"))
     assert runtime.verified_compact_sycl_server(original)==str(server)
+
+
+# Restart cache compatibility and one-shot restoration regression coverage.
+from core.context_memory import ChatArchive
+from core.native_restart_cache import save, restore, discard
+from pathlib import Path
+
+
+class _RestartCacheBackend:
+    _native_disk_prompt_cache_enabled=True
+    def __init__(self, tmp):
+        self.server_path=str(tmp/'server');Path(self.server_path).write_bytes(b'worker-v1')
+        self.restored=None
+    def _slot_checkpoint_identity(self): return ('same model','same profile')
+    def save_media_prefix(self,directory):
+        file=Path(directory)/'slot.bin';file.write_bytes(b'actual cache')
+        return (self._slot_checkpoint_identity(),file,8,file.stat().st_size)
+    def restore_media_prefix(self, checkpoint):
+        identity,file,tokens,size=checkpoint
+        assert identity==self._slot_checkpoint_identity() and tokens==8
+        self.restored=file.read_bytes();file.unlink();return True
+
+
+def test_clean_restart_restores_verified_prefix_once(tmp_path):
+    b=_RestartCacheBackend(tmp_path); a=ChatArchive(str(tmp_path/'memory.db'),'model');a.append({'role':'user','content':'hello'})
+    assert save(b,a)
+    c=ChatArchive(a.path,a.tab);c.append({'role':'user','content':'next'})
+    assert restore(b,c) and b.restored==b'actual cache'
+    assert not restore(b,c)
+
+
+def test_different_runtime_and_reset_reject_cache(tmp_path):
+    b=_RestartCacheBackend(tmp_path);a=ChatArchive(str(tmp_path/'memory.db'),'model')
+    assert save(b,a);Path(b.server_path).write_bytes(b'worker-v2')
+    assert not restore(b,a)
+    assert save(b,a);a.clear();assert not restore(b,a)
+    assert save(b,a);discard(a);assert not restore(b,a)
+
+
+def test_disabled_persistent_cache_never_saves(tmp_path):
+    b=_RestartCacheBackend(tmp_path);a=ChatArchive(str(tmp_path/'memory.db'),'model')
+    b._native_disk_prompt_cache_enabled=False
+    assert not save(b,a)

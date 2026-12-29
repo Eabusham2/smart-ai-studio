@@ -434,7 +434,8 @@ def test_failed_generation_finishes_reasoning_and_keeps_its_reopenable_toggle(tm
         app = SmartAIChatbotApp(root, settings=get_settings(backend="mock", database_path=str(tmp_path / "state.db")))
         def failing_stream(*_args, **_kwargs):
             yield "<thi"
-            yield "nk>reasoning before failure"
+            yield "nk>reasoning before failure</think>"
+            yield "Visible partial answer."
             raise RuntimeError("fixture decoder failure")
         app.multimodal = SimpleNamespace(busy=False, handle_command=lambda _msg: None,
                                         stream_solve=failing_stream)
@@ -451,6 +452,16 @@ def test_failed_generation_finishes_reasoning_and_keeps_its_reopenable_toggle(tm
         assert "reasoning before failure" in visible(app.chat_stream)
         app._on_toggle_thinking_dropdown(tid)
         assert "reasoning before failure" not in visible(app.chat_stream)
+        # Error/relaunch must not lose text that was rendered before the failure.
+        archive = app.chat_history[app.active_tab_id]
+        recovered = next(turn for turn in archive if turn.get("interrupted"))
+        assert recovered["content"] == "Visible partial answer."
+        assert recovered["display_thoughts"][0]["text"] == "reasoning before failure"
+        app._show_transcript_page()
+        assert "Visible partial answer." in visible(app.chat_stream)
+        restored = next(tid for tid, thought in app.thinking_cache.items() if thought == "reasoning before failure")
+        app._on_toggle_thinking_dropdown(restored)
+        assert "reasoning before failure" in visible(app.chat_stream)
     finally:
         root.destroy()
 

@@ -104,6 +104,15 @@ class ChatArchive(Sequence):
             db.execute("""CREATE TABLE IF NOT EXISTS chat_epochs (
                 tab TEXT PRIMARY KEY, epoch INTEGER NOT NULL)""")
             db.execute("INSERT OR IGNORE INTO chat_epochs VALUES (?,0)", (tab,))
+            db.execute("""CREATE TABLE IF NOT EXISTS chat_stream_journal (
+                seq INTEGER PRIMARY KEY, tab TEXT NOT NULL, request TEXT NOT NULL,
+                epoch INTEGER NOT NULL, base_seq INTEGER NOT NULL, fragment TEXT NOT NULL,
+                starts_thought INTEGER NOT NULL, pro INTEGER NOT NULL)""")
+            db.execute("CREATE INDEX IF NOT EXISTS chat_stream_tab ON chat_stream_journal(tab, request, seq)")
+            db.execute("""CREATE TABLE IF NOT EXISTS chat_context_receipts (
+                tab TEXT PRIMARY KEY, epoch INTEGER NOT NULL, prompt INTEGER NOT NULL,
+                completion INTEGER NOT NULL, invocations INTEGER NOT NULL)""")
+
 
     @staticmethod
     def _decode(row):
@@ -170,10 +179,95 @@ class ChatArchive(Sequence):
 
     def append_many(self, turns):
         """Commit associated messages atomically."""
+        turns = list(turns)
         records = [(self.tab, uuid4().hex, json.dumps(turn, ensure_ascii=False)) for turn in turns]
         with self._lock, closing(sqlite3.connect(self.path)) as db, db:
             db.executemany("INSERT INTO chat_archive(tab,turn_id,message) VALUES (?,?,?)", records)
+            # The complete model-owned tool call supersedes its streamed prefix.
+            if any(isinstance(turn.get("tool_exchange"), dict) for turn in turns):
+                db.execute("DELETE FROM chat_stream_journal WHERE tab=?", (self.tab,))
         return [row[1] for row in records]
+
+    def _stream_watermark(self, db):
+        # Visual-only statuses, image cards and tool observations can arrive
+        # during a stream; they must not invalidate its model-owned text.
+        return db.execute("""SELECT epoch,(SELECT coalesce(max(seq),0) FROM chat_archive
+                            WHERE tab=? AND NOT coalesce(json_extract(message,'$.studio_status'),0)
+                            AND NOT coalesce(json_extract(message,'$.media_context_only'),0)
+                            AND NOT coalesce(json_extract(message,'$.tool_context_only'),0)
+                            AND json_extract(message,'$.media') IS NULL)
+                            FROM chat_epochs WHERE tab=?""", (self.tab, self.tab)).fetchone()
+
+    def stream_watermark(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return self._stream_watermark(db)
+
+    def journal_stream(self, request, watermark, fragment, *, starts_thought=False, pro=False):
+        """Commit displayed text before painting it; no repeated full-prefix writes."""
+        if not fragment:
+            return False
+        with self._lock, closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._stream_watermark(db) != watermark:
+                return False  # already committed by a tool, reset, or another owner
+            db.execute("INSERT INTO chat_stream_journal(tab,request,epoch,base_seq,fragment,starts_thought,pro) VALUES (?,?,?,?,?,?,?)",
+                       (self.tab, request, *watermark, fragment, int(starts_thought), int(pro)))
+            return True
+
+    def finish_stream(self, request, watermark, payload, context=None):
+        """Commit the final answer and actual usage, replacing its draft atomically."""
+        with self._lock, closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._stream_watermark(db) != watermark:
+                return False
+            if payload is not None:
+                db.execute("INSERT INTO chat_archive(tab,turn_id,message) VALUES (?,?,?)",
+                           (self.tab, uuid4().hex, json.dumps(payload, ensure_ascii=False)))
+            if isinstance(context, dict):
+                prompt, completion = context.get("prompt_tokens"), context.get("completion_tokens")
+                invocations = context.get("invocations", 1)
+                if all(type(n) is int and n >= 0 for n in (prompt, completion, invocations)):
+                    db.execute("INSERT OR REPLACE INTO chat_context_receipts VALUES (?,?,?,?,?)",
+                               (self.tab, watermark[0], prompt, completion, invocations))
+            db.execute("DELETE FROM chat_stream_journal WHERE tab=? AND request=?", (self.tab, request))
+            self._projection = None
+            return True
+
+    def recover_stream(self, request=None):
+        """Persist the orphaned visible prefix, including reasoning, as interrupted output."""
+        from core.tool_transcript import assistant_output_payload
+        with self._lock, closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            watermark = self._stream_watermark(db)
+            query = "SELECT request,fragment,starts_thought,pro FROM chat_stream_journal WHERE tab=? AND epoch=? AND base_seq=?"
+            args = (self.tab, *watermark)
+            if request is not None:
+                query += " AND request=?"
+                args += (request,)
+            rows = db.execute(query + " ORDER BY seq", args).fetchall()
+            if rows:
+                grouped = {}
+                for rid, fragment, starts, pro in rows:
+                    group = grouped.setdefault(rid, [[], starts, pro])
+                    group[0].append(fragment)
+                for parts, starts, pro in grouped.values():
+                    payload = assistant_output_payload("".join(parts), starts_in_thought=bool(starts),
+                                                       use_pro=bool(pro), interrupted=True)
+                    if payload is not None:
+                        db.execute("INSERT INTO chat_archive(tab,turn_id,message) VALUES (?,?,?)",
+                                   (self.tab, uuid4().hex, json.dumps(payload, ensure_ascii=False)))
+            if request is None:
+                db.execute("DELETE FROM chat_stream_journal WHERE tab=?", (self.tab,))
+            else:
+                db.execute("DELETE FROM chat_stream_journal WHERE tab=? AND request=?", (self.tab, request))
+            self._projection = None
+
+    def saved_context(self):
+        """Last real completed measurement, not a claim that a KV cache is resident."""
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute("SELECT prompt,completion,invocations FROM chat_context_receipts WHERE tab=? AND epoch=(SELECT epoch FROM chat_epochs WHERE tab=?)",
+                             (self.tab, self.tab)).fetchone()
+        return dict(zip(("prompt_tokens", "completion_tokens", "invocations"), row)) if row else None
 
     def complete_tool_exchange(self, turn_id, assistant, result):
         """Finalize a saved pending call without resurrecting a cleared chat."""
@@ -191,6 +285,8 @@ class ChatArchive(Sequence):
         with self._lock, closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM chat_archive WHERE tab=?", (self.tab,))
             db.execute("UPDATE chat_epochs SET epoch=epoch+1 WHERE tab=?", (self.tab,))
+            db.execute("DELETE FROM chat_stream_journal WHERE tab=?", (self.tab,))
+            db.execute("DELETE FROM chat_context_receipts WHERE tab=?", (self.tab,))
             self._projection = None
 
     def clear_conversation(self):
@@ -198,6 +294,8 @@ class ChatArchive(Sequence):
         with self._lock, closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM chat_archive WHERE tab=? AND json_extract(message,'$.role') IS NOT 'system'", (self.tab,))
             db.execute("UPDATE chat_epochs SET epoch=epoch+1 WHERE tab=?", (self.tab,))
+            db.execute("DELETE FROM chat_stream_journal WHERE tab=?", (self.tab,))
+            db.execute("DELETE FROM chat_context_receipts WHERE tab=?", (self.tab,))
             self._projection = None
 
     def active_view(self, ledger, head):
