@@ -10,10 +10,31 @@ import hashlib
 import re
 import sys
 
+def _stable_ast_dump(node):
+    """Retain the Python 3.10 AST representation on newer CI interpreters.
+
+    Python 3.12 adds empty type_params and 3.13 hides empty lists in ast.dump.
+    Preserve all semantic fields, including nonempty type parameters, and
+    exclude only the new empty type-parameter field.
+    """
+    if isinstance(node, ast.AST):
+        fields = []
+        for name, value in ast.iter_fields(node):
+            if name == "type_params" and value == []:
+                continue
+            if value is None and getattr(type(node), name, ...) is None:
+                continue
+            fields.append(f"{name}={_stable_ast_dump(value)}")
+        return f"{type(node).__name__}({', '.join(fields)})"
+    if isinstance(node, list):
+        return "[" + ", ".join(_stable_ast_dump(item) for item in node) + "]"
+    return repr(node)
+
+
 # This function is an application entry point. The build tools never call it;
 # its signature/decorators are still part of the compiler fingerprint.
 _GENERATION = "generate_gguf_image"
-_POLL = ast.dump(ast.parse("if preview_poll is not None:\n    preview_poll()").body[0], include_attributes=False)
+_POLL = _stable_ast_dump(ast.parse("if preview_poll is not None:\n    preview_poll()").body[0])
 
 
 def media_fingerprint(source: str) -> str:
@@ -38,13 +59,13 @@ def media_fingerprint(source: str) -> str:
         del args.kw_defaults[i]
         class StripPoll(ast.NodeTransformer):
             def visit_If(self, node):
-                if ast.dump(node, include_attributes=False) == _POLL:
+                if _stable_ast_dump(node) == _POLL:
                     return None
                 return self.generic_visit(node)
         StripPoll().visit(runner)
         if any(isinstance(node, ast.Name) and node.id == "preview_poll" for node in ast.walk(runner)):
             raise ValueError("Preview callback affects compiler probe")
-    digest = hashlib.sha256(ast.dump(tree, include_attributes=False).encode()).hexdigest()
+    digest = hashlib.sha256(_stable_ast_dump(tree).encode()).hexdigest()
     # Reviewed Windows loader-only change: sd-cli receives the existing bundled
     # Python OpenSSL search directory. No native source, ABI, flags or binary
     # changes. The relocated package smoke still executes the CLI probes anew.

@@ -49,7 +49,7 @@ def test_package_reuse_gate_fails_closed(tmp_path,fault):
     step=source.split('      - name: Detect reusable complete code-only package bases\n',1)[1].split('      - name: Detect reusable ordinary CUDA artifacts',1)[0]
     script=textwrap.dedent(step.split('script: |\n',1)[1])
     harness=r"""
-const p=JSON.parse(process.argv[2]),old='a'.repeat(40),head='b'.repeat(40),results={};
+const p=JSON.parse(require('fs').readFileSync(0,'utf8')),old='a'.repeat(40),head='b'.repeat(40),results={};
 const core={setOutput:(k,v)=>results[k]=v,notice:()=>{}};
 const context={repo:{owner:'owner',repo:'repo'},ref:'refs/heads/master',eventName:'push',sha:head,workflow:'CI',runId:42};
 const jobsMethod=()=>{}, artifactsMethod=()=>{};
@@ -63,8 +63,21 @@ actions:{listWorkflowRunsForRepo:async()=>({data:{workflow_runs:[{id:41,name:'CI
 (async()=>{await (new Function('github','context','core','require',`return (async()=>{${p.script}})()`))(github,context,core,require);console.log(JSON.stringify(results));})().catch(e=>{console.error(e);process.exit(1)});
 """
     path=tmp_path/'gate.js';path.write_text(harness)
-    result=subprocess.run([node,str(path),json.dumps(dict(script=script,fault=fault,workflow=source,media=(Path(__file__).resolve().parents[2]/'core/gguf_image_runtime.py').read_text()))],capture_output=True,text=True,check=True)
+    result=subprocess.run([node,str(path)],input=json.dumps(dict(script=script,fault=fault,workflow=source,media=(Path(__file__).resolve().parents[2]/'core/gguf_image_runtime.py').read_text())),capture_output=True,text=True,check=True)
     assert json.loads(result.stdout)['package_base_run_id']==('41' if fault in (None,'python_preview') else '')
+
+def test_media_ast_fingerprint_retains_old_empty_field_semantics():
+    import ast
+    from tools.ci_reuse_contract import _stable_ast_dump
+    node = ast.parse("def f(x):\n    pass\n")
+    expected = ("Module(body=[FunctionDef(name='f', args=arguments(posonlyargs=[], "
+                "args=[arg(arg='x')], kwonlyargs=[], kw_defaults=[], defaults=[]), "
+                "body=[Pass()], decorator_list=[])], type_ignores=[])")
+    assert _stable_ast_dump(node) == expected
+    if hasattr(node.body[0], 'type_params'):
+        node.body[0].type_params = [ast.Name(id='T', ctx=ast.Load())]
+        assert _stable_ast_dump(node) != expected
+
 
 def test_media_fingerprint_covers_native_pins_and_probe_but_not_app_generation():
     from tools.ci_reuse_contract import media_fingerprint
