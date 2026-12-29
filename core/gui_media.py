@@ -118,7 +118,7 @@ def read_audio_samples(path):
 class MediaPreview(tk.Frame):
     """Original image or decoded video, with playback, expansion and Save As."""
 
-    def __init__(self, parent, path, kind, colors, *, bounds=(880, 620), expandable=True):
+    def __init__(self, parent, path, kind, colors, *, bounds=(880, 620), expandable=True, waveform_height=150):
         super().__init__(parent, bg=colors.get("bg_card", "#172033"))
         self.path = Path(path).expanduser().resolve(strict=True)
         if not self.path.is_file() or not self.path.stat().st_size:
@@ -169,10 +169,10 @@ class MediaPreview(tk.Frame):
             samples, sample_rate = read_audio_samples(self.path)
             self._duration = len(samples) / max(1, sample_rate)
             self.surface.destroy()
-            self.surface = tk.Canvas(self, width=min(bounds[0], 880), height=150,
+            self.surface = tk.Canvas(self, width=min(bounds[0], 880), height=waveform_height,
                                      bg=colors.get("bg_chat", "#080c14"), highlightthickness=0)
             self.surface.pack(fill="x", before=self.controls)
-            for points in waveform_points(samples, min(bounds[0], 880), 150):
+            for points in waveform_points(samples, min(bounds[0], 880), waveform_height):
                 self.surface.create_line(*points, fill=colors.get("accent_cyan", "#38bdf8"), width=2)
             self.surface.bind("<Button-1>", lambda _event: open_media_file(self.path))
             self._button("▶ Play audio", lambda: open_media_file(self.path))

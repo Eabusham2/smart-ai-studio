@@ -5174,8 +5174,8 @@ class SmartAIChatbotApp:
             state["preview"].destroy()
             state["preview"] = None
         try:
-            width = min(960, max(320, self.chat_stream.winfo_width() - 60))
-            preview = MediaPreview(state["frame"], source, kind, self.C, bounds=(width, 640))
+            width = min(768, max(256, round(0.8 * (self.chat_stream.winfo_width() - 60))))
+            preview = MediaPreview(state["frame"], source, kind, self.C, bounds=(width, 512), waveform_height=120)
             preview.pack(fill="both", before=state["status"], pady=(0, 8))
             state["preview"] = preview
         except Exception as error:

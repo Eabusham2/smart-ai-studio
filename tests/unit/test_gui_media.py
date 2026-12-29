@@ -70,6 +70,20 @@ def test_audio_waveform_uses_real_samples_including_opposite_phase_stereo(tmp_pa
     assert points[3][3] - points[3][1] == 80
 
 
+def test_compact_audio_preview_preserves_waveform_and_audio(tk_root, tmp_path):
+    path = tmp_path / "audio.wav"
+    with wave.open(str(path), "wb") as output:
+        output.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        output.writeframes(np.array([0, 16384, -16384, 0] * 2000, dtype="<i2").tobytes())
+    original = path.read_bytes()
+    viewer = MediaPreview(tk_root, path, "audio", {}, bounds=(768, 512), waveform_height=120)
+    assert int(viewer.surface.cget("height")) == 120
+    assert viewer.surface.find_all()
+    assert viewer._duration == 1.0
+    assert path.read_bytes() == original
+    viewer.destroy()
+
+
 def test_media_tool_candidates_render_only_actual_success_records():
     record = {"status": "success", "kind": "video", "path": "/real/video.mp4"}
     result = {"status": "success", "candidates": [
@@ -156,6 +170,9 @@ def test_media_transcript_uses_real_preview_without_tool_dialogue(tk_root, tmp_p
     }))
     tk_root.update()
     assert not state["active"] and isinstance(state["preview"], MediaPreview)
+    assert state["preview"].bounds == (768, 512)
+    assert state["preview"]._photo.height() == 512
+    assert state["preview"]._source_image.size == (1024, 768)
     assert "Tool Execution" not in app.chat_stream.get("1.0", "end")
     assert len(app.chat_history[app.active_tab_id]) == 1
     assert app.chat_history[app.active_tab_id][0]["media"]["path"] == str(source)
