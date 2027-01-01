@@ -23,9 +23,9 @@
 On compatible Windows and Linux x64 NVIDIA systems, Studio prefers its native
 CUDA GGUF wheel, publisher Bonsai CUDA/MTP runtime, CUDA native image and video
 workers (including Pro recurrent depth), and compatible CUDA Torch/MLX paths.
-The package includes a shared CUDA runtime, not a driver or duplicate model
-weights. A usable NVIDIA driver and actual backend probe are required; Vulkan
-and CPU remain available. See [CUDA coverage and limitations](docs/cuda-acceleration.md).
+The app downloads its NVIDIA components by itself on first launch, only on
+computers that can use them. A usable NVIDIA driver and actual backend probe are
+required; Vulkan and CPU remain available. See [CUDA coverage and limitations](docs/cuda-acceleration.md).
 
 
 ---
@@ -492,7 +492,7 @@ smoke check.
 | --- | --- | --- |
 | Apple Silicon Mac | [Mac installer](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/Install-SmartAI-macOS-Full.zip), or [portable ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-macOS-arm64-portable.zip) | [Mac Setup ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-macOS-arm64-Setup.zip) |
 | Windows x64 | [Windows portable ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-Windows-x86_64-portable.zip) | [Windows Setup ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-Windows-x86_64-Setup.zip) |
-| Linux x64 | [Linux portable downloader](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/Download-SmartAI-Linux.sh) | [Linux Setup ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-Linux-x86_64-Setup.zip) |
+| Linux x64 | [Linux portable ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-Linux-x86_64-portable.zip) | [Linux Setup ZIP](https://github.com/Eabusham2/smart-ai-studio/releases/latest/download/SmartAI-Linux-x86_64-Setup.zip) |
 
 **Mac:** Quit SmartAI, download the installer ZIP, extract it, then double-click
 the included `Install-SmartAI-macOS-Full.command`. The ZIP preserves the permission
@@ -506,15 +506,18 @@ The portable ZIP can also be extracted and opened directly. See the
 [Mac installation guide](docs/macos-noadmin-portable.md) for another destination
 and offline installation.
 
-**Linux:** Download the one helper and run `sh Download-SmartAI-Linux.sh`.
-It downloads, verifies, joins and extracts the complete portable app into a new
-`SmartAI-Linux` folder beside the helper, then prints the launch command. You do
-not need to download or join parts yourself. Choose another folder with
-`--output-dir /path/to/folder`; `--download-only` saves the complete verified ZIP.
-An existing app folder is never overwritten; use **↑ Update** for upgrades.
+**Windows:** Extract the ZIP and run `SmartAI.exe`.
 
-The release's receipt and part-manifest files are used automatically. The
-original Bonsai 2 CPU/Metal runtime, its license and verification receipt are
+**Linux:** Extract the ZIP with `unzip SmartAI-Linux-x86_64-portable.zip`, then run
+`SmartAI-Linux/SmartAI.sh`. Use **↑ Update** for upgrades.
+
+**NVIDIA cards:** Use the same downloads. On first launch the app fetches the
+NVIDIA add-on from its own release, NVIDIA's CUDA libraries from PyPI and the
+CUDA build of PyTorch, verifies them and keeps them for later launches and
+updates. Without a connection it starts on Vulkan or the CPU and tries again on
+the next launch.
+
+Every download is one complete file. The original Bonsai 2 CPU/Metal runtime, its license and verification receipt are
 included in the matching Linux/Mac app package. Select it through
 **Speedups… → Use included Bonsai 2 runtime** when using that older model path;
 Bonsai 2.5 retains its own managed runtime. No release package includes model

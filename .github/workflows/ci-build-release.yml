@@ -301,8 +301,7 @@ jobs:
               // The native package assembler independently checks Git ancestry
               // and the exact diff (including version-only pyproject edits).
               if (['app_gui.py','main.py','master_4000_eval_suite.py','run_studio_complete.py','pyproject.toml',
-                   workflowPath,'tools/build_incremental_packages.py','tools/fast_package.py','tools/portable_download.py',
-                   'tools/prepare_release_helpers.py','tools/render_release_notes.py','tools/run_ci_tests.py','tools/direct_release_upload.py',
+                   workflowPath,'tools/build_incremental_packages.py','tools/fast_package.py','tools/render_release_notes.py','tools/run_ci_tests.py','tools/direct_release_upload.py',
                    'tools/verify_release_packages.py','tools/ci_reuse_contract.py'].includes(path)) return true;
               if (/^(docs|tests)\//.test(path)) return true;
               return /^(core|config|memory|consolidation|eval)\/.+\.py$/.test(path) &&
@@ -1457,7 +1456,6 @@ jobs:
         shell: bash
         run: |
           TAG="v$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
-          python -m tools.prepare_release_helpers dist --commit "$GITHUB_SHA" --tag "$TAG" --repository "$GITHUB_REPOSITORY"
           python -m tools.build_macos_full_installer \
             --receipt dist/SmartAI-macOS-arm64.receipt.json \
             --output-dir dist \
@@ -1465,7 +1463,7 @@ jobs:
             --tag latest \
             --commit "$GITHUB_SHA"
           unzip -p dist/Install-SmartAI-macOS-Full.zip Install-SmartAI-macOS-Full.command | /bin/bash -n
-          python tools/verify_release_packages.py dist --require-cuda --commit "$GITHUB_SHA" --include-installer --manifest release-assets.json
+          python tools/verify_release_packages.py dist --require-cuda --commit "$GITHUB_SHA" --tag "$TAG" --repository "$GITHUB_REPOSITORY" --include-installer --manifest release-assets.json
       - uses: actions/upload-artifact@v4
         with:
           name: SmartAI-verified-package-manifest
@@ -1574,26 +1572,11 @@ jobs:
           pattern: SmartAI-ready-*
           path: dist
           merge-multiple: true
-      - name: Prepare version-pinned split download helpers
+      - name: Verify the portable, Setup and NVIDIA add-on packages
         if: steps.release_info.outputs.skip != 'true' && steps.direct_manifest.outcome != 'success'
         env:
           RELEASE_TAG: ${{ steps.release_info.outputs.tag_name }}
-        run: python -m tools.prepare_release_helpers dist --commit "$GITHUB_SHA" --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY" --manifest prepared-assets.json
-      - name: Verify the canonical portable and setup packages
-        if: steps.release_info.outputs.skip != 'true' && steps.direct_manifest.outcome != 'success'
-        # Helper preparation has already streamed and verified every original
-        # package, split checksum, and newly generated helper. Check its manifest
-        # identity rather than immediately reading all 17 GB again.
-        run: |
-          python - <<'PY'
-          import json, os
-          from pathlib import Path
-          from tools.direct_release_upload import validate_rows
-          prepared=json.loads(Path('prepared-assets.json').read_text())
-          if prepared.get('schema')!=1 or prepared.get('commit')!=os.environ['GITHUB_SHA']:
-              raise RuntimeError('Prepared package manifest does not identify the verified commit')
-          validate_rows(prepared['assets'])
-          PY
+        run: python tools/verify_release_packages.py dist --require-cuda --commit "$GITHUB_SHA" --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY" --manifest prepared-assets.json
       - name: Build one Mac installer using the portable app archive
         if: steps.release_info.outputs.skip != 'true' && steps.direct_manifest.outcome != 'success'
         shell: bash
@@ -1759,7 +1742,7 @@ jobs:
             }
             const currentNames = new Set(expected.map(item => item.name));
             const platform = '(?:macOS|Linux|Windows)-(?:arm64|x86_64)';
-            const packagePattern = new RegExp(`^SmartAI-${platform}(?:-(?:portable|Setup|NoAdmin-Portable-Kit))?\\.(?:zip|dmg|tar\\.gz)(?:\\.(?:part[0-9]+|parts\\.json|sha256))?$`);
+            const packagePattern = new RegExp(`^SmartAI-${platform}(?:-(?:portable|Setup|NVIDIA|NoAdmin-Portable-Kit))?\\.(?:zip|dmg|tar\\.gz|tar\\.xz)(?:\\.(?:part[0-9]+|parts\\.json|sha256))?$`);
             const metadataPattern = new RegExp(`^SmartAI-${platform}\\.(?:receipt|bundle)\\.json$`);
             const reassemblerPattern = new RegExp(`^Reassemble-SmartAI-${platform}(?:-(?:portable|Setup))?(?:\\.(?:zip|tar\\.gz))?\\.(?:command|sh|ps1)$`);
             const known = new Set(['SmartAI-Windows.zip', 'SmartAI-Unix-POSIX.tar.gz',

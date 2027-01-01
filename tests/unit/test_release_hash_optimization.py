@@ -1,13 +1,11 @@
-"""Per-platform release verification keeps the same integrity with one payload read."""
-from collections import Counter
-import hashlib
+"""Per-platform release verification: whole files only, each matching its receipt."""
 import json
 from pathlib import Path
+import zipfile
 
 import pytest
 
 from tools.build_macos_full_installer import write_installer_zip
-from tools.prepare_release_helpers import prepare
 from tools.verify_release_packages import (
     INSTALLER, TARGETS, file_record, verify, verify_mac_installer,
 )
@@ -17,34 +15,24 @@ TAG = 'v2.3.16'
 REPO = 'owner/repo'
 
 
-def fixture(root, target, *, split=False, helper=True):
+def fixture(root, target):
     root.mkdir(exist_ok=True)
     files = []
-    payload = b'verified archive contents'
+    members = {'SmartAI.app/app.py': 'app'}
+    if not target.startswith('macOS'):
+        addon = root / f'SmartAI-{target}-NVIDIA.tar.xz'
+        addon.write_bytes(b'verified NVIDIA components')
+        files.append(file_record(addon))
+        code = 'SmartAI-Linux/SmartAI.AppDir/usr/bin/' if target.startswith('Linux') else 'SmartAI-Windows/'
+        members = {code + 'cuda-addon.json': json.dumps({
+            **files[0], 'target': target,
+            'url': f'https://github.com/{REPO}/releases/download/{TAG}/{addon.name}'})}
     for kind in ('portable', 'Setup'):
         archive = root / f'SmartAI-{target}-{kind}.zip'
-        if split:
-            parts = []
-            for i, data in enumerate((payload[:10], payload[10:])):
-                path = root / f'{archive.name}.part{i:03d}'
-                path.write_bytes(data)
-                parts.append(file_record(path))
-            meta = root / f'{archive.name}.parts.json'
-            meta.write_text(json.dumps({
-                'archive': archive.name, 'sha256': hashlib.sha256(payload).hexdigest(),
-                'parts': parts,
-            }))
-            files.extend([*parts, file_record(meta)])
-            if helper:
-                platform = 'Linux' if target.startswith('Linux') else 'Windows'
-                suffix = '' if kind == 'portable' else '-Setup'
-                extension = '.sh' if platform == 'Linux' else '.ps1'
-                downloader = root / f'Download-SmartAI-{platform}{suffix}{extension}'
-                downloader.write_text('old trusted downloader')
-                files.append(file_record(downloader))
-        else:
-            archive.write_bytes(payload)
-            files.append(file_record(archive))
+        with zipfile.ZipFile(archive, 'w') as package:
+            for name, content in members.items():
+                package.writestr(name, content)
+        files.append(file_record(archive))
     receipt = root / f'SmartAI-{target}.receipt.json'
     receipt.write_text(json.dumps({
         'schema': 1, 'target': target, 'commit': COMMIT,
@@ -59,75 +47,76 @@ def fixture(root, target, *, split=False, helper=True):
     return receipt
 
 
-def payload_reads(monkeypatch, root):
-    original = Path.open
-    counts = Counter()
+def rewrite(root, target, change):
+    """Repack both packages with a changed add-on record and matching receipt rows."""
+    receipt = root / f'SmartAI-{target}.receipt.json'
+    record = json.loads(receipt.read_text())
+    for kind in ('portable', 'Setup'):
+        archive = root / f'SmartAI-{target}-{kind}.zip'
+        with zipfile.ZipFile(archive) as package:
+            name = package.namelist()[0]
+            addon = json.loads(package.read(name))
+        change(addon)
+        with zipfile.ZipFile(archive, 'w') as package:
+            package.writestr(name, json.dumps(addon))
+        record['files'] = [file_record(archive) if row['name'] == archive.name else row for row in record['files']]
+    receipt.write_text(json.dumps(record))
 
-    def opened(self, mode='r', *args, **kwargs):
-        if self.parent == root and mode == 'rb' and (self.suffix == '.zip' or self.suffix.startswith('.part') and self.suffix[5:].isdigit()):
-            counts[self.name] += 1
-        return original(self, mode, *args, **kwargs)
 
-    monkeypatch.setattr(Path, 'open', opened)
-    return counts
+@pytest.mark.parametrize('target', TARGETS)
+def test_every_platform_publishes_only_whole_files(tmp_path, target):
+    fixture(tmp_path, target)
+    expected = verify(tmp_path, COMMIT, require_cuda=True, targets=(target,), repository=REPO, tag=TAG)
+    names = {f'SmartAI-{target}-portable.zip', f'SmartAI-{target}-Setup.zip', f'SmartAI-{target}.receipt.json'}
+    if not target.startswith('macOS'):
+        names.add(f'SmartAI-{target}-NVIDIA.tar.xz')
+    assert [row['name'] for row in expected] == sorted(names)
 
 
-@pytest.mark.parametrize('target,split', [(TARGETS[0], True), (TARGETS[1], True), (TARGETS[2], False)])
-def test_verify_reads_each_payload_once(tmp_path, monkeypatch, target, split):
-    fixture(tmp_path, target, split=split)
-    counts = payload_reads(monkeypatch, tmp_path)
-    expected = verify(tmp_path, COMMIT, require_cuda=True, targets=(target,))
-    payloads = [row['name'] for row in expected if row['name'].endswith('.zip')
-                or row['name'].endswith(('.part000', '.part001'))]
-    assert counts == Counter(payloads)
-    assert expected == sorted(expected, key=lambda row: row['name'])
+@pytest.mark.parametrize('name', ['SmartAI-Linux-x86_64-portable.zip.part000',
+                                  'SmartAI-Linux-x86_64-portable.zip.parts.json', 'Download-SmartAI-Linux.sh'])
+def test_split_files_are_refused(tmp_path, name):
+    target = TARGETS[0]
+    receipt = fixture(tmp_path, target)
+    (tmp_path / name).write_bytes(b'piece')
+    record = json.loads(receipt.read_text())
+    record['files'].append(file_record(tmp_path / name))
+    receipt.write_text(json.dumps(record))
+    with pytest.raises(RuntimeError, match='Unexpected release file'):
+        verify(tmp_path, COMMIT, require_cuda=True, targets=(target,))
 
 
 @pytest.mark.parametrize('target', TARGETS[:2])
-@pytest.mark.parametrize('original_helper', [True, False])
-def test_prepare_pins_helpers_in_one_payload_pass(tmp_path, monkeypatch, target, original_helper):
-    fixture(tmp_path, target, split=True, helper=original_helper)
-    counts = payload_reads(monkeypatch, tmp_path)
-    prepared = prepare(tmp_path, COMMIT, TAG, REPO, targets=(target,))
-    assert counts == Counter(row['name'] for row in prepared if row['name'].endswith(('.part000', '.part001')))
-    helpers = [tmp_path / row['name'] for row in prepared if row['name'].startswith('Download-')]
-    assert len(helpers) == 2
-    assert all(f'https://github.com/{REPO}/releases/download/{TAG}' in path.read_text() for path in helpers)
-    assert verify(tmp_path, COMMIT, require_cuda=True, targets=(target,)) == prepared
+@pytest.mark.parametrize('change', [
+    lambda addon: addon.update(sha256='b' * 64), lambda addon: addon.update(size=1),
+    lambda addon: addon.update(url=addon['url'].replace(TAG, 'v1.0.0')),
+    lambda addon: addon.update(url=addon['url'].replace('github.com', 'example.com'))])
+def test_packages_must_name_the_published_addon(tmp_path, target, change):
+    fixture(tmp_path, target)
+    rewrite(tmp_path, target, change)
+    with pytest.raises(RuntimeError, match='different NVIDIA add-on'):
+        verify(tmp_path, COMMIT, require_cuda=True, targets=(target,), repository=REPO, tag=TAG)
 
 
-def test_tampered_original_helper_is_never_rewritten(tmp_path):
-    target = TARGETS[0]
-    receipt = fixture(tmp_path, target, split=True)
-    helper = tmp_path / 'Download-SmartAI-Linux.sh'
-    helper.write_text('bad altered downloader')
-    # same byte length, so the digest comparison must catch the tampering
-    assert len(helper.read_bytes()) == len(b'old trusted downloader')
-    assert_before = receipt.read_bytes()
-    with pytest.raises(RuntimeError, match='hash mismatch'):
-        prepare(tmp_path, COMMIT, TAG, REPO, targets=(target,))
-    assert receipt.read_bytes() == assert_before
-    assert helper.read_text() == 'bad altered downloader'
-
-
-def test_manifest_combined_hash_is_verified(tmp_path):
-    target = TARGETS[0]
-    receipt = fixture(tmp_path, target, split=True)
-    meta = tmp_path / f'SmartAI-{target}-portable.zip.parts.json'
-    manifest = json.loads(meta.read_text())
-    manifest['sha256'] = 'b' * 64
-    meta.write_text(json.dumps(manifest))
+def test_missing_addon_is_refused(tmp_path):
+    target = TARGETS[1]
+    receipt = fixture(tmp_path, target)
     record = json.loads(receipt.read_text())
-    record['files'] = [file_record(meta) if row['name'] == meta.name else row for row in record['files']]
+    (tmp_path / record['files'].pop(0)['name']).unlink()
     receipt.write_text(json.dumps(record))
-    with pytest.raises(RuntimeError, match='Complete split archive checksum mismatch'):
-        prepare(tmp_path, COMMIT, TAG, REPO, targets=(target,))
+    with pytest.raises(RuntimeError, match='NVIDIA add-on are required'):
+        verify(tmp_path, COMMIT, require_cuda=True, targets=(target,))
+
+
+def test_link_check_needs_a_version_tag(tmp_path):
+    with pytest.raises(ValueError, match='fixed release tag'):
+        verify(tmp_path, COMMIT, targets=(TARGETS[0],), repository=REPO, tag='latest')
 
 
 def test_mac_installer_uses_verified_assets(tmp_path):
     target = TARGETS[2]
     fixture(tmp_path, target)
-    expected = prepare(tmp_path, COMMIT, TAG, REPO, targets=(target,))
+    expected = verify(tmp_path, COMMIT, require_cuda=True, targets=(target,))
     portable = next(row for row in expected if row['name'].endswith('-portable.zip'))
     write_installer_zip(f'#!/bin/bash\nCOMMIT="{COMMIT}"\nARCHIVE_NAME="{portable["name"]}"\nARCHIVE_SHA256="{portable["sha256"]}"\n', tmp_path)
     installer = verify_mac_installer(tmp_path, COMMIT, expected)

@@ -17,11 +17,8 @@ import time
 import tempfile
 
 from tools.build_macos_full_installer import build as build_mac_installer
-from tools.prepare_release_helpers import prepare
-from tools.verify_release_packages import TARGETS, HASH, INSTALLER, file_record, verify_mac_installer
+from tools.verify_release_packages import TARGETS, HASH, INSTALLER, file_record, verify, verify_mac_installer
 
-HELPERS = {'Download-SmartAI-Linux.sh', 'Download-SmartAI-Linux-Setup.sh',
-           'Download-SmartAI-Windows.ps1', 'Download-SmartAI-Windows-Setup.ps1'}
 WORKERS = {'Linux-x86_64': 6, 'Windows-x86_64': 4, 'macOS-arm64': 2}
 
 
@@ -112,9 +109,9 @@ def stage(root, metadata, *, target, repo, release_id, tag, commit):
         raise ValueError('Unknown platform')
     started = time.monotonic()
     root, metadata = Path(root), Path(metadata)
-    # Fail before changing local helper metadata if this snapshot isn't eligible.
+    # Fail before reading several GB if this snapshot isn't eligible.
     draft_assets(repo, release_id, tag, commit)
-    rows = prepare(root, commit, tag, repo, targets=(target,))
+    rows = verify(root, commit, require_cuda=True, targets=(target,), repository=repo, tag=tag)
     if target == 'macOS-arm64':
         build_mac_installer(root / f'SmartAI-{target}.receipt.json', root, repo=repo, tag=tag, commit=commit)
         # Same standalone installer ZIP and shell syntax checks as the final job.
@@ -126,8 +123,7 @@ def stage(root, metadata, *, target, repo, release_id, tag, commit):
     rows = sorted(rows, key=lambda item: item['name'])
     upload_verified(root, rows, repo=repo, release_id=release_id, tag=tag, commit=commit, workers=WORKERS[target])
     metadata.mkdir(parents=True, exist_ok=False)
-    names = {item['name'] for item in rows}
-    small = (names & HELPERS) | {f'SmartAI-{target}.receipt.json'}
+    small = {f'SmartAI-{target}.receipt.json'}
     if target == 'macOS-arm64':
         small.add(INSTALLER)
     for name in small:
@@ -166,10 +162,6 @@ def assemble(metadata, dist, manifest, *, repo, release_id, tag, commit):
             copy_names.add(INSTALLER)
         if assets != required:
             raise ValueError('Platform asset manifest differs from verified receipt')
-        for name in HELPERS & assets.keys():
-            if file_record(metadata / name) != assets[name]:
-                raise ValueError('Helper changed after direct verification')
-            copy_names.add(name)
         copy_names.add(receipt_name)
         all_rows.extend(assets.values())
     expected = validate_rows(all_rows)

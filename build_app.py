@@ -85,7 +85,7 @@ def _embed_runtime(code_dir):
     if os.path.exists(target):
         shutil.rmtree(target)
     shutil.copytree(root, target, symlinks=False)
-    for filename in ("bootstrap_runtime.py", "package_smoke.py"):
+    for filename in ("bootstrap_runtime.py", "cuda_addon.py", "package_smoke.py"):
         shutil.copy2(filename, os.path.join(code_dir, filename))
 
 

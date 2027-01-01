@@ -132,7 +132,7 @@ def test_release_workflow_packages_python_and_checks_native_launch_before_public
     assert "Build bundled runtime and test relocated first launch" in workflow
     assert "python tools/build_release_package.py" in workflow
     assert "needs.package.result == 'success'" in workflow
-    assert workflow.index("Verify the canonical portable and setup packages") < workflow.index("Build one Mac installer using the portable app archive")
+    assert workflow.index("Verify the portable, Setup and NVIDIA add-on packages") < workflow.index("Build one Mac installer using the portable app archive")
 
 
 def test_macos_package_smoke_does_not_import_native_mlx_or_run_setup(monkeypatch):

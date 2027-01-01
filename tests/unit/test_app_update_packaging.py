@@ -152,7 +152,7 @@ class UpdatePackagingTests(unittest.TestCase):
             self.assertEqual(record['install_managed_paths'], record['managed_paths'])
             self.assertEqual(json.loads((code / builder.BUILD_RECORD).read_text()), record)
 
-    def _package_fixture(self, directory, target, *, prepare_only=False, split_portable=False):
+    def _package_fixture(self, directory, target, *, prepare_only=False):
         directory = Path(directory)
         output = directory / 'release'
         smoke_kinds = []
@@ -251,11 +251,6 @@ class UpdatePackagingTests(unittest.TestCase):
             (destination / 'sd-cli').write_bytes(b'fixture verified recurrent media')
             return destination
 
-        original_split = builder.split_large
-        def split(path):
-            return original_split(path, limit=256 if split_portable and path.name.endswith('-portable.zip')
-                                  else 1_850_000_000)
-
         with patch.dict(os.environ, {'GITHUB_SHA': COMMIT, 'GITHUB_REF_TYPE': 'tag',
                                      'GITHUB_REF_NAME': 'v2.3.0'}, clear=True), \
              patch.object(builder, 'target_name', return_value=target), \
@@ -275,7 +270,6 @@ class UpdatePackagingTests(unittest.TestCase):
              patch('tools.build_gguf_media_runtime.build_gguf_media_runtime', side_effect=embed_gguf) as build_media, \
              patch('tools.bundled_recurrent_depth.embed_recurrent_depth', side_effect=embed_depth) as embed_pro, \
              patch('tools.bundled_recurrent_media.embed_recurrent_media', side_effect=embed_media_depth) as embed_media_pro, \
-             patch.object(builder, 'split_large', side_effect=split), \
              patch.object(bundled_native, 'embed_native_runtime', side_effect=embed_native) as embed:
             result = builder.package(target, output, prepare_only=prepare_only)
             native_smoke.assert_called_once()
@@ -340,18 +334,6 @@ class UpdatePackagingTests(unittest.TestCase):
                 self.assertEqual({path.name for path in output.iterdir()}, {
                     f'SmartAI-{target}-portable.zip', f'SmartAI-{target}-Setup.zip',
                     f'SmartAI-{target}.receipt.json'})
-
-    def test_split_linux_has_one_automatic_downloader_and_matching_receipt(self):
-        with tempfile.TemporaryDirectory() as directory:
-            output, _, _ = self._package_fixture(directory, 'Linux-x86_64', split_portable=True)
-            helper = output / 'Download-SmartAI-Linux.sh'
-            self.assertIn('fetch_part ', helper.read_text())
-            receipt = json.loads((output / 'SmartAI-Linux-x86_64.receipt.json').read_text())
-            actual = {path.name for path in output.iterdir() if not path.name.endswith('.receipt.json')}
-            self.assertEqual({row['name'] for row in receipt['files']}, actual)
-            self.assertIn(helper.name, actual)
-            self.assertIn('SmartAI-Linux-x86_64-portable.zip.parts.json', actual)
-            self.assertFalse(any(name.endswith(('.ps1', '.sha256', '.tar.gz')) for name in actual))
 
     def test_prepare_only_returns_a_stamped_portable_app(self):
         with tempfile.TemporaryDirectory() as directory:

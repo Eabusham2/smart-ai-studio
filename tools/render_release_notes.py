@@ -38,30 +38,17 @@ def render_notes(repository, commit, tag, overrides, dist, *, run=subprocess.run
         raise ValueError("Invalid release tag.")
     changes = _changes(repository, commit, tag, Path(overrides), run)
     base = f"https://github.com/{repository}/releases/download/{tag}/"
-    if (Path(dist) / "Download-SmartAI-Linux.sh").is_file():
-        linux = f"[Portable app downloader]({base}Download-SmartAI-Linux.sh)"
-        linux_step = "Run `bash Download-SmartAI-Linux.sh` to download, verify, and join the package."
-    else:
-        linux = f"[Portable ZIP]({base}SmartAI-Linux-x86_64-portable.zip)"
-        linux_step = "Extract the ZIP and open the included launcher."
-    if (Path(dist) / "Download-SmartAI-Windows.ps1").is_file():
-        windows = f"[Portable downloader]({base}Download-SmartAI-Windows.ps1)"
-        windows_step = "Run the downloader in PowerShell, then extract the verified ZIP and run SmartAI.exe."
-    else:
-        windows = f"[Portable ZIP]({base}SmartAI-Windows-x86_64-portable.zip)"
-        windows_step = "Extract the ZIP and run SmartAI.exe."
-    windows_setup = "Download-SmartAI-Windows-Setup.ps1" if (Path(dist) / "Download-SmartAI-Windows-Setup.ps1").is_file() else "SmartAI-Windows-x86_64-Setup.zip"
-    linux_setup = "Download-SmartAI-Linux-Setup.sh" if (Path(dist) / "Download-SmartAI-Linux-Setup.sh").is_file() else "SmartAI-Linux-x86_64-Setup.zip"
     downloads = f"""## Downloads
 
 | Platform | Download | Next step |
 | --- | --- | --- |
 | Apple Silicon Mac | [Full installer]({base}Install-SmartAI-macOS-Full.zip) | Extract the ZIP and open the installer. |
-| Windows x64 | {windows} | {windows_step} |
-| Linux x64 | {linux} | {linux_step} |
+| Windows x64 | [Portable ZIP]({base}SmartAI-Windows-x86_64-portable.zip) | Extract the ZIP and run SmartAI.exe. |
+| Linux x64 | [Portable ZIP]({base}SmartAI-Linux-x86_64-portable.zip) | Extract the ZIP and open the included launcher. |
 
 - [Mac portable ZIP]({base}SmartAI-macOS-arm64-portable.zip) is also available.
-- Smaller Setup downloads: [Mac]({base}SmartAI-macOS-arm64-Setup.zip), [Windows]({base}{windows_setup}), [Linux]({base}{linux_setup}). These install private dependencies on first launch.
+- Smaller Setup downloads: [Mac]({base}SmartAI-macOS-arm64-Setup.zip), [Windows]({base}SmartAI-Windows-x86_64-Setup.zip), [Linux]({base}SmartAI-Linux-x86_64-Setup.zip). These install private dependencies on first launch.
+- On a computer with an NVIDIA card, the app downloads the NVIDIA add-on from this release by itself on first launch. There is nothing extra to pick.
 - Quit Smart AI Studio before upgrading. In-app updates preserve the installed package format, downloaded models, and user data.
 """
     return changes + "\n\n" + downloads

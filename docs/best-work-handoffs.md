@@ -167,8 +167,10 @@ environment and pass both its first and second launch. The Mac installer uses
 that same verified portable ZIP and is tested with an offline synthetic app on
 macOS. The publisher verifies commit IDs, sizes, hashes and the exact allowed
 asset list before removing superseded downloads and moving the rolling tag.
-Linux's single download helper fetches and joins oversized portable ZIP parts
-automatically. Original Bonsai 2 native runtimes are inside the matching packages.
+Every download is one complete file: the build fails if a package reaches
+GitHub's 2 GiB limit. NVIDIA components are a separate add-on that the app
+downloads only on computers that can use them; see
+[NVIDIA acceleration](cuda-acceleration.md). Original Bonsai 2 native runtimes are inside the matching packages.
 
 ## Validation scope
 

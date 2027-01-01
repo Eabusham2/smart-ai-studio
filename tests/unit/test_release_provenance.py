@@ -52,28 +52,14 @@ def final_script():
     return textwrap.dedent(step.split('script: |\n', 1)[1])
 
 
-def package_fixture(root, *, split_linux=True):
+def package_fixture(root):
     root.mkdir()
     for target in ('Linux-x86_64', 'Windows-x86_64', 'macOS-arm64'):
         files = []
         for suffix in ('portable.zip', 'Setup.zip'):
             path = root / f'SmartAI-{target}-{suffix}'
             path.write_bytes(b'verified package fixture')
-            if target.startswith('Linux') and suffix == 'portable.zip' and split_linux:
-                payload = path.read_bytes()
-                parts = []
-                for index, chunk in enumerate((payload[:10], payload[10:])):
-                    part = path.with_name(path.name + f'.part{index:03d}')
-                    part.write_bytes(chunk)
-                    parts.append(file_record(part))
-                manifest = path.with_name(path.name + '.parts.json')
-                manifest.write_text(json.dumps({'archive': path.name, 'sha256': hashlib.sha256(payload).hexdigest(), 'parts': parts}))
-                helper = root / 'Download-SmartAI-Linux.sh'
-                helper.write_text('#!/bin/sh\necho verified-download\n')
-                files += parts + [file_record(manifest), file_record(helper)]
-                path.unlink()
-            else:
-                files.append(file_record(path))
+            files.append(file_record(path))
         (root / f'SmartAI-{target}.receipt.json').write_text(json.dumps({
             'schema': 1, 'target': target, 'commit': SHA, 'gui_smoke': 'passed',
             'setup_smoke': 'passed', 'bonsai_native_smoke': 'passed',
@@ -101,9 +87,8 @@ def run_release_gate(tmp_path, *, tag='latest', fault=None):
                {'name': 'manual-example.txt', 'size': 2, 'state': 'uploaded'}]
     for index, asset in enumerate(assets):
         asset['id'] = index + 1
-    if fault in {'missing_part', 'missing_package', 'missing_installer'}:
-        missing = {'missing_part': 'SmartAI-Linux-x86_64-portable.zip.part001',
-                   'missing_package': 'SmartAI-Windows-x86_64-portable.zip',
+    if fault in {'missing_package', 'missing_installer'}:
+        missing = {'missing_package': 'SmartAI-Windows-x86_64-portable.zip',
                    'missing_installer': INSTALLER_ZIP}[fault]
         assets = [asset for asset in assets if asset['name'] != missing]
     elif fault == 'wrong_digest':
@@ -200,7 +185,7 @@ def test_successful_release_removes_all_superseded_formats_after_verification(tm
     assert next(args for method, args in calls if method == 'publish')['body'] == 'Verified release notes\n'
 
 
-@pytest.mark.parametrize('fault', ['missing_part', 'missing_package', 'missing_installer', 'wrong_digest', 'missing_digest',
+@pytest.mark.parametrize('fault', ['missing_package', 'missing_installer', 'wrong_digest', 'missing_digest',
                                   'wrong_size', 'upload_in_progress', 'duplicate_asset', 'wrong_manifest_commit',
                                   'duplicate_expected', 'excess_assets', 'superseded_head', 'newer_release', 'unrelated_release'])
 def test_bad_or_superseded_replacement_never_prunes_or_publishes(tmp_path, fault):
@@ -273,31 +258,20 @@ def test_new_version_draft_is_found_and_published_at_the_packaged_commit(tmp_pat
     assert publish['target_commitish'] == SHA and publish['draft'] is False
 
 
-def test_windows_large_cuda_portable_has_verified_split_download(tmp_path):
-    from tools.build_release_package import split_large
-    from tools.portable_download import write_windows_downloader
+def test_release_notes_link_one_file_per_platform(tmp_path):
     from tools.render_release_notes import render_notes
-    root = tmp_path / 'dist'
-    package_fixture(root)
-    archive = root / 'SmartAI-Windows-x86_64-portable.zip'
-    rows = split_large(archive, limit=10)
-    helper = write_windows_downloader(archive.with_name(archive.name + '.parts.json'), root,
-                                      repository='Eabusham2/smart-ai-studio', tag='v2.3.10')
-    receipt = root / 'SmartAI-Windows-x86_64.receipt.json'
-    content = json.loads(receipt.read_text())
-    content['files'] = [row for row in content['files'] if row['name'] != archive.name]
-    content['files'] += [file_record(path) for path in [*rows, helper]]
-    receipt.write_text(json.dumps(content))
-    names = {row['name'] for row in verify(root, SHA, include_installer=True)}
-    assert helper.name in names and archive.name not in names
-    assert 'Get-FileHash' in helper.read_text()
-    notes = render_notes('Eabusham2/smart-ai-studio', SHA, 'v2.3.10', Path('docs/releases'), root)
-    assert 'Download-SmartAI-Windows.ps1' in notes
+    notes = render_notes('Eabusham2/smart-ai-studio', SHA, 'v2.3.10', Path('docs/releases'), tmp_path)
+    base = 'https://github.com/Eabusham2/smart-ai-studio/releases/download/v2.3.10/'
+    for name in ('SmartAI-Windows-x86_64-portable.zip', 'SmartAI-Linux-x86_64-portable.zip',
+                 'SmartAI-Windows-x86_64-Setup.zip', 'SmartAI-Linux-x86_64-Setup.zip'):
+        assert base + name in notes
+    assert 'Download-SmartAI' not in notes and '.part' not in notes
+
 
 def test_verified_optional_incremental_assets_do_not_replace_full_installers(tmp_path):
     from tools.build_incremental_packages import emit_incremental_assets
     root=tmp_path/'dist'
-    package_fixture(root,split_linux=False)
+    package_fixture(root)
     target='Windows-x86_64'
     for kind in ('portable','Setup'):
         path=root/f'SmartAI-{target}-{kind}.zip'
@@ -315,26 +289,6 @@ def test_verified_optional_incremental_assets_do_not_replace_full_installers(tmp
     (root/f'SmartAI-{target}-portable.zip').unlink()
     with pytest.raises(RuntimeError,match='missing'):
         verify(root,SHA,include_installer=True)
-
-
-def test_setup_split_artifact_can_be_verified_with_its_own_downloader(tmp_path):
-    from tools.build_release_package import split_large
-    from tools.portable_download import write_linux_downloader
-    root=tmp_path/'dist'
-    package_fixture(root)
-    target='Linux-x86_64'
-    archive=root/f'SmartAI-{target}-Setup.zip'
-    parts=split_large(archive,limit=10)
-    helper=write_linux_downloader(archive.with_name(archive.name+'.parts.json'),root,repository='Eabusham2/smart-ai-studio',tag='v2.3.10')
-    assert helper.name=='Download-SmartAI-Linux-Setup.sh'
-    receipt=root/f'SmartAI-{target}.receipt.json'
-    value=json.loads(receipt.read_text())
-    value['files']=[row for row in value['files'] if row['name']!=archive.name]+[file_record(path) for path in [*parts,helper]]
-    receipt.write_text(json.dumps(value))
-    names={item['name'] for item in verify(root,SHA,include_installer=True)}
-    assert helper.name in names
-    assert archive.name+'.part000' in names
-    assert 'Download-SmartAI-Linux.sh' in names
 
 
 @pytest.mark.parametrize('published,fail',[(False,False),(False,True),(True,False)])

@@ -54,7 +54,9 @@ def _device(backend, kind):
     # a developer toolchain. Preserve an explicitly built native CUDA/HIP
     # worker as the preferred accelerator when available.
     preferred = "cuda" if nvidia_hint() else "hip" if shutil.which("rocminfo") else None
-    if preferred and (_CODE / "runtime/native/recurrent-depth" / kind / preferred).is_dir():
+    from cuda_addon import location
+    bundled = location(_CODE) if preferred == "cuda" else _CODE
+    if preferred and (bundled / "runtime/native/recurrent-depth" / kind / preferred).is_dir():
         return preferred
     if vendors:
         return "vulkan"
@@ -76,7 +78,9 @@ def _server(kind, device, cancelled):
         # A Metal-enabled binary still has GGML CPU kernels for -ngl 0.
         candidates.append("metal")
     for candidate in dict.fromkeys(candidates):
-        for root in (_CODE / "native", _CODE / "runtime" / "native"):
+        from cuda_addon import location
+        bundled = location(_CODE) if candidate == "cuda" else _CODE
+        for root in (_CODE / "native", bundled / "runtime" / "native"):
             path = root / "recurrent-depth" / kind / candidate / filename
             if path.is_file():
                 worker = validate_worker(path.parent, kind, candidate)

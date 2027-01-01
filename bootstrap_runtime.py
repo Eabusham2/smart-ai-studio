@@ -21,6 +21,9 @@ import shutil
 import subprocess
 from accelerator_runtime import gui_child_options
 
+TORCH_WHEELS = 'https://download.pytorch.org/whl/'
+CUDA_PENDING = '.smartai-cuda-pending'
+
 
 def _run(*args, **kwargs):
     return subprocess.run(*args, **gui_child_options(kwargs))
@@ -90,6 +93,110 @@ def verified_native_wheel(wheelhouse):
     return wheel
 
 
+def torch_requirement(root):
+    """The Torch line of the tested lock, or of the plain requirements."""
+    lines = requirements_file(root).read_text(encoding='utf-8').splitlines()
+    return next(line.strip() for line in lines if line.lower().startswith(('torch=', 'torch>')))
+
+
+def cuda_components(runtime, root, *, attempts=3):
+    """Folder with the NVIDIA components, or None when this computer cannot use them.
+
+    A failed download never blocks the app: it starts on Vulkan or the CPU, and
+    the marker makes the next launch try again.
+    """
+    from accelerator_runtime import cuda_driver_available
+    pending = runtime / CUDA_PENDING
+    if not cuda_driver_available():
+        pending.unlink(missing_ok=True)
+        return None
+    import cuda_addon
+    try:
+        folder = cuda_addon.install(root, attempts=attempts)
+    except Exception as exc:
+        pending.touch()
+        print(f'NVIDIA components are not available yet and will be tried again: {exc}', flush=True)
+        return None
+    pending.unlink(missing_ok=True)
+    return folder
+
+
+def install_native_wheel(python, runtime, root, *, attempts=3):
+    """Prefer the CUDA text runtime, then Vulkan, and keep the CPU one otherwise."""
+    from accelerator_runtime import cuda_runtime_env, display_vendors
+    wheel = verified_native_wheel(root / 'wheelhouse')
+    gpu_wheel = verified_native_wheel(root / 'wheelhouse-gpu')
+    cuda = cuda_components(runtime, root, attempts=attempts)
+    cuda_wheel = verified_native_wheel(cuda / 'wheelhouse-cuda') if cuda is not None else None
+    candidates = []
+    if cuda_wheel is not None:
+        candidates.append(('cuda', cuda_wheel))
+    if gpu_wheel is not None and display_vendors():
+        candidates.append(('vulkan', gpu_wheel))
+    marker = runtime / '.smartai-native-backend'
+    marker.unlink(missing_ok=True)
+    if candidates and wheel is None:
+        raise RuntimeError('GPU wheel requires a verified CPU fallback wheel')
+    install = [str(python), '-m', 'pip', 'install', '--no-cache-dir', '--no-deps', '--force-reinstall']
+    for backend, candidate in candidates:
+        try:
+            env = cuda_runtime_env(root) if backend == 'cuda' else dict(os.environ)
+            _run([*install, str(candidate)], check=True, env=env)
+            probe = 'import llama_cpp; assert llama_cpp.llama_supports_gpu_offload()'
+            if backend == 'cuda':
+                probe += '; llama_cpp.llama_backend_init(); assert b"CUDA" in llama_cpp.llama_print_system_info()'
+            _run([str(python), '-c', probe], check=True, env=env)
+            marker.write_text(backend + '\n', encoding='utf-8')
+            break
+        except subprocess.CalledProcessError:
+            print(f'{backend} native text runtime unavailable; trying the next verified wheel.', flush=True)
+            _run([*install, str(wheel)], check=True)
+
+
+def verify_runtime(python, runtime, root):
+    """Load the tensor and text runtimes together, replacing a conflicting CUDA wheel."""
+    combined_probe = [str(python), '-c', 'import tkinter,sqlite3,torch,transformers,llama_cpp; tkinter.Tcl()']
+    try:
+        _run(combined_probe, check=True, env=native_launch_env(root, runtime))
+    except subprocess.CalledProcessError:
+        marker = runtime / '.smartai-native-backend'
+        if not marker.is_file() or marker.read_text(encoding='utf-8').strip() != 'cuda':
+            raise
+        # A CUDA wheel can initialize by itself but conflict with another
+        # vendor library loaded by Torch in the same process. Keep the
+        # working neural runtime and fall back to the next native GGUF wheel.
+        print('CUDA GGUF wheel conflicts with the installed tensor runtime; trying the verified fallback.', flush=True)
+        marker.unlink()
+        wheel = verified_native_wheel(root / 'wheelhouse')
+        gpu_wheel = verified_native_wheel(root / 'wheelhouse-gpu')
+        install = [str(python), '-m', 'pip', 'install', '--no-cache-dir', '--no-deps', '--force-reinstall']
+        for fallback in (gpu_wheel, wheel):
+            if fallback is None:
+                continue
+            try:
+                _run([*install, str(fallback)], check=True)
+                _run(combined_probe, check=True)
+                if fallback == gpu_wheel:
+                    marker.write_text('vulkan\n', encoding='utf-8')
+                break
+            except subprocess.CalledProcessError:
+                if fallback == wheel:
+                    raise
+        else:
+            raise
+
+
+def retry_cuda(runtime, root):
+    """Finish a setup that had to start without its NVIDIA components."""
+    if not (runtime / CUDA_PENDING).is_file() or cuda_components(runtime, root, attempts=1) is None:
+        return
+    (runtime / '.smartai-deps-ready').unlink(missing_ok=True)
+    python = python_path(runtime)
+    install_native_wheel(python, runtime, root, attempts=1)
+    verify_runtime(python, runtime, root)
+    (runtime / '.smartai-deps-ready').write_text(fingerprint(root)+'\n', encoding='utf-8')
+
+
 def pip_install(runtime, root):
     python = python_path(runtime)
     if platform.system() in {'Linux', 'Windows'}:
@@ -103,38 +210,18 @@ def pip_install(runtime, root):
         _run([str(python), '-m', 'pip', 'install', '--no-cache-dir',
                         '--no-deps', str(wheel)], check=True)
         options = ['--prefer-binary', '--only-binary=llama-cpp-python', '--find-links', str(wheelhouse)]
+    if platform.system() == 'Linux':
+        # PyPI's Linux Torch brings several GB of NVIDIA libraries to every
+        # computer. Start from the official CPU build; the accelerator step
+        # below replaces it on computers with a supported GPU.
+        _run([str(python), '-m', 'pip', 'install', '--no-cache-dir', '--no-deps',
+              '--index-url', TORCH_WHEELS + 'cpu', torch_requirement(root)], check=True)
     # On setup, install the exact tested lock; preserve installed native wheel.
     _run([str(python), '-m', 'pip', 'install', '--no-cache-dir', *options,
                     '-r', str(requirements_file(root))], check=True)
     if platform.system() in {'Linux', 'Windows'}:
-        from accelerator_runtime import torch_install_channel, display_vendors
-        from accelerator_runtime import cuda_driver_available, cuda_runtime_env
-        cuda_wheel = verified_native_wheel(root / 'wheelhouse-cuda') if cuda_driver_available() else None
-        gpu_wheel = verified_native_wheel(root / 'wheelhouse-gpu')
-        candidates = []
-        if cuda_wheel is not None:
-            candidates.append(('cuda', cuda_wheel))
-        if gpu_wheel is not None and display_vendors():
-            candidates.append(('vulkan', gpu_wheel))
-        marker = runtime / '.smartai-native-backend'
-        marker.unlink(missing_ok=True)
-        if candidates:
-            if wheel is None:
-                raise RuntimeError('GPU wheel requires a verified CPU fallback wheel')
-            install = [str(python), '-m', 'pip', 'install', '--no-cache-dir', '--no-deps', '--force-reinstall']
-            for backend, candidate in candidates:
-                try:
-                    env = cuda_runtime_env(root) if backend == 'cuda' else dict(os.environ)
-                    _run([*install, str(candidate)], check=True, env=env)
-                    probe = 'import llama_cpp; assert llama_cpp.llama_supports_gpu_offload()'
-                    if backend == 'cuda':
-                        probe += '; llama_cpp.llama_backend_init(); assert b"CUDA" in llama_cpp.llama_print_system_info()'
-                    _run([str(python), '-c', probe], check=True, env=env)
-                    marker.write_text(backend + '\n', encoding='utf-8')
-                    break
-                except subprocess.CalledProcessError:
-                    print(f'{backend} native text runtime unavailable; trying the next verified wheel.', flush=True)
-                    _run([*install, str(wheel)], check=True)
+        from accelerator_runtime import torch_install_channel
+        install_native_wheel(python, runtime, root)
         channel = torch_install_channel()
         if channel != 'default':
             version = _check_output([str(python), '-c',
@@ -152,16 +239,17 @@ def pip_install(runtime, root):
             if _run([str(python), '-c', probe], capture_output=True).returncode != 0:
                 try:
                     _run([str(python), '-m', 'pip', 'install', '--no-cache-dir',
-                                    '--index-url', 'https://download.pytorch.org/whl/' + channel,
+                                    '--index-url', TORCH_WHEELS + channel,
+                                    '--extra-index-url', 'https://pypi.org/simple',
                                     'torch==' + version + '+' + channel], check=True)
                     _run([str(python), '-c', probe], check=True)
                 except subprocess.CalledProcessError:
                     if os.getenv('SMARTAI_TORCH_CHANNEL', 'auto').lower() != 'auto':
                         raise
-                    if channel == 'cu128':
+                    if channel == 'cu132':
                         try:
                             _run([str(python), '-m', 'pip', 'install', '--no-cache-dir',
-                                  '--index-url', 'https://download.pytorch.org/whl/cu126',
+                                  '--index-url', TORCH_WHEELS + 'cu126',
                                   'torch==' + version + '+cu126'], check=True)
                             _run([str(python), '-c', probe], check=True)
                         except subprocess.CalledProcessError:
@@ -171,36 +259,11 @@ def pip_install(runtime, root):
                     if channel != 'fallback_cuda':
                         print('Accelerator Torch setup or kernel probe failed; restoring the same-version CPU Torch wheel.', flush=True)
                         _run([str(python), '-m', 'pip', 'install', '--no-cache-dir',
-                                    '--index-url', 'https://download.pytorch.org/whl/cpu',
+                                    '--index-url', TORCH_WHEELS + 'cpu',
                                     '--force-reinstall', '--no-deps', 'torch==' + version + '+cpu'], check=True)
         from mlx_setup import install as install_native_mlx
         install_native_mlx(python, os.environ.get('SMARTAI_MLX_BACKEND', 'auto'))
-    combined_probe = [str(python), '-c', 'import tkinter,sqlite3,torch,transformers,llama_cpp; tkinter.Tcl()']
-    try:
-        _run(combined_probe, check=True, env=native_launch_env(root, runtime))
-    except subprocess.CalledProcessError:
-        marker = runtime / '.smartai-native-backend'
-        if not marker.is_file() or marker.read_text(encoding='utf-8').strip() != 'cuda':
-            raise
-        # A CUDA wheel can initialize by itself but conflict with another
-        # vendor library loaded by Torch in the same process. Keep the
-        # working neural runtime and fall back to the next native GGUF wheel.
-        print('CUDA GGUF wheel conflicts with the installed tensor runtime; trying the verified fallback.', flush=True)
-        marker.unlink()
-        for fallback in (gpu_wheel, wheel):
-            if fallback is None:
-                continue
-            try:
-                _run([*install, str(fallback)], check=True)
-                _run(combined_probe, check=True)
-                if fallback == gpu_wheel:
-                    marker.write_text('vulkan\n', encoding='utf-8')
-                break
-            except subprocess.CalledProcessError:
-                if fallback == wheel:
-                    raise
-        else:
-            raise
+    verify_runtime(python, runtime, root)
     (runtime / '.smartai-deps-ready').write_text(fingerprint(root)+'\n', encoding='utf-8')
 
 
@@ -257,6 +320,7 @@ def ensure_runtime(root):
     private = private_root() / 'runtimes' / (platform.system()+'-'+platform.machine()+'-'+fingerprint(root)[:20])
     with setup_lock(private.parent / (private.name+'.lock')):
         if ready(private, root):
+            retry_cuda(private, root)
             return private
         if not python_path(private).exists():
             temporary = private.with_name(private.name+'.installing')

@@ -13,13 +13,11 @@ import zipfile
 TARGETS = ('Linux-x86_64', 'Windows-x86_64', 'macOS-arm64')
 INSTALLER = 'Install-SmartAI-macOS-Full.zip'
 INSTALLER_COMMAND = 'Install-SmartAI-macOS-Full.command'
-LINUX_DOWNLOADER = 'Download-SmartAI-Linux.sh'
-WINDOWS_DOWNLOADER = 'Download-SmartAI-Windows.ps1'
 MAX_RELEASE_ASSETS = 64
 HASH = re.compile(r'^[a-f0-9]{64}$')
 
 
-def file_record(path, *, combined=None):
+def file_record(path):
     path = Path(path)
     h = hashlib.sha256()
     size = 0
@@ -27,8 +25,6 @@ def file_record(path, *, combined=None):
         for block in iter(lambda: source.read(8 * 1024 * 1024), b''):
             h.update(block)
             size += len(block)
-            if combined is not None:
-                combined.update(block)
     return {'name': path.name, 'size': size, 'sha256': h.hexdigest()}
 
 
@@ -103,19 +99,29 @@ def normalize_targets(targets):
     return targets
 
 
-def verify(root, commit, *, include_installer=False, require_cuda=False, targets=TARGETS):
-    return _verify(root, commit, include_installer=include_installer,
-                   require_cuda=require_cuda, targets=targets)
+def verify_cuda_addon(root, target, row, *, repository=None, tag=None):
+    """Both packages must name exactly the NVIDIA add-on published beside them."""
+    prefix = 'SmartAI-Linux/SmartAI.AppDir/usr/bin/' if target.startswith('Linux') else 'SmartAI-Windows/'
+    release = (re.escape(f'https://github.com/{repository}/releases/download/{tag}/') if tag
+               else r'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/download/v[A-Za-z0-9_.+-]+/')
+    for label in ('portable', 'Setup'):
+        with zipfile.ZipFile(root / f'SmartAI-{target}-{label}.zip') as archive:
+            record = json.loads(archive.read(prefix + 'cuda-addon.json'))
+        if (record.get('target') != target or {key: record.get(key) for key in row} != row
+                or not re.fullmatch(release + re.escape(row['name']), str(record.get('url')))):
+            raise RuntimeError(f'The {label} package names a different NVIDIA add-on: {target}')
 
 
-def _verify(root, commit, *, include_installer=False, require_cuda=False,
-            targets=TARGETS, rewrite_helpers=None):
+def verify(root, commit, *, include_installer=False, require_cuda=False, targets=TARGETS,
+           repository=None, tag=None):
+    """Check every download against its receipt. ``tag`` also pins the add-on links."""
+    if tag is not None and not re.fullmatch(r'v[0-9][A-Za-z0-9_.+-]*', tag):
+        raise ValueError('A fixed release tag is required')
     root = Path(root)
     targets = normalize_targets(targets)
     if include_installer and 'macOS-arm64' not in targets:
         raise ValueError('Mac installer requires the macOS-arm64 target')
     expected = []
-    rewrites = []
     for target in targets:
         receipt_path = root / f'SmartAI-{target}.receipt.json'
         if not receipt_path.is_file() or receipt_path.is_symlink():
@@ -147,13 +153,8 @@ def _verify(root, commit, *, include_installer=False, require_cuda=False,
         portable = f'SmartAI-{target}-portable.zip'
         setup = f'SmartAI-{target}-Setup.zip'
         optional = optional_asset_names(record, target, commit)
-        allowed = {portable, setup, *optional}
-        downloader = LINUX_DOWNLOADER if target.startswith('Linux') else WINDOWS_DOWNLOADER if target.startswith('Windows') else None
-        if downloader:
-            setup_downloader = downloader.replace(".sh","-Setup.sh") if downloader.endswith(".sh") else downloader.replace(".ps1","-Setup.ps1")
-            allowed.update({portable + ".parts.json", setup + ".parts.json", downloader, setup_downloader})
-        else:
-            setup_downloader = None
+        addon = None if target.startswith('macOS') else f'SmartAI-{target}-NVIDIA.tar.xz'
+        allowed = {portable, setup, *optional} | ({addon} if addon else set())
         names = set()
         rows = {}
         for item in files:
@@ -163,8 +164,7 @@ def _verify(root, commit, *, include_installer=False, require_cuda=False,
             if (not isinstance(name, str) or Path(name).name != name or name in names
                     or '\\' in name or not HASH.fullmatch(str(item.get('sha256', '')))):
                 raise RuntimeError('Unsafe, duplicate or unverified package name')
-            is_part = downloader is not None and any(re.fullmatch(re.escape(archive) + r'\.part\d{3}', name) for archive in (portable,setup))
-            if name not in allowed and not is_part:
+            if name not in allowed:
                 raise RuntimeError('Unexpected release file: ' + name)
             names.add(name)
             path = root / name
@@ -174,73 +174,32 @@ def _verify(root, commit, *, include_installer=False, require_cuda=False,
                     or not 0 < item['size'] < 2 * 1024 ** 3 or path.stat().st_size != item['size']):
                 raise RuntimeError('Package size mismatch: ' + name)
             rows[name] = item
-            # Split parts are verified in manifest order below. Update both hashes
-            # in a single streaming read rather than reread gigabytes of parts.
-            if not is_part:
-                expected.append(_verify_file(path, item, strict=rewrite_helpers is not None))
+            expected.append(_verify_file(path, item))
         if not optional.issubset(names):
             raise RuntimeError("Optional package asset missing")
         if optional:
             verify_incremental_assets(root,record,target,commit)
         names -= optional
-        required=set()
-        split_helpers = []
-        for archive,helper in ((portable,downloader),(setup,setup_downloader)):
-            if archive in names:
-                required.add(archive)
-                continue
-            metadata=archive+'.parts.json'
-            if not helper or metadata not in names or (helper not in names and rewrite_helpers is None):
-                raise RuntimeError('Both portable and setup packages are required; split archive or automatic downloader is missing: '+target)
-            manifest=json.loads((root/metadata).read_text(encoding='utf-8'))
-            parts=manifest.get('parts')
-            if (manifest.get('archive')!=archive or not HASH.fullmatch(str(manifest.get('sha256','')))
-                    or not isinstance(parts,list) or not 1<=len(parts)<=100):
-                raise RuntimeError('Invalid split archive manifest: '+target)
-            digest=hashlib.sha256()
-            for index,part in enumerate(parts):
-                name=archive+f'.part{index:03d}'
-                if not isinstance(part,dict) or part.get('name')!=name or rows.get(name)!=part:
-                    raise RuntimeError('Incomplete or inconsistent split archive: '+target)
-                required.add(name)
-                expected.append(_verify_file(root/name, part, combined=digest,
-                                             strict=rewrite_helpers is not None))
-            if digest.hexdigest()!=manifest['sha256']:
-                raise RuntimeError('Complete split archive checksum mismatch: '+archive)
-            required.add(metadata)
-            if helper in names:
-                required.add(helper)
-            split_helpers.append((metadata, helper))
-        if names!=required:
-            raise RuntimeError('Split or unsplit package contains redundant files: '+target)
+        compiled = record.get('cuda_native_bundle') == 'compiled_and_hash_verified'
+        required = {portable, setup} | ({addon} if compiled else set())
+        if names != required:
+            raise RuntimeError('One portable, one Setup package and one NVIDIA add-on are required: ' + target)
+        if compiled:
+            verify_cuda_addon(root, target, rows[addon], repository=repository, tag=tag)
         expected.append(file_record(receipt_path))
-        if rewrite_helpers is not None and split_helpers:
-            rewrites.append((target, receipt_path, record, split_helpers))
     if include_installer:
         expected.append(verify_mac_installer(root, commit, expected))
     _verify_asset_set(root, expected)
-    if rewrite_helpers is not None:
-        # No original archive, part, helper or receipt is replaced before all
-        # original inputs have passed verification. Only rewritten small files
-        # need fresh records; large unchanged assets retain verified digests.
-        by_name = {row['name']: row for row in expected}
-        for target, receipt_path, record, split_helpers in rewrites:
-            for row in rewrite_helpers(root, target, receipt_path, record, split_helpers):
-                by_name[row['name']] = row
-        expected = list(by_name.values())
-        _verify_asset_set(root, expected)
     print('All portable/setup package receipts verified for', commit)
     return sorted(expected, key=lambda item: item['name'])
 
 
-def _verify_file(path, item, *, combined=None, strict=False):
-    actual = file_record(path, combined=combined) if combined is not None else file_record(path)
+def _verify_file(path, item):
+    actual = file_record(path)
     if actual['size'] != item['size']:
         raise RuntimeError('Package size mismatch: ' + path.name)
     if actual['sha256'] != item['sha256']:
         raise RuntimeError('Package hash mismatch: ' + path.name)
-    if strict and actual != item:
-        raise RuntimeError('Original package record mismatch: ' + path.name)
     return actual
 
 
@@ -280,7 +239,12 @@ if __name__ == '__main__':
     parser.add_argument('--manifest')
     parser.add_argument('--require-cuda', action='store_true')
     parser.add_argument('--target', action='append', choices=TARGETS)
+    parser.add_argument('--repository')
+    parser.add_argument('--tag')
     args = parser.parse_args()
-    assets = verify(args.root, args.commit, include_installer=args.include_installer, require_cuda=args.require_cuda, targets=args.target or TARGETS)
+    if bool(args.repository) != bool(args.tag):
+        parser.error('--repository and --tag go together')
+    assets = verify(args.root, args.commit, include_installer=args.include_installer, require_cuda=args.require_cuda,
+                    targets=args.target or TARGETS, repository=args.repository, tag=args.tag)
     if args.manifest:
         Path(args.manifest).write_text(json.dumps({'schema': 1, 'commit': args.commit, 'assets': assets}, indent=2) + '\n', encoding='utf-8')

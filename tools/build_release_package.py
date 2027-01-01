@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import lzma
 import os
 from pathlib import Path, PurePosixPath
 import platform
@@ -17,6 +18,14 @@ import zipfile
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
+
+# GitHub rejects release files of 2 GiB or more.
+RELEASE_FILE_LIMIT = 2 * 1024**3
+
+# One file per library: wheels can't hold symlinks, so each versioned alias
+# would be stored as another full copy.
+NATIVE_WHEEL_FLAGS = ('-DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF '
+                      '-DCMAKE_PLATFORM_NO_VERSIONED_SONAME=ON')
 
 BUILD_RECORD = '.smartai-build.json'
 _USER_PATHS = {
@@ -38,6 +47,12 @@ def release_identity():
     is_tag = os.environ.get('GITHUB_REF_TYPE') == 'tag' or ref.startswith('refs/tags/')
     return {'schema': 1, 'repository': 'Eabusham2/smart-ai-studio',
             'commit': commit.lower(), 'tag': name if is_tag and name.startswith('v') else 'latest'}
+
+
+def release_tag(identity):
+    """The versioned tag this build is published under; branch builds use the project version."""
+    from build_app import _project_version
+    return identity['tag'] if identity['tag'].startswith('v') else 'v' + _project_version()
 
 
 def write_build_record(code, app, target, package_kind, identity):
@@ -160,7 +175,7 @@ def fetch_runtime(target, destination):
 def archive_tree(source, destination, kind='zip'):
     source=Path(source);destination=Path(destination)
     if kind=='zip':
-        with zipfile.ZipFile(destination,'w',zipfile.ZIP_DEFLATED,compresslevel=4,allowZip64=True) as z:
+        with zipfile.ZipFile(destination,'w',zipfile.ZIP_DEFLATED,compresslevel=9,allowZip64=True) as z:
             for p in sorted(source.rglob('*')):
                 if p.is_file():z.write(p,source.name+'/'+str(p.relative_to(source)))
     else:
@@ -195,31 +210,6 @@ def archive_macos_app(app, destination, *, setup_home=None):
                   smoke_data_dir=Path(folder) / 'launch preferences')
         # Imports and startup must not modify the signed application resources.
         subprocess.run(verify, check=True)
-
-
-def split_large(path, limit=1_850_000_000):
-    path=Path(path)
-    if path.stat().st_size<=limit:return [path]
-    rows=[]
-    with path.open('rb') as src:
-        i=0
-        while True:
-            chunk=src.read(min(8*1024*1024,limit))
-            if not chunk:break
-            part=path.with_name(path.name+f'.part{i:03d}')
-            with part.open('wb') as out:
-                written=0
-                while chunk:
-                    out.write(chunk);written+=len(chunk)
-                    if written>=limit:break
-                    chunk=src.read(min(8*1024*1024,limit-written))
-            rows.append({'name':part.name,'size':part.stat().st_size,'sha256':sha(part)})
-            i+=1
-    manifest=path.with_name(path.name+'.parts.json')
-    full_hash=sha(path)
-    manifest.write_text(json.dumps({'archive':path.name,'sha256':full_hash,'parts':rows},indent=2)+'\n',encoding='utf-8')
-    path.unlink()
-    return [path.parent/r['name'] for r in rows]+[manifest]
 
 
 def portable_dependency_lock(frozen, native_version):
@@ -369,6 +359,164 @@ print('RESTORED_MLX_VIDEO_SMOKE passed; native code only, no pretrained model we
         subprocess.run([python, '-c', script], cwd=code, env=env, check=True, timeout=1800)
 
 
+def trim_python(base):
+    """Drop debug symbols and the extra interpreter copies a link-free tree holds."""
+    base = Path(base)
+    for path in list(base.rglob('*.pdb')):
+        path.unlink()
+    interpreter = base / 'bin/python3'
+    if interpreter.is_file():
+        real = interpreter.resolve()
+        if real != interpreter.absolute():
+            interpreter.unlink()
+            real.rename(interpreter)
+        for name in ('bin/python', 'bin/python3.11', 'lib/libpython3.11.so'):
+            (base / name).unlink(missing_ok=True)
+
+
+def trim_site_packages(runtime):
+    """Drop files only used to test these libraries or compile extensions against them."""
+    sites = [path for path in Path(runtime).rglob('site-packages') if path.is_dir()]
+    for site in sites:
+        for package in ('mpmath', 'networkx', 'numpy', 'pandas', 'pyarrow', 'scipy', 'sympy'):
+            for path in sorted((site / package).rglob('tests')):
+                if path.is_dir():
+                    shutil.rmtree(path)
+        if (site / 'torch/include').is_dir():
+            shutil.rmtree(site / 'torch/include')
+        for pattern in ('*.lib', '*.a'):
+            for path in (site / 'torch/lib').glob(pattern):
+                path.unlink()
+
+
+def single_file(path):
+    """Every download is one ordinary file. Outgrowing GitHub's limit fails the build."""
+    path = Path(path)
+    if path.stat().st_size >= RELEASE_FILE_LIMIT:
+        raise RuntimeError(f'{path.name} is {path.stat().st_size} bytes; release files must stay below 2 GiB')
+    return path
+
+
+def slim_native_wheel(directory, *, stored=False):
+    """Keep one copy of each library in a llama-cpp-python wheel.
+
+    The upstream build installs every library twice: in llama_cpp/lib, which the
+    package loads, and again beside its headers in lib/ or lib64/, bin/ and include/.
+    ``stored`` leaves compression to the stronger archive around the wheel.
+    """
+    wheels = list(Path(directory).glob('llama_cpp_python-*.whl'))
+    if len(wheels) != 1:
+        raise RuntimeError('Expected one native wheel in ' + str(directory))
+    wheel = wheels[0]
+
+    def used(name):
+        return name.split('/')[0] not in {'lib', 'lib64', 'bin', 'include'}
+
+    slim = wheel.with_suffix('.slim')
+    with zipfile.ZipFile(wheel) as source:
+        kept = {PurePosixPath(name).name for name in source.namelist() if name.startswith('llama_cpp/lib/')}
+        for item in source.infolist():
+            name = PurePosixPath(item.filename).name
+            if (not used(item.filename) and re.fullmatch(r'(lib)?(llama|mtmd|ggml(-[a-z0-9]+)*)\.(so|dll)', name)
+                    and name not in kept):
+                raise RuntimeError(name + ' is missing from llama_cpp/lib')
+        method = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
+        with zipfile.ZipFile(slim, 'w', method, compresslevel=None if stored else 9) as output:
+            for item in source.infolist():
+                if item.is_dir() or not used(item.filename):
+                    continue
+                data = source.read(item)
+                if item.filename.endswith('.dist-info/RECORD'):
+                    data = ''.join(line for line in data.decode().splitlines(keepends=True) if used(line)).encode()
+                entry = zipfile.ZipInfo(item.filename, (1980, 1, 1, 0, 0, 0))
+                entry.external_attr = item.external_attr
+                output.writestr(entry, data, method, None if stored else 9)
+    slim.replace(wheel)
+    return wheel
+
+
+def link_cuda_addon(code, target, row, identity):
+    """Point a package whose add-on is unchanged at this release's copy of it."""
+    import cuda_addon
+    record = cuda_addon.read_record(code)
+    if record is None or {key: record[key] for key in row} != row:
+        raise ValueError('The package does not match its NVIDIA add-on')
+    record['url'] = cuda_addon.release_url(release_tag(identity), target)
+    (Path(code) / cuda_addon.RECORD).write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
+
+
+def build_cuda_addon(code, target, output, work, identity):
+    """Move every CUDA component out of the app and into the add-on it downloads.
+
+    The installed result is then rebuilt through the same code users run and
+    verified file by file, so a release can't name an add-on it can't install.
+    """
+    import cuda_addon
+    from accelerator_runtime import _verified_cuda_library_dir
+    staging, downloads = work / 'nvidia', work / 'nvidia-downloads'
+    downloads.mkdir()
+    for name in cuda_addon.COMPONENTS:
+        destination = staging / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(code / name), str(destination))
+    libraries = staging / 'runtime/cuda'
+    probe = libraries / ('bin/cudart64_12.dll' if target.startswith('Windows') else 'lib64/libcudart.so.12')
+    toolkit = sha(probe)
+    shutil.rmtree(libraries)
+    cuda_addon.add_libraries(target, staging, downloads)
+    if sha(probe) != toolkit:
+        raise RuntimeError('cuda_addon.LIBRARIES does not match the CUDA toolkit that built these workers')
+    provided = sorted(name for library in cuda_addon.LIBRARIES[target] for name in library['members'].values())
+    (libraries / 'manifest.json').write_text(json.dumps({
+        'schema': 1, 'files': {name: sha(libraries / name) for name in provided},
+        'license': 'https://docs.nvidia.com/cuda/eula/index.html'}, indent=2) + '\n', encoding='utf-8')
+    verify_cuda_package(staging)
+    archive = output / cuda_addon.archive_name(target)
+    files = sorted(path for path in staging.rglob('*') if path.is_file())
+    fetched = {libraries / name for name in provided}
+    # A fixed order and no timestamps: unchanged components keep the same hash,
+    # so installed copies are reused across app updates.
+    filters = [{'id': lzma.FILTER_LZMA2, 'preset': 6, 'dict_size': 64 * 1024**2}]
+    with lzma.open(archive, 'wb', format=lzma.FORMAT_XZ, filters=filters) as stream, \
+            tarfile.open(fileobj=stream, mode='w|', format=tarfile.PAX_FORMAT) as tar:
+        for path in files:
+            if path in fetched:
+                continue
+            entry = tarfile.TarInfo(path.relative_to(staging).as_posix())
+            entry.size = path.stat().st_size
+            entry.mode = 0o755 if path.stat().st_mode & 0o100 else 0o644
+            with path.open('rb') as source:
+                tar.addfile(entry, source)
+    single_file(archive)
+    record = {'schema': 1, 'target': target, 'name': archive.name,
+              'url': cuda_addon.release_url(release_tag(identity), target),
+              'size': archive.stat().st_size, 'sha256': sha(archive),
+              'unpacked': sum(path.stat().st_size for path in files)}
+    (code / cuda_addon.RECORD).write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
+    shutil.rmtree(staging)
+    home = work / 'nvidia setup home'
+    previous = os.environ.get('SMARTAI_SETUP_HOME')
+    os.environ['SMARTAI_SETUP_HOME'] = str(home)
+    try:
+        # The wheels were verified above; reuse them instead of downloading twice.
+        ready = Path(str(cuda_addon.location(code)) + '.download')
+        ready.parent.mkdir(parents=True)
+        shutil.move(str(downloads), str(ready))
+        installed = cuda_addon.install(code, archive=archive)
+        verify_cuda_package(installed)
+        if _verified_cuda_library_dir(str(code)).parents[2] != installed:
+            raise RuntimeError('The packaged app does not find its installed NVIDIA add-on')
+    finally:
+        if previous is None:
+            os.environ.pop('SMARTAI_SETUP_HOME')
+        else:
+            os.environ['SMARTAI_SETUP_HOME'] = previous
+        shutil.rmtree(home, ignore_errors=True)
+        _verified_cuda_library_dir.cache_clear()
+    print('NVIDIA_ADDON_VERIFIED', target, record['size'], record['sha256'], flush=True)
+    return archive
+
+
 def record_native_wheel(directory, *, cuda=False):
     directory = Path(directory)
     wheels = list(directory.glob('llama_cpp_python-*.whl'))
@@ -402,13 +550,15 @@ def build_cuda_wheelhouses(target, output):
                         '--only-binary=:all:', '--extra-index-url',
                         'https://abetlen.github.io/llama-cpp-python/whl/cpu',
                         '--dest', str(cpu), 'llama-cpp-python>=0.3.0'], check=True)
+        slim_native_wheel(cpu)
         version = record_native_wheel(cpu).name.split('-')[1]
         if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)+', version):
             raise RuntimeError('Unexpected CPU wheel version: ' + version)
-        env = dict(os.environ, CMAKE_ARGS='-DGGML_CUDA=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF')
+        env = dict(os.environ, CMAKE_ARGS='-DGGML_CUDA=ON ' + NATIVE_WHEEL_FLAGS)
         subprocess.run([python, '-m', 'pip', 'wheel', '--no-cache-dir', '--no-deps',
                         '--no-binary=llama-cpp-python', '--wheel-dir', str(cuda),
                         'llama-cpp-python==' + version], env=env, check=True)
+        slim_native_wheel(cuda, stored=True)
         if record_native_wheel(cuda, cuda=True).name.split('-')[1] != version:
             raise RuntimeError('CUDA wheel does not match CPU version')
     print('CUDA_WHEELHOUSES_VERIFIED', target, version, flush=True)
@@ -505,7 +655,6 @@ def package(target, output, *, prepare_only=False):
     from tools.bundled_native import embed_native_runtime
     from tools.bundled_recurrent_depth import embed_recurrent_depth
     from tools.bundled_recurrent_media import embed_recurrent_media
-    from tools.portable_download import write_linux_downloader, write_windows_downloader
     import build_app
     if target!=target_name():raise RuntimeError('Packages must be built on their matching native OS/architecture')
     identity = release_identity()
@@ -514,6 +663,8 @@ def package(target, output, *, prepare_only=False):
     if build.exists():shutil.rmtree(build)
     build.mkdir()
     base=fetch_runtime(target,build/'base')
+    if not target.startswith('macOS'):
+        trim_python(base)
     # All packages contain the verified private Python runtime.
     os.environ['SMARTAI_EMBEDDED_RUNTIME']=str(base)
     os.environ['SMARTAI_PACKAGE_ASSEMBLY_ONLY']='1'
@@ -593,7 +744,7 @@ def package(target, output, *, prepare_only=False):
         for directory, gpu in variants:
             directory.mkdir()
             if gpu:
-                env = dict(os.environ, CMAKE_ARGS='-DGGML_' + gpu.upper() + '=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF')
+                env = dict(os.environ, CMAKE_ARGS='-DGGML_' + gpu.upper() + '=ON ' + NATIVE_WHEEL_FLAGS)
                 cmd = [str(python_path(runtime)), '-m', 'pip', 'wheel', '--no-cache-dir',
                        '--no-deps', '--no-binary=llama-cpp-python', '--wheel-dir', str(directory),
                        'llama-cpp-python==' + native_version]
@@ -604,6 +755,7 @@ def package(target, output, *, prepare_only=False):
                        'https://abetlen.github.io/llama-cpp-python/whl/cpu',
                        '--dest', str(directory), 'llama-cpp-python==' + native_version]
             subprocess.run(cmd, env=env, check=True)
+            slim_native_wheel(directory, stored=gpu == 'cuda')
             record_native_wheel(directory, cuda=gpu == 'cuda')
     lock=portable_dependency_lock(lock, native_version)
     (code/'requirements.lock.txt').write_text(lock,encoding='utf-8')
@@ -619,14 +771,14 @@ def package(target, output, *, prepare_only=False):
     code=app/'Contents/Resources/app' if target.startswith('macOS') else app/'SmartAI.AppDir/usr/bin' if target.startswith('Linux') else app
     if target.startswith('macOS'):
         (code / '.smartai-full-install-commit').write_text(identity['commit'] + '\n', encoding='utf-8')
+    cuda_compiled = non_macos and os.getenv("SMARTAI_REQUIRE_CUDA_BUILD") == "1"
+    files = [build_cuda_addon(code, target, output, build, identity)] if cuda_compiled else []
+    trim_site_packages(code / 'runtime/python')
     write_build_record(code, app, target, 'portable', identity)
     portable_smoke_data = build / 'portable launch preferences'
     smoke_app(code, smoke_data_dir=portable_smoke_data)
     smoke_app(code, smoke_data_dir=portable_smoke_data, launch=2)
     smoke_recurrent_depth(code)
-    cuda_compiled = non_macos and os.getenv("SMARTAI_REQUIRE_CUDA_BUILD") == "1"
-    if cuda_compiled:
-        verify_cuda_package(code)
     smoke_bonsai_runtime(code, build / 'bonsai-runtime-smoke')
     if target.startswith('macOS'):
         smoke_bonsai_image_runtime(code, build / 'bonsai-image-runtime-smoke')
@@ -638,15 +790,7 @@ def package(target, output, *, prepare_only=False):
         archive_macos_app(app, portable)
     else:
         archive_tree(app,portable)
-    files=split_large(portable)
-    if target.startswith('Linux') and not portable.exists():
-        files.append(write_linux_downloader(
-            portable.with_name(portable.name+'.parts.json'), output,
-            repository=identity['repository'], tag=identity['tag']))
-    if target.startswith('Windows') and not portable.exists():
-        files.append(write_windows_downloader(
-            portable.with_name(portable.name+'.parts.json'), output,
-            repository=identity['repository'], tag=identity['tag']))
+    files.append(single_file(portable))
     # Setup is the same app and pinned Python, with packages installed on demand
     # into a user-owned directory, never into /Applications or system Python.
     shutil.rmtree(code/'runtime/python');shutil.copytree(base,code/'runtime/python',symlinks=False)
@@ -675,7 +819,7 @@ def package(target, output, *, prepare_only=False):
     finally:
         if setup_home.exists():
             shutil.rmtree(setup_home)
-    files+=split_large(setup)
+    files.append(single_file(setup))
     receipt={'schema':1,'target':target,'commit':identity['commit'],
              'model_inference_run':False,'gui_smoke':'passed','setup_smoke':'passed',
              'relaunch_smoke':'passed',

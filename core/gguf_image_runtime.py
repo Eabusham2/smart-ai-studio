@@ -316,7 +316,8 @@ def ensure_sd_cpp_runtime(*, progress_callback=None, cancel_event=None, force_pr
     directory = Path(explicit) if explicit else default / "gguf-media"
     accelerator = default / "gguf-media-gpu"
     from accelerator_runtime import native_gpu_candidates
-    cuda = default / "gguf-media-cuda"
+    from cuda_addon import location
+    cuda = location(default.parent) / "runtime/gguf-media-cuda"
     candidates = [directory] if explicit else native_gpu_candidates(cuda, accelerator, directory)
     gpu_candidates = {cuda, accelerator}
     for root in candidates:

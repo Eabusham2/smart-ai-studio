@@ -1,5 +1,6 @@
 from pathlib import Path
 import subprocess
+import json
 import pytest
 from tools.fast_package import code_changes, overlay_code
 
@@ -151,12 +152,11 @@ def test_xe_only_compiler_input_equivalence_does_not_ignore_unknown_changes():
     assert media_fingerprint(media) != unaffected_media_fingerprint(media)
 
 
-@pytest.mark.parametrize('split,force_zip64',[(False,False),(True,False),(False,True)])
-def test_reuse_zip_members_preserves_actual_tree_and_compressed_bytes(tmp_path,monkeypatch,capsys,split,force_zip64):
+@pytest.mark.parametrize('force_zip64',[False,True])
+def test_reuse_zip_members_preserves_actual_tree_and_compressed_bytes(tmp_path,monkeypatch,capsys,force_zip64):
     import struct,zipfile
     from tools import build_release_package as builder
     from tools.fast_package import _extract,_archive_reusing_members
-    from tools.build_incremental_packages import archive_reader
     target='Linux-x86_64'
     if force_zip64:monkeypatch.setattr(zipfile,'ZIP64_LIMIT',2048)
     root=tmp_path/'original'/'SmartAI-Linux';root.mkdir(parents=True)
@@ -166,7 +166,6 @@ def test_reuse_zip_members_preserves_actual_tree_and_compressed_bytes(tmp_path,m
     (root/'removed.py').write_text('remove')
     (root/'é.py').write_text('unicode')
     base=tmp_path/'base.zip';builder.archive_tree(root,base)
-    if split:builder.split_large(base,limit=200)
     def compressed(archive,name):
         info=archive.getinfo(name);archive.fp.seek(info.header_offset)
         header=archive.fp.read(30);sizes=struct.unpack('<4s5H3I2H',header)[-2:]
@@ -180,7 +179,7 @@ def test_reuse_zip_members_preserves_actual_tree_and_compressed_bytes(tmp_path,m
     out=tmp_path/'out.zip'
     _archive_reusing_members(staged,out,base,digests,target)
     assert 'ZIP_MEMBER_REUSE Linux-x86_64: 2 unchanged, 2 new/changed' in capsys.readouterr().out
-    with archive_reader(base) as old,zipfile.ZipFile(out) as new:
+    with zipfile.ZipFile(base) as old,zipfile.ZipFile(out) as new:
         assert new.testzip() is None
         assert set(new.namelist())=={'SmartAI-Linux/'+p.name for p in staged.iterdir()}
         for p in staged.iterdir():assert new.read('SmartAI-Linux/'+p.name)==p.read_bytes()
@@ -190,13 +189,14 @@ def test_reuse_zip_members_preserves_actual_tree_and_compressed_bytes(tmp_path,m
         assert new.read('SmartAI-Linux/é.py')==b'unicode'
 
 
-@pytest.mark.parametrize('length',[8,9,16,17,128])
-def test_single_pass_split_matches_canonical_parts_and_manifest(tmp_path,length):
+def test_unchanged_addon_is_relinked_to_the_new_release(tmp_path,monkeypatch):
+    import cuda_addon
     from tools import build_release_package as builder
-    from tools.fast_package import _split_archive_once
-    a=tmp_path/'normal';a.mkdir();b=tmp_path/'fast';b.mkdir()
-    data=bytes(range(length));(a/'test.zip').write_bytes(data);(b/'test.zip').write_bytes(data)
-    old=builder.split_large(a/'test.zip',limit=8)
-    new=_split_archive_once(b/'test.zip',limit=8)
-    assert [p.name for p in old]==[p.name for p in new]
-    assert [p.read_bytes() for p in old]==[p.read_bytes() for p in new]
+    target='Windows-x86_64';name=cuda_addon.archive_name(target)
+    row={'name':name,'size':10,'sha256':'c'*64}
+    record={'schema':1,'target':target,'unpacked':20,'url':cuda_addon.release_url('v1.0.0',target),**row}
+    (tmp_path/cuda_addon.RECORD).write_text(json.dumps(record))
+    builder.link_cuda_addon(tmp_path,target,row,{'tag':'v1.0.1'})
+    assert cuda_addon.read_record(tmp_path)=={**record,'url':cuda_addon.release_url('v1.0.1',target)}
+    with pytest.raises(ValueError,match='does not match'):
+        builder.link_cuda_addon(tmp_path,target,{**row,'sha256':'d'*64},{'tag':'v1.0.1'})

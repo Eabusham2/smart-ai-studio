@@ -101,7 +101,7 @@ def test_mac_launcher_uses_installed_environment_and_preserves_paths_and_argumen
 def test_embedded_mac_bundle_builds_native_launcher_with_the_pinned_runtime_headers(tmp_path, monkeypatch):
     source = tmp_path / "source with spaces"
     source.mkdir()
-    for name in ("app_gui.py", "requirements.txt", "bootstrap_runtime.py", "package_smoke.py"):
+    for name in ("app_gui.py", "requirements.txt", "bootstrap_runtime.py", "cuda_addon.py", "package_smoke.py"):
         (source / name).write_text("# fixture " + name)
     runtime = tmp_path / "pinned runtime"
     header = runtime / "include/python3.11/Python.h"

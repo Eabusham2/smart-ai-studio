@@ -6,6 +6,25 @@ or CPU builds. Only NVIDIA-compatible machines choose the CUDA variants.
 The current application does not require users to install a compiler for
 these packaged routes. The NVIDIA graphics/compute driver remains a prerequisite.
 
+## How the components are installed
+
+The app packages contain no CUDA files. Each one names a single add-on,
+`SmartAI-<platform>-NVIDIA.tar.xz`, from its own release by size and SHA-256. On
+the first launch with a working NVIDIA driver, the app:
+
+1. downloads that add-on, which holds the CUDA workers and the CUDA text runtime;
+2. downloads CUDA 12.8.1's `cublas`, `cublasLt` and `cudart` libraries from
+   NVIDIA's own packages on PyPI;
+3. installs the CUDA build of PyTorch;
+4. verifies every file and keeps the result in the app's private data folder,
+   under `accelerators`.
+
+An interrupted download resumes. The folder appears only once it is complete, and
+an app update that leaves the components unchanged reuses it. If the download
+fails, the app starts on Vulkan or the CPU and tries again on the next launch.
+
+## Coverage
+
 | Path | NVIDIA route |
 | --- | --- |
 | Stock llama-cpp-python GGUF text, vision, prompt, API | verified CUDA wheel first, then Vulkan, then CPU |
@@ -14,12 +33,12 @@ these packaged routes. The NVIDIA graphics/compute driver remains a prerequisite
 | Native stable-diffusion.cpp GGUF image generation/editing and Wan video | separate CUDA build, hardware-probed at runtime, Vulkan/CPU fallback |
 | Pro recurrent-depth text (GGUF/Prism/Strata) | separate CUDA workers; Vulkan/CPU fallback |
 | Pro recurrent-depth native diffusion | separate CUDA denoiser worker, same recurrent graph |
-| Torch inference (text/image/video/audio), context/fast-weight/adapter learning | official CUDA Torch distribution, real forward/backward probe; CUDA 12.8 preferred on appropriate drivers, compatible older channel available |
+| Torch inference (text/image/video/audio), context/fast-weight/adapter learning | official CUDA Torch distribution, real forward/backward probe; CUDA 13.2 on driver 580 or newer |
 | MLX/TensorFold | platform-supported CUDA implementation and existing native hardware checks |
 | Stable Audio isolated runtime | existing CUDA wheel/device probe |
 
-A single SHA-256-verified redistributable library directory supports the
-new compiled native routes. It contains no NVIDIA driver, compiler or
+A single SHA-256-verified library directory supports the
+compiled native routes. It contains no NVIDIA driver, compiler or
 model weights. CUDA device selection respects a hidden CUDA device list.
 For an explicit wheel or runtime supplied by the user, that choice takes
 precedence. NVIDIA detection does not alter Intel SYCL Bonsai defaults or

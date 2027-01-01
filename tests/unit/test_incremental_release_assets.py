@@ -2,7 +2,7 @@ import json
 import zipfile
 from pathlib import Path
 import pytest
-from tools.build_incremental_packages import archive_reader, archive_inventory, emit_incremental_assets
+from tools.build_incremental_packages import archive_inventory, emit_incremental_assets
 from tools.verify_release_packages import file_record
 from core.package_delta import reconstruct
 
@@ -41,16 +41,6 @@ def test_inventory_and_incremental_assets_keep_original_downloads(tmp_path):
     reconstruct(new/patch['name'],tmp_path/'installed/SmartAI-Windows',tmp_path/'staged',TARGET,'portable',OLD,NEW)
     assert (tmp_path/'staged/app.py').read_bytes()==b'new'
 
-def test_split_archive_inventory_without_rejoining_on_disk(tmp_path):
-    from tools.build_release_package import split_large
-    package(tmp_path/'new',NEW,b'new')
-    root=tmp_path/'new'
-    archive=root/f'SmartAI-{TARGET}-portable.zip'
-    expected=archive_inventory(archive,TARGET,'portable',NEW)
-    split_large(archive,limit=1000)
-    assert not archive.exists()
-    assert archive_inventory(archive,TARGET,'portable',NEW)==expected
-
 def test_invalid_base_inventory_cannot_emit_delta(tmp_path):
     base=tmp_path/'base';new=tmp_path/'new'
     package(base,OLD,b'old');emit_incremental_assets(base,TARGET,OLD)
@@ -64,7 +54,7 @@ def test_invalid_base_inventory_cannot_emit_delta(tmp_path):
 
 def _prepared_fast_fixture(tmp_path):
     import hashlib
-    from tools.fast_package import _extract,_archive_reusing_members,_split_archive_once,write_inventory_cache
+    from tools.fast_package import _extract,_archive_reusing_members,write_inventory_cache
     from tools.build_release_package import archive_tree
     root=tmp_path/'release';root.mkdir();previous=tmp_path/'previous';previous.mkdir()
     source=tmp_path/'original'/'SmartAI-Windows';source.mkdir(parents=True)
@@ -81,8 +71,7 @@ def _prepared_fast_fixture(tmp_path):
         (app/'removed.py').unlink()
         inventories[kind]=_archive_reusing_members(app,root/name,previous/name,digests,TARGET)
         actual[kind]=archive_inventory(root/name,TARGET,kind,NEW)
-        if kind=='portable':outputs+=_split_archive_once(root/name,limit=1000)
-        else:outputs.append(root/name)
+        outputs.append(root/name)
     receipt=root/f'SmartAI-{TARGET}.receipt.json'
     receipt.write_text(json.dumps(dict(schema=1,target=TARGET,commit=NEW,files=[file_record(p) for p in outputs])))
     cache=tmp_path/'cache';write_inventory_cache(cache,receipt,TARGET,NEW,inventories)

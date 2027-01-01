@@ -14,7 +14,8 @@ def ensure_runtime(cancel_event=None):
     directory = Path(explicit) if explicit else root / "recurrent-media"
     gpu = root / "recurrent-media-gpu"
     from accelerator_runtime import native_gpu_candidates
-    cuda = root / "recurrent-media-cuda"
+    from cuda_addon import location
+    cuda = location(root.parents[1]) / "runtime/native/recurrent-media-cuda"
     for candidate in ([directory] if explicit else native_gpu_candidates(cuda, gpu, directory)):
         exe = validate_worker(candidate, probe=False)
         try:

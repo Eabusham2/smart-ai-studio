@@ -1,7 +1,8 @@
 """Reassemble an exact previous verified native package after code-only edits.
 
 The normal native compiler and package pipeline is the fallback. No existing
-package is modified, and all relocated launch and CUDA checks still execute.
+package is modified, and all relocated launch checks still execute. The NVIDIA
+add-on is carried over byte for byte and only its download link is updated.
 """
 from __future__ import annotations
 import argparse
@@ -21,8 +22,8 @@ import time
 import zipfile
 
 from tools import build_release_package as builder
-from tools.build_incremental_packages import archive_reader, ROOT_NAMES, delta
-from tools.portable_download import write_linux_downloader, write_windows_downloader
+import cuda_addon
+from tools.build_incremental_packages import ROOT_NAMES, delta
 from tools.verify_release_packages import file_record
 from tools.ci_reuse_contract import media_fingerprint, package_recipe_fingerprint
 
@@ -37,7 +38,6 @@ NATIVE_FILES={'core/native_exactness.py','core/prism_speculative_engine.py',
 # These are release assembly/verification scripts, not files in the packaged
 # application's dependency tree. The current versions execute after overlay.
 RELEASE_ONLY={'tools/build_incremental_packages.py','tools/fast_package.py',
-              'tools/portable_download.py','tools/prepare_release_helpers.py',
               'tools/render_release_notes.py','tools/run_ci_tests.py',
               'tools/verify_release_packages.py','tools/ci_reuse_contract.py','tools/direct_release_upload.py'}
 
@@ -126,29 +126,25 @@ def _verified_base(root,target,commit):
         if record.get('macos_archive_signature')!='passed':raise ValueError('Previous Mac signature unverified')
     elif record.get('cuda_native_bundle')!='compiled_and_hash_verified':
         raise ValueError('Previous CUDA bundle unverified')
-    seen=set();verified_records={}
+    seen=set()
     for row in record['files']:
         name=row['name']
         if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9_.-]+',name) or name in ('.','..') or name in seen:raise ValueError('Unsafe prior receipt')
         seen.add(name)
         path=root/name
         if path.is_symlink() or not path.is_file() or file_record(path)!=row:raise ValueError('Previous package digest mismatch')
-        verified_records[name]=row
     for label in ('portable','Setup'):
         name=f'SmartAI-{target}-{label}.zip'
-        if name not in seen:
-            if name+'.parts.json' not in seen:raise ValueError('Previous package missing')
-            manifest=json.loads((root/(name+'.parts.json')).read_text())
-            if manifest.get('archive')!=name or not manifest.get('parts'):raise ValueError('Previous split package malformed')
-            for index,row in enumerate(manifest['parts']):
-                if row['name']!=name+f'.part{index:03d}' or verified_records.get(row['name'])!=row:raise ValueError('Previous split part mismatch')
+        if name not in seen:raise ValueError('Previous package missing')
+    if not target.startswith('macOS') and cuda_addon.archive_name(target) not in seen:
+        raise ValueError('Previous NVIDIA add-on missing')
     return record
 
 
 def _extract(archive_path,root,target,*,digests=None):
     name=ROOT_NAMES[target];prefix=name+'/'
     root=Path(root)
-    with archive_reader(archive_path) as archive:
+    with zipfile.ZipFile(archive_path) as archive:
         seen=set();total=0
         for info in archive.infolist():
             if info.is_dir():continue
@@ -219,7 +215,7 @@ def _archive_reusing_members(app, destination, base_archive, original_digests, t
     files={};crcs={}
     started=time.monotonic()
     try:
-        with archive_reader(base_archive) as previous, zipfile.ZipFile(destination,'x',zipfile.ZIP_DEFLATED,compresslevel=4,allowZip64=True) as output:
+        with zipfile.ZipFile(base_archive) as previous, zipfile.ZipFile(destination,'x',zipfile.ZIP_DEFLATED,compresslevel=9,allowZip64=True) as output:
             for path in sorted(app.rglob('*')):
                 if path.is_symlink():raise ValueError('Unexpected link in staged package')
                 if not path.is_file():continue
@@ -252,32 +248,6 @@ def _archive_reusing_members(app, destination, base_archive, original_digests, t
         print(f'ZIP_MEMBER_REUSE_FALLBACK {target}: {type(exc).__name__}: {exc}',flush=True)
         builder.archive_tree(app,destination)
         return None
-
-
-def _split_archive_once(path, limit=1_850_000_000):
-    """Keep the canonical split format; hash while streaming instead of rereading."""
-    path=Path(path)
-    if path.stat().st_size<=limit:return [path]
-    rows=[];full=hashlib.sha256()
-    with path.open('rb') as source:
-        index=0
-        while True:
-            block=source.read(min(8*1024*1024,limit))
-            if not block:break
-            part=path.with_name(path.name+f'.part{index:03d}')
-            digest=hashlib.sha256();written=0
-            with part.open('xb') as output:
-                while block:
-                    output.write(block);digest.update(block);full.update(block);written+=len(block)
-                    if written>=limit:break
-                    block=source.read(min(8*1024*1024,limit-written))
-            rows.append({'name':part.name,'size':written,'sha256':digest.hexdigest()})
-            index+=1
-    manifest=path.with_name(path.name+'.parts.json')
-    with manifest.open('x',encoding='utf-8') as output:
-        output.write(json.dumps({'archive':path.name,'sha256':full.hexdigest(),'parts':rows},indent=2)+'\n')
-    path.unlink()
-    return [path.parent/row['name'] for row in rows]+[manifest]
 
 
 def _archive_verified_mac(app, destination, base_archive, original_digests, target, *, setup_home=None):
@@ -327,10 +297,14 @@ def fast_package(target,base,base_commit,output,*,inventory_cache=None):
     changes=code_changes(ROOT,base_commit,identity['commit'])
     receipt=_verified_base(base,target,base_commit)
     output=Path(output).resolve();output.mkdir(parents=True,exist_ok=False)
-    outputs=[];inventories={}
+    outputs=[];inventories={};addon=None
     try:
         with tempfile.TemporaryDirectory(prefix='smartai-reuse-',dir=output.parent) as temp:
             work=Path(temp)
+            if not target.startswith('macOS'):
+                addon=output/cuda_addon.archive_name(target)
+                shutil.copy2(Path(base)/addon.name,addon)
+                outputs.append(addon);addon=file_record(addon)
             for kind,label in [('portable','portable'),('setup','Setup')]:
                 name=f'SmartAI-{target}-{label}.zip'
                 folder=work/('relocated '+kind);folder.mkdir()
@@ -344,6 +318,7 @@ def fast_package(target,base,base_commit,output,*,inventory_cache=None):
                 if original.get('commit')!=base_commit or original.get('target')!=target or original.get('package_kind')!=kind:
                     raise ValueError('Previous embedded identity mismatch')
                 overlay_code(ROOT,code,changes)
+                if addon:builder.link_cuda_addon(code,target,addon,identity)
                 if target.startswith('macOS'):
                     plist=app/'Contents/Info.plist'
                     # Preserve all existing launcher keys, update version only.
@@ -359,7 +334,6 @@ def fast_package(target,base,base_commit,output,*,inventory_cache=None):
                     if (code/'runtime/python/.smartai-deps-ready').read_text().strip()!=fingerprint(code):raise ValueError('Dependency fingerprint changed')
                     builder.smoke_app(code,smoke_data_dir=smoke_data);builder.smoke_app(code,smoke_data_dir=smoke_data,launch=2)
                     builder.smoke_recurrent_depth(code)
-                    if not target.startswith('macOS'):builder.verify_cuda_package(code)
                     builder.smoke_bonsai_runtime(code,work/'bonsai-runtime-smoke')
                     if target.startswith('macOS'):builder.smoke_bonsai_image_runtime(code,work/'bonsai-image-runtime-smoke')
                     builder.smoke_restored_media_runtimes(code,work/'restored-media-runtime-smoke',apple_silicon=target.startswith('macOS'))
@@ -376,12 +350,7 @@ def fast_package(target,base,base_commit,output,*,inventory_cache=None):
                 archive=output/name
                 if target.startswith('macOS'):inventories[kind]=_archive_verified_mac(app,archive,base_archive,original_digests,target,setup_home=setup_home)
                 else:inventories[kind]=_archive_reusing_members(app,archive,base_archive,original_digests,target)
-                started=time.monotonic()
-                outputs+=_split_archive_once(archive)
-                print(f'PACKAGE_SPLIT {target} {kind}: {time.monotonic()-started:.2f}s',flush=True)
-                if kind=='portable' and not archive.exists():
-                    if target.startswith('Windows'):outputs.append(write_windows_downloader(archive.with_name(name+'.parts.json'),output,repository=identity['repository'],tag=identity['tag']))
-                    elif target.startswith('Linux'):outputs.append(write_linux_downloader(archive.with_name(name+'.parts.json'),output,repository=identity['repository'],tag=identity['tag']))
+                outputs.append(builder.single_file(archive))
                 shutil.rmtree(folder)
             receipt.pop('inventories',None);receipt.pop('incremental',None);receipt.pop('inventory_cache_sha256',None)
             receipt.update(commit=identity['commit'],files=[file_record(path) for path in outputs],reused_base_commit=base_commit)

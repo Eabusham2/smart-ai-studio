@@ -1,16 +1,12 @@
 """Emit optional verified deltas alongside unchanged full package downloads.
 
-Reads split ZIPs directly, so no additional multi-GB reconstructed archive is
-required on CI. Old inventories only come from a verified stable release.
+Old inventories only come from a verified stable release.
 """
 from __future__ import annotations
 import argparse
-from bisect import bisect_right
-from contextlib import contextmanager
 import gzip
 import hashlib
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
@@ -29,58 +25,9 @@ MAX_DELTA=256*1024**2
 ROOT_NAMES={'Windows-x86_64':'SmartAI-Windows','Linux-x86_64':'SmartAI-Linux','macOS-arm64':'SmartAI.app'}
 
 
-class Parts(io.RawIOBase):
-    def __init__(self,paths):
-        self.paths=paths;self.starts=[0]
-        for path in paths:self.starts.append(self.starts[-1]+path.stat().st_size)
-        self.position=0
-        self.handle=None;self.index=None
-    def seekable(self):return True
-    def readable(self):return True
-    def tell(self):return self.position
-    def seek(self,offset,whence=0):
-        position=offset if whence==0 else self.position+offset if whence==1 else self.starts[-1]+offset
-        if position<0:raise ValueError('Negative split archive position')
-        self.position=position;return position
-    def readinto(self,buffer):
-        written=0
-        while written<len(buffer) and self.position<self.starts[-1]:
-            index=bisect_right(self.starts,self.position)-1
-            if self.index!=index:
-                if self.handle:self.handle.close()
-                self.handle=self.paths[index].open('rb');self.index=index
-            self.handle.seek(self.position-self.starts[index])
-            count=min(len(buffer)-written,self.starts[index+1]-self.position)
-            got=self.handle.readinto(memoryview(buffer)[written:written+count])
-            if not got:raise OSError('Truncated split archive')
-            self.position+=got;written+=got
-        return written
-    def close(self):
-        if self.handle:self.handle.close()
-        super().close()
-
-
-@contextmanager
-def archive_reader(path):
-    path=Path(path)
-    if path.is_file():
-        with zipfile.ZipFile(path) as archive:yield archive
-        return
-    manifest=json.loads(path.with_name(path.name+'.parts.json').read_text())
-    if manifest.get('archive')!=path.name or not manifest.get('parts'):raise ValueError('Invalid split manifest')
-    paths=[]
-    for i,row in enumerate(manifest['parts']):
-        name=path.name+f'.part{i:03d}'
-        if row.get('name')!=name:raise ValueError('Invalid split part name')
-        part=path.with_name(name)
-        if not part.is_file() or part.stat().st_size!=row['size']:raise ValueError('Invalid split part size')
-        paths.append(part)
-    with io.BufferedReader(Parts(paths)) as stream,zipfile.ZipFile(stream) as archive:yield archive
-
-
 def archive_inventory(path,target,kind,commit):
     files={};prefix=ROOT_NAMES[target]+'/'
-    with archive_reader(path) as archive:
+    with zipfile.ZipFile(path) as archive:
         if len(archive.infolist())>delta.MAX_FILES:raise delta.DeltaError('Too many package entries')
         for info in archive.infolist():
             if info.is_dir():continue
@@ -105,7 +52,7 @@ def prepared_inventory_cache(directory, root, target, commit):
     The receipt binds the internal cache digest; the cache binds exact package
     file records (including archive digests). The
     central directory must still match every recorded CRC, size and mode, and
-    the final release verifier independently hashes the actual archives/parts.
+    the final release verifier independently hashes the actual archives.
     A missing, stale or malformed cache always falls back to decompress+hash.
     """
     if directory is None:return {}
@@ -135,7 +82,7 @@ def prepared_inventory_cache(directory, root, target, commit):
             if not isinstance(crcs,dict) or set(crcs)!=set(files):raise ValueError('Prepared inventory missing CRCs')
             prefix=ROOT_NAMES[target]+'/'
             members=set()
-            with archive_reader(Path(root)/f'SmartAI-{target}-{label}.zip') as archive:
+            with zipfile.ZipFile(Path(root)/f'SmartAI-{target}-{label}.zip') as archive:
                 if len(archive.infolist())>delta.MAX_FILES:raise ValueError('Too many ZIP entries')
                 for info in archive.infolist():
                     if info.is_dir():continue
@@ -181,7 +128,7 @@ def _write_delta(base,current,archive_path,path):
     if len(raw)>delta.MAX_MANIFEST:return False
     prefix=ROOT_NAMES[current['target']]+'/'
     try:
-        with archive_reader(archive_path) as source,zipfile.ZipFile(path,'x',zipfile.ZIP_DEFLATED,compresslevel=4) as out:
+        with zipfile.ZipFile(archive_path) as source,zipfile.ZipFile(path,'x',zipfile.ZIP_DEFLATED,compresslevel=9) as out:
             out.writestr('manifest.json',raw)
             for name in changed:
                 with source.open(prefix+name) as incoming,out.open('files/'+name,'w',force_zip64=True) as outgoing:

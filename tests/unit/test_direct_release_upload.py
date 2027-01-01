@@ -11,7 +11,6 @@ import yaml
 from tests.unit.test_release_hash_optimization import COMMIT, TAG, REPO, fixture
 from tools import direct_release_upload as direct
 from tools.build_macos_full_installer import build as build_mac_installer
-from tools.prepare_release_helpers import prepare
 from tools.verify_release_packages import TARGETS, verify, file_record
 
 WORKFLOW = Path(__file__).resolve().parents[2] / '.github/workflows/ci-build-release.yml'
@@ -55,25 +54,23 @@ def test_direct_three_platforms_match_central_canonical_release(tmp_path,remote)
     merged=tmp_path/'metadata';merged.mkdir()
     for target in TARGETS:
         root=tmp_path/target
-        receipt=fixture(root,target,split=not target.startswith('macOS'),helper=True)
+        fixture(root,target)
         for path in root.iterdir():shutil.copy2(path,central/path.name)
         metadata=tmp_path/(target+'-metadata')
-        if target.startswith('Linux'):state['fail']='SmartAI-Linux-x86_64-portable.zip.part000'
+        if target.startswith('Linux'):state['fail']='SmartAI-Linux-x86_64-portable.zip'
         direct.stage(root,metadata,target=target,repo=REPO,release_id=123,tag=TAG,commit=COMMIT)
         for path in metadata.iterdir():
             assert not (merged/path.name).exists()
             shutil.copy2(path,merged/path.name)
     dist=tmp_path/'dist';manifest=tmp_path/'release-assets.json'
     direct.assemble(merged,dist,manifest,repo=REPO,release_id=123,tag=TAG,commit=COMMIT)
-    expected=prepare(central,COMMIT,TAG,REPO)
     build_mac_installer(central/'SmartAI-macOS-arm64.receipt.json',central,repo=REPO,tag=TAG,commit=COMMIT)
     canonical=verify(central,COMMIT,include_installer=True,require_cuda=True)
     assert json.loads(manifest.read_text())['assets']==canonical
     assert set(assets)=={row['name'] for row in canonical}
     assert calls.count(state['fail'])==2
-    assert (dist/'Download-SmartAI-Linux-Setup.sh').is_file()
     assert (dist/'Install-SmartAI-macOS-Full.zip').is_file()
-    assert not list(dist.glob('*.part???'))
+    assert not [name for name in assets if '.part' in name or name.startswith('Download-')]
     # The exact same final list cannot be produced after a missing/bad remote asset.
     name=canonical[0]['name'];assets[name]['digest']='sha256:'+'0'*64
     with pytest.raises(RuntimeError,match='missing or mismatched'):

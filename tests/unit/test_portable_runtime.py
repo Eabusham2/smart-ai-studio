@@ -70,15 +70,13 @@ def test_archive_accepts_internal_python_symlinks(tmp_path):
     assert (tmp_path/'dest/python/bin/python3').read_bytes()==b'bin'
 
 
-def test_split_download_keeps_only_parts_and_verified_manifest(tmp_path):
-    archive=tmp_path/'SmartAI-Test-portable.zip';original=b'abcdefghijk'*20;archive.write_bytes(original)
-    files=builder.split_large(archive,limit=50)
-    manifest=json.loads((tmp_path/'SmartAI-Test-portable.zip.parts.json').read_text())
-    assert b''.join((tmp_path/r['name']).read_bytes() for r in manifest['parts'])==original
-    assert len(files) == len(manifest['parts']) + 1
-    assert all(p.name.endswith('.parts.json') or '.part' in p.name for p in files)
-    assert manifest['sha256'] == hashlib.sha256(original).hexdigest()
-    assert not archive.exists()
+def test_a_package_that_outgrows_one_release_file_fails_the_build(tmp_path,monkeypatch):
+    archive=tmp_path/'SmartAI-Test-portable.zip';archive.write_bytes(b'x'*100)
+    monkeypatch.setattr(builder,'RELEASE_FILE_LIMIT',101)
+    assert builder.single_file(archive)==archive
+    monkeypatch.setattr(builder,'RELEASE_FILE_LIMIT',100)
+    with pytest.raises(RuntimeError,match='below 2 GiB'):builder.single_file(archive)
+    assert [p.name for p in tmp_path.iterdir()]==[archive.name]
 
 
 def test_receipts_reject_wrong_commit_missing_file_and_corruption(tmp_path):

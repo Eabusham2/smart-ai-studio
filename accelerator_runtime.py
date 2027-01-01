@@ -116,10 +116,10 @@ def torch_install_channel(*, system=None, machine=None):
     system = system or platform.system()
     machine = (machine or platform.machine()).lower()
     requested = os.getenv("SMARTAI_TORCH_CHANNEL", "auto").strip().lower()
-    if requested not in {"auto", "default", "xpu", "cu126", "cu128", "rocm7.2"}:
-        raise ValueError("SMARTAI_TORCH_CHANNEL must be auto, default, xpu, cu126, cu128, or rocm7.2")
+    if requested not in {"auto", "default", "xpu", "cu126", "cu128", "cu132", "rocm7.2"}:
+        raise ValueError("SMARTAI_TORCH_CHANNEL must be auto, default, xpu, cu126, cu128, cu132, or rocm7.2")
     supported = system in {"Windows", "Linux"} and machine in {"amd64", "x86_64"}
-    if requested in {"xpu", "cu126", "cu128", "rocm7.2"} and not supported:
+    if requested in {"xpu", "cu126", "cu128", "cu132", "rocm7.2"} and not supported:
         raise RuntimeError("The selected official Torch accelerator wheel is not available for this platform")
     if requested == "rocm7.2" and system != "Linux":
         raise RuntimeError("The application's Python version supports official ROCm wheels on Linux only")
@@ -127,17 +127,16 @@ def torch_install_channel(*, system=None, machine=None):
         return requested
     vendors = display_vendors() if supported else set()
     if supported and nvidia_hint() and ("nvidia" in vendors or cuda_driver_available()):
-        # CUDA 12.8 is required for Blackwell-native PyTorch kernels. Prefer
-        # it on driver versions that can execute the 12.8 workload; keep
-        # the older supported channel for older cards/drivers.
+        # Current PyTorch publishes CUDA 13 kernels, which run on the 580
+        # driver branch and newer. Keep the older channel for older drivers.
         try:
             result = subprocess.run(["nvidia-smi", "--query-gpu=driver_version",
                                      "--format=csv,noheader"], capture_output=True, text=True, timeout=8,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             versions = [tuple(int(part) for part in line.strip().split("."))
                         for line in result.stdout.splitlines() if line.strip()]
-            if result.returncode == 0 and versions and min(versions) >= ((572, 61) if system == "Windows" else (570, 26)):
-                return "cu128"
+            if result.returncode == 0 and versions and min(versions) >= (580,):
+                return "cu132"
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         return "cu126"
@@ -169,11 +168,12 @@ def _verified_cuda_library_dir(code_root):
     """Validate the shared redistributables before adding their loader path."""
     import hashlib
     import json
-    root = Path(code_root) / "runtime/cuda"
+    from cuda_addon import location
+    root = location(code_root) / "runtime/cuda"
     manifest = root / "manifest.json"
     if not manifest.is_file():
         if (Path(code_root) / ".smartai-build.json").is_file():
-            raise RuntimeError("The packaged CUDA redistributables are missing")
+            raise RuntimeError("The NVIDIA components for this package are not installed")
         return None  # a normal source install may use its own SDK/runtime
     data = json.loads(manifest.read_text(encoding="utf-8"))
     directory = "bin" if os.name == "nt" else "lib64"
