@@ -561,6 +561,12 @@ Output packages created in `dist/`:
 
 ---
 
+## 🔒 Privacy
+
+Chats, memories and learned data stay on your computer. The [privacy policy](PRIVACY.md) lists what is stored and when the app goes online.
+
+---
+
 ## 📜 Commercial Licensing
 
 Smart AI Studio is distributed under the **Commercial Source-Available & Business Use License (Version 1.0)**.
